@@ -1,0 +1,48 @@
+# Local configuration and credentials
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.token
+**/.codex/
+**/.hindsight/
+
+# Runtime state, memory and logs
+/pg0-home/
+/run/
+/logs/
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.pid
+
+# Dependencies and build products
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/bin/
+/manager/bin/
+/manager/obj/
+*.exe
+*.dll
+*.pdb
+/web-ui/build.json
+/web-ui/qa/*.png
+/manager/preview.png
+
+# Backups and editor files
+/manager/original/
+/backups/
+*.bak*
+*.original
+*.zip
+*.tmp
+.vs/
+.vscode/
+Thumbs.db
+.DS_Store

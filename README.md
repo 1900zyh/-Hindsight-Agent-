@@ -1,1 +1,34 @@
-# Agent-
+# Hindsight Agent
+
+为 Windows 环境定制的 Hindsight 启动脚本、桌面管理器、网页界面和 Codex 项目记忆接入。服务端和网页控制台使用独立安装的 Hindsight 1.4.1 组件。
+
+| 目录 | 内容 |
+| --- | --- |
+| [codex](codex/使用说明.md) | 按项目召回记忆、生成回合摘要、恢复中断和补交未送达的摘要。包含 MCP 接口及离线测试。 |
+| [manager](manager/) | Windows x64 桌面管理器的 C#、WPF 界面、图标和构建脚本。 |
+| [web-ui](web-ui/) | 项目分组、导航、主题样式和界面测试。 |
+| 根目录 | 负责启动和停止本地 API 与网页控制台的 Python 和 PowerShell 脚本。 |
+
+## 先跑离线测试
+
+使用 Windows、Python 3.11 和 PowerShell。在仓库根目录创建虚拟环境并安装 Windows 数据保护接口所需的依赖。
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install pywin32
+.\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s codex
+```
+
+这些测试使用模拟服务和临时目录，无需启动 Hindsight 或提供模型密钥。
+
+## 在本机运行
+
+1. 在根目录的 `.venv` 中准备 Hindsight API 1.4.1 运行环境，包括 `hindsight-api-slim`、`uvicorn` 和 `pg0-embedded`。根据所选模型服务和数据库配置在本机创建 `.env`。启动脚本按行读取 `KEY=VALUE`。
+2. 安装 Node.js 和 npm，在 `web-ui` 目录运行 `npm install`。`run_ui.py` 使用离线模式启动控制台，需要先安装指定版本的依赖。
+3. 如要应用定制界面，在 `web-ui` 目录运行 `..\.venv\Scripts\python.exe build.py --dry-run`。确认版本和资源检查通过后再运行 `..\.venv\Scripts\python.exe build.py`。此步骤会修改本地安装的控制台资源。`qa` 下的浏览器检查还需要 Playwright 和 Chrome。
+4. 回到仓库根目录运行 `.\start-hindsight.ps1`，检查 [API 健康状态](http://127.0.0.1:8888/health)，打开 [管理页](http://127.0.0.1:9999/dashboard)。使用 `.\stop-hindsight.ps1` 停止服务。
+5. 按需将 Codex 的 `UserPromptSubmit` 和 `Stop` 事件指向 `codex/memory.py`，将 MCP 入口指向 `codex/project_mcp.py`。使用虚拟环境中的 Python 和 `-I -B -X utf8` 参数，并保留当前项目的工作目录。详细行为见 [Codex 接入说明](codex/使用说明.md)。
+
+## 数据与隐私
+
+此仓库只包含自定义源码、必要资源和测试样例。请将模型密钥、本机配置、记忆数据库、日志和备份留在仓库之外。运行本地服务时，所选模型提供商仍可能接收检索文本和摘要。启用自动记忆前请检查数据处理设置。

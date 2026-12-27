@@ -1,0 +1,7 @@
+{
+  "name": "hindsight-local-ui",
+  "private": true,
+  "dependencies": {
+    "@vectorize-io/hindsight-control-plane": "1.4.1"
+  }
+}
