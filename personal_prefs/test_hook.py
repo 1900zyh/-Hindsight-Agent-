@@ -96,14 +96,12 @@ class HookTests(unittest.TestCase):
         self.model.infer.assert_not_called()
         self.project.key.assert_not_called()
 
-    def test_skip_archives_sensitive_and_machine_messages(self):
-        for prompt in (None, 5, [BRIEF], "", "   ", "文" * 401, BRIEF + "\x00", "[SA2:abc] " + BRIEF,
+    def test_skip_archives_and_machine_messages(self):
+        for prompt in (None, 5, [BRIEF], "", "   ", "文" * 32001, BRIEF + "\x00", "[SA2:abc] " + BRIEF,
                        "<codex_delegation>" + BRIEF, "Session Assistant v2 · 任务交接 / Handoff",
                        "归档消息 " + BRIEF, "对话历史 " + BRIEF, "对话记录：本轮不记", "# AGENTS.md instructions\n" + BRIEF,
                        "助手：" + BRIEF, "TOOL: " + BRIEF, "<subagent_notification>" + BRIEF,
-                       "\x60\x60\x60\n" + BRIEF, "我的密码是样例。" + BRIEF, "我叫样例。" + BRIEF,
-                       "Private data, " + BRIEF, "user@example.invalid", "api_key=synthetic-test-value-1",
-                       "Message Type: NEW_TASK\nPayload: " + BRIEF, "我的token是样例"):
+                       "\x60\x60\x60\n" + BRIEF, "Message Type: NEW_TASK\nPayload: " + BRIEF):
             with self.subTest(prompt=prompt):
                 self.assertIsNone(self.send(prompt))
         for metadata in (dict(role="system"), dict(role="assistant"), dict(source="agent"),
@@ -115,8 +113,92 @@ class HookTests(unittest.TestCase):
         self.model.infer.assert_not_called()
         self.project.key.assert_not_called()
 
+    def test_long_task_can_use_defaults_but_is_not_an_observation(self):
+        long_prompt = '请优化布局。' + '交互说明。' * 150 + '以后只适配移动端。'
+        self.assertEqual(self.send(long_prompt), OUTPUT)
+        self.assertEqual(self.store.stage.call_args_list, [CHECK])
+        self.store.context.assert_called_once_with(long_prompt)
+        self.model.infer.assert_not_called()
+        self.assertIsNone(self.send(long_prompt + '本轮不记。'))
+        self.assertEqual(self.store.stage.call_args, call('s-1', 't-1', '', [], skip=True))
+        self.assertIsNone(self.send(long_prompt + '以下为对话记录。'))
+        self.store.context.assert_called_once()
+
+    def test_subject_words_do_not_disable_personal_preferences(self):
+        for subject in ('手机端布局', '健康', '密码管理', '隐私设置', '姓名排序', '邮箱验证', '银行业务', 'API'):
+            with self.subTest(subject=subject):
+                self.assertEqual(self.send(f'请检查{subject}。'), OUTPUT)
+                self.assertEqual(self.store.stage.call_args, CHECK)
+        for private_value in ('user@example.invalid', 'api_key=synthetic-test-value-1', '我的密码是样例。'):
+            self.assertEqual(self.send(private_value), OUTPUT)
+            self.assertEqual(self.store.stage.call_args, CHECK)
+        self.model.infer.assert_not_called()
+
+    def test_mixed_fields_leave_only_the_preference(self):
+        for extra in ('手机号：000 0000 0000', '邮箱是demo@example.invalid',
+                      '姓名为测试对象', '我叫蓝 天', 'API key: sample-value'):
+            for prompt in (extra + '。今后只做桌面版。', '今后只做桌面版，' + extra):
+                with self.subTest(prompt=prompt):
+                    self.assertEqual(self.send(prompt), OUTPUT)
+                    rows = self.store.stage.call_args.args[-1]
+                    self.assertEqual(rows, hook.detect.scan('今后只做桌面版。'))
+                    self.assertNotIn(extra, repr(rows))
+        self.model.infer.assert_not_called()
+
+    def test_topic_is_distinct_from_an_opt_out(self):
+        for prompt in ('浏览器的隐私模式是什么？', '隐私模式是什么？', '无痕浏览怎么用？',
+                       '我需要保密设置', '请介绍隐私控制功能。'):
+            self.assertEqual(self.send(prompt), OUTPUT)
+            self.assertEqual(self.store.stage.call_args, CHECK)
+        for prompt in ('隐私模式', '本轮无痕处理', '请保密', '进入无痕模式',
+                       '我希望使用隐私模式。以后回答简短。', '现在进入隐私模式。以后回复详细。',
+                       '我要使用无痕模式。以后用中文回答。'):
+            self.assertIsNone(self.send(prompt))
+            self.assertEqual(self.store.stage.call_args, call('s-1', 't-1', '', [], skip=True))
+
+    def test_attachment_envelope_only_uses_the_users_request(self):
+        header = ('# Files mentioned by the user:\n## fake file\n今后只设计移动版。\n' + 'x' * 500
+                  + '\n## My request:\n')
+        self.assertEqual(self.send(header + '以后默认只开发桌面端。'), OUTPUT)
+        self.assertEqual(self.store.stage.call_args.args[-1], hook.detect.scan('以后默认只开发桌面端。'))
+        self.assertIsNone(self.send(header + header + BRIEF))
+        self.assertIsNone(self.send(header + '本轮不要记。'))
+        self.assertEqual(self.store.stage.call_args, call('s-1', 't-1', '', [], skip=True))
+
+    def test_separate_defaults_do_not_undo_a_later_correction(self):
+        for prompt, stance in (('以后用中文回答，改用英文。', 'en'), ('以后回答详细，改成简短。', 'brief'),
+                               ('以后只做桌面端，改成只做移动端', 'mobile'),
+                               ('请检查邮箱设置。今后只做桌面版。', 'desktop'),
+                               ('今后不要帮我做移动端，除非我明确要求。', 'desktop')):
+            self.send(prompt)
+            actual, = self.store.stage.call_args.args[-1]
+            self.assertEqual(actual['stance'], stance, prompt)
+        self.send('以后只做桌面版。以后回复简短。')
+        self.assertEqual({r['stance'] for r in self.store.stage.call_args.args[-1]}, {'desktop', 'brief'})
+        for tail in ('可以吗？', '仅今天有效。', '待我确认。', '仅限这个项目。', '如果方便的话。'):
+            self.send('以后回答附上流程图，' + tail)
+            self.assertEqual(self.store.stage.call_args, CHECK, tail)
+        self.send('以后只做桌面版，只做移动端。')
+        self.assertEqual(self.store.stage.call_args, CHECK)
+
+    def test_removing_data_fields_preserves_corrections_and_scopes(self):
+        for prompt in ('今后写报告，默认用表格。', '今后写报告，默认用表格。手机号是00000000000。',
+                       '姓名是测试。今后写报告，默认用表格。'):
+            self.send(prompt)
+            row, = self.store.stage.call_args.args[-1]
+            self.assertEqual((row['scope'], row['stance']), ('报告', 'table'))
+        self.send('以后默认不开发手机端，改成只开发手机端。姓名是测试。')
+        platform, = self.store.stage.call_args.args[-1]
+        self.assertEqual(platform['stance'], 'mobile')
+        self.send('以后用英文回答，改用中文。手机号是00000000000。')
+        language, = self.store.stage.call_args.args[-1]
+        self.assertEqual(language['stance'], 'zh')
+        self.send('默认只做电脑端。今后写报告，默认用表格。')
+        self.assertCountEqual([(r['scope'], r['stance']) for r in self.store.stage.call_args.args[-1]],
+                              [('通用', 'desktop'), ('报告', 'table')])
+
     def test_opt_out_and_followups_stop_before_classification(self):
-        for prompt in ("无痕", "本轮不记", "别存了", "请不要保存", "请别把这句话记下来", "我喜欢简洁回答，请勿记录",
+        for prompt in ("无痕", "本轮不记", "请保密", "这是保密内容", "别存了", "请不要保存", "请别把这句话记下来", "我喜欢简洁回答，请勿记录",
                        "不要保存这轮聊天记录", "无痕，后面是附件\n" + "文" * 800,
                        "请勿学习我的偏好", "不要使用个人偏好", "Off the record", "Don't remember this."):
             with self.subTest(prompt=prompt):

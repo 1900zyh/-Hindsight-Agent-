@@ -20,7 +20,15 @@ AMBER, CREAM, RED = '#925211', '#fff3dd', '#ae353d'
 SYNC = {'synced': '已同步', 'pending': '待同步', 'local': '仅本地'}
 TOPICS = {'response_length': '回答详略', 'response_language': '回复语言', 'ui_style': '界面风格',
           'parallelism': '并行方式', 'writing_style': '写作风格', 'delivery_format': '交付格式',
-          'exe_packaging': '打包限制', 'github_delivery': 'GitHub 交付', 'custom': '自定义'}
+          'exe_packaging': '打包限制', 'github_delivery': 'GitHub 交付', 'target_platform': '交付终端',
+          'custom': '自定义'}
+ACTIVATION = '明确长期要求直接生效，普通候选在三个不同项目出现后生效。'
+
+
+def topic_label(topic):
+    if isinstance(topic, str) and topic.startswith('learned-'):
+        return '其他偏好'
+    return TOPICS.get(topic, '')
 
 
 def timestamp(value):
@@ -205,18 +213,19 @@ class Manager:
         self.details = tk.Frame(panel, bg='#f5f8fa', padx=p(13), pady=p(10))
         self.details.pack(fill='x')
         self.stats = []
-        for col, name in enumerate(('可信度', '关联项目', '最后更新')):
+        for col, name in enumerate(('识别分', '关联项目', '最后更新')):
             self.details.columnconfigure(col, weight=1)
             self.label(self.details, name, self.small, MUTED).grid(row=0, column=col, sticky='w')
             value = self.label(self.details, face=self.bold)
             value.grid(row=1, column=col, sticky='w', pady=(p(3), p(7)))
             self.stats.append(value)
+        self.reason_text = ''
         self.reason = self.label(self.details, face=self.small, justify='left', height=2, width=1)
         self.reason.grid(row=2, column=0, columnspan=3, sticky='ew')
-        self.details.bind('<Configure>', lambda e: self.reason.config(wraplength=max(1, e.width - p(30))))
+        self.reason.bind('<Configure>', lambda e: self._fit_reason(e.width))
         self.reason.bind('<Button-1>', lambda _: self._show_reason())
         self.privacy_note = self.label(panel, '候选仅保存在本机，项目原始记录不受影响。\n'
-                                       '同步时可能调用外部向量化服务，请勿填写敏感信息。',
+                                       '同步已生效偏好时会使用外部向量化服务。',
                                        self.small, MUTED, justify='left', wraplength=p(450))
         self.privacy_note.pack(anchor='w', pady=p(5))
         actions = tk.Frame(panel, bg=PAPER)
@@ -232,14 +241,23 @@ class Manager:
         event.widget.tk_focusNext().focus_set()
         return 'break'
 
+    def _fit_reason(self, width):
+        # Preserve the full reason for the dialog, even in a narrow editor.
+        available = max(1, width - self.px(5))
+        lines = [self.reason_text]
+        if self.current:
+            lines.append(ACTIVATION)
+        self.reason.config(text='\n'.join(fit(line, self.small, available) for line in lines))
+
     def _show_reason(self):
         if self.current:
-            messagebox.showinfo('识别依据', self.reason['text'], parent=self.root)
+            messagebox.showinfo('识别依据', self.reason_text + '\n\n' + ACTIVATION +
+                                '\n识别分满分为 100 分，分值不表示概率。', parent=self.root)
 
     def render(self):
         query = self.query.get().strip().casefold()
         self.visible = [item for item in self.items if (self.tab == 'all' or item['status'] == self.tab)
-                        and query in ' '.join([item['text'], item['scope'], TOPICS.get(item.get('topic'), '')]).casefold()]
+                        and query in ' '.join([item['text'], item['scope'], topic_label(item.get('topic'))]).casefold()]
         for key, name in [('all', '全部'), ('active', '已生效'), ('candidate', '候选')]:
             count = sum(key == 'all' or i['status'] == key for i in self.items)
             self.tabs[key].config(text=f'{name} {count}', fg=TEAL if self.tab == key else MUTED,
@@ -266,9 +284,9 @@ class Manager:
             area.create_text(p(17), y+p(18), text=fit(item['scope'], self.bold, w-p(120)), anchor='w', font=self.bold, fill=INK)
             area.create_text(w-p(14), y+p(18), text=state, anchor='e', font=self.small, fill=TEAL if active else AMBER)
             area.create_text(p(17), y+p(44), text=fit(item['text'], self.body, w-p(33)), anchor='w', font=self.body, fill=INK)
-            method = '手动' if item['manual'] else f"可信度 {item['score']}%"
-            area.create_text(p(17), y+p(68), text=f"{method}  ·  {timestamp(item['updated'])}",
-                             anchor='w', font=self.small, fill=MUTED)
+            method = '手动' if item['manual'] else f"识别分 {item['score']}"
+            summary = fit(f"{method}  ·  {timestamp(item['updated'])}", self.small, w-p(33))
+            area.create_text(p(17), y+p(68), text=summary, anchor='w', font=self.small, fill=MUTED)
             area.create_line(p(13), y+row-1, w-p(13), y+row-1, fill=LINE)
 
     def _click(self, event):
@@ -317,16 +335,18 @@ class Manager:
         self.badge.config(text='待确认' if candidate else ('已生效' if item else '草稿'),
                           bg=CREAM if candidate else MINT, fg=AMBER if candidate else TEAL)
         self.cloud.config(text=SYNC.get(item.get('sync'), ''))
-        category = TOPICS.get(item.get('topic'))
+        category = topic_label(item.get('topic'))
         self.topic.config(text=f'分类   {category}' if category else '')
         self.remove_btn.config(state='normal' if self.ready and item else 'disabled')
         self.save_btn.config(text='确认并保存' if candidate else ('保存更改' if item else '保存偏好'))
-        values = [f"{item['score']}%", f"{item['projects']} 个", timestamp(item['updated'])] if item else ['—'] * 3
+        score = '手动' if item.get('manual') else str(item.get('score', '—'))
+        values = [score, f"{item['projects']} 个", timestamp(item['updated'])] if item else ['—'] * 3
         for label, value in zip(self.stats, values):
             label.config(text=value)
         reason = item.get('reason') or ('手动指定' if item.get('manual') else '暂无识别依据')
-        self.reason.config(text=f'识别依据   {reason}' if item else '保存后，这条偏好仅供 Codex 各项目在适用场景中使用。',
-                           cursor='hand2' if item else '')
+        self.reason_text = f'识别依据   {reason}' if item else '保存后，这条偏好仅供 Codex 各项目在适用场景中使用。'
+        self.reason.config(cursor='hand2' if item else '')
+        self._fit_reason(self.reason.winfo_width())
 
     def values(self):
         return self.scope.get().strip(), self.text.get('1.0', 'end-1c').strip()

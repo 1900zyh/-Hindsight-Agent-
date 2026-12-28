@@ -84,8 +84,20 @@ def set_enabled(value):
             db.execute("UPDATE turns SET state='skip' WHERE state='open'")
 
 
+def _render(topic, stance):
+    if not isinstance(topic, str) or not isinstance(stance, str):
+        return None
+    if topic.startswith('learned-'):
+        if __package__:
+            from . import adaptive
+        else:
+            import adaptive
+        return adaptive.render(topic, stance)
+    return detect.TEMPLATES.get((topic, stance))
+
+
 def stage(session, turn, project, rows, *, skip=False, cancel=False):
-    """Only canonical template IDs and hashed identities can cross a turn boundary."""
+    """Store only validated preference parts, their origin and hashed identities."""
     key = _key(session, turn)
     with _db(True) as db:
         if not _enabled(db):
@@ -102,14 +114,24 @@ def stage(session, turn, project, rows, *, skip=False, cancel=False):
             return not skip
         if rows and not re.fullmatch('[0-9a-f]{64}', project):
             return False
+        # This auxiliary table is additive. Existing v1 stores and already-open
+        # turns stay usable, and no user message or model output is persisted.
+        if rows:
+            db.execute('''CREATE TABLE IF NOT EXISTS recognition (
+                key TEXT, topic TEXT, scope TEXT, source TEXT NOT NULL,
+                PRIMARY KEY(key,topic,scope), FOREIGN KEY(key,topic,scope)
+                REFERENCES staged(key,topic,scope) ON DELETE CASCADE)''')
         for row in rows:
             topic, scope, stance = row['topic'], row['scope'], row['stance']
             score, explicit = row['score'], row['explicit']
-            if ((topic, stance) not in detect.TEMPLATES or scope not in detect.SCOPES
+            if (not _render(topic, stance) or scope not in detect.SCOPES
                     or type(score) is not int or not 60 <= score <= 100 or type(explicit) is not bool):
                 continue
+            source = ('relation' if topic.startswith('learned-') else
+                      'model' if '语义模型' in str(row.get('reason', '')) else 'rule')
             db.execute('INSERT OR REPLACE INTO staged VALUES (?,?,?,?,?,?,?)',
                        (key, topic, scope, stance, project, score, explicit))
+            db.execute('INSERT OR REPLACE INTO recognition VALUES (?,?,?,?)', (key,topic,scope,source))
         return True
 
 
@@ -129,10 +151,15 @@ def _forget(db, item):
     db.execute('DELETE FROM items WHERE id=?', (item['id'],))
 
 
-def _learn(db, row):
+def _learn(db, row, source='rule'):
     topic, scope, stance = row['topic'], row['scope'], row['stance']
-    text = detect.TEMPLATES[topic, stance]
+    text = _render(topic, stance)
+    if not text:
+        return
     direct = row['explicit'] and row['score'] >= 90
+    why = {'model': '明确的长期要求，本地语义模型与适用场景一致',
+           'relation': '明确的长期要求，本地语义模型识别出新的工作习惯',
+           'rule': '明确的长期要求或偏好更正'}.get(source, '明确的长期要求')
     fingerprint = _key(topic, scope, stance)
     if db.execute('SELECT 1 FROM ignored WHERE fingerprint=?', (fingerprint,)).fetchone():
         if not direct:
@@ -149,12 +176,15 @@ def _learn(db, row):
         db.execute('INSERT OR IGNORE INTO evidence VALUES (?,?)', (active['id'], row['project']))
         if direct and row['score'] > active['score']:
             db.execute('UPDATE items SET score=?,reason=?,updated=? WHERE id=?',
-                       (row['score'], '明确的长期要求', _now(), active['id']))
+                       (row['score'], why, _now(), active['id']))
         return
     item_id = candidate['id'] if candidate else uuid.uuid4().hex
     score = max(row['score'], candidate['score'] if candidate else 0)
-    reason = ('本人直接表达喜好' if score == 81 else '未限定为单次的表达要求' if score == 68
-              else '本地语义模型识别到相近表达，需进一步观察')
+    reason = ('新识别的工作习惯，等待跨项目证据' if source == 'relation' else
+              '本地语义模型识别到相近表达，需进一步观察' if source == 'model' else
+              '本人直接表达喜好' if score == 81 else '未限定为单次的表达要求')
+    if candidate and score > row['score']:
+        reason = candidate['reason']
     if not candidate:
         db.execute("INSERT INTO items VALUES (?,?,?,?,?,'candidate',0,?,?,?)",
                    (item_id, topic, scope, stance, text, min(score,89), reason, _now()))
@@ -170,7 +200,7 @@ def _learn(db, row):
         db.execute('UPDATE evidence SET id=? WHERE id=?', (active['id'], item_id))
         db.execute('DELETE FROM items WHERE id=?', (item_id,))
         item_id = active['id']
-    reason = '明确的长期要求或偏好更正' if direct else '至少三个独立项目中表达了相同偏好'
+    reason = why if direct else '至少三个独立项目中表达了相同偏好'
     db.execute("UPDATE items SET status='active',stance=?,text=?,score=?,reason=?,updated=? WHERE id=?",
                (stance, text, score if direct else 90, reason, _now(), item_id))
     _queue(db, item_id, scope, text)
@@ -183,8 +213,11 @@ def finish(session, turn):
                 "UPDATE turns SET state='done' WHERE key=? AND state='open' AND created>=?",
                 (key, time.time()-86400)).rowcount:
             return False
+        origins = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recognition'").fetchone():
+            origins = {(t,s):v for t,s,v in db.execute('SELECT topic,scope,source FROM recognition WHERE key=?', (key,))}
         for row in db.execute('SELECT * FROM staged WHERE key=?', (key,)).fetchall():
-            _learn(db, row)
+            _learn(db, row, origins.get((row['topic'], row['scope']), 'rule'))
         db.execute('DELETE FROM staged WHERE key=?', (key,))
         return bool(db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone())
 
@@ -214,14 +247,20 @@ def sync():
 def _validate(text, scope):
     if not isinstance(text, str) or not isinstance(scope, str):
         raise ValueError('请输入文字。')
+    if any(unicodedata.category(c).startswith('C') or c in '\u2028\u2029' for c in text + scope):
+        raise ValueError('请只填写单行文字，不要包含控制字符。')
     text, scope = text.strip(), scope.strip()
     if not 1 <= len(text) <= 120 or not 1 <= len(scope) <= 24:
         raise ValueError('场景需 1–24 字，偏好内容需 1–120 字。')
-    raw = unicodedata.normalize('NFKC', scope + ' ' + text)
-    if any(unicodedata.category(c).startswith('C') for c in raw) or re.search(
-            r'[<>@{}]|://|[a-z]:[/\\]|\d{7}|[a-z0-9_-]{24}|密码|令牌|验证码|身份证|私钥|助记词|密钥|凭据|'
-            r'(?:passw(?:or)?d|bearer|api[_ -]?key|secret|token)\s*[:= ]', raw, re.I):
-        raise ValueError('请只填写单行偏好，避免私人资料、凭据、路径或链接。')
+    # A field name is a valid subject. Reject values assigned to credentials
+    # before save() can enqueue either field for external embedding.
+    assignment = re.compile(
+        r'(?:密码|口令|令牌|验证码|私钥|助记词|密钥|秘钥|凭据|'
+        r'(?<![a-z0-9])(?:passw(?:or)?d|passcode|pwd|(?:api|access|private)[_ -]?key|secret|token|bearer))'
+        r'''["']?\s*(?:[:=]|是(?!否)|为(?!什么)|is\s+)\s*\S|'''
+        r'authorization\s*:\s*(?:bearer|basic)\s+\S|://[^\s/@:]*:[^\s/@]+@', re.I)
+    if any(assignment.search(unicodedata.normalize('NFKC', field)) for field in (text, scope)):
+        raise ValueError('请移除凭据值。可以描述密码字段、密钥说明等偏好。')
     return text, scope
 
 
@@ -277,7 +316,7 @@ def remove(item_id):
 
 def context(prompt):
     """Select a single applicable value per topic from active local records only."""
-    scope = detect.infer_scope(prompt)
+    scope = detect.infer_scope(prompt[:400])
     scopes = [scope]
     if scope in ('论文', '报告', '邮件'):
         scopes.append('写作')

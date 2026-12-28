@@ -29,11 +29,32 @@ class DetectTests(unittest.TestCase):
         self.assertTrue(row["explicit"])
         for row in (
             self.single("我不喜欢太花哨的界面", "ui_style", "minimal", "界面设计"),
-            self.single("我写论文时喜欢自然一点的表达", "writing_style", "natural", "论文"),
+            self.single("我喜欢自然一点的表达", "writing_style", "natural", "写作"),
             self.single("直接告诉我结果", "response_length", "brief"),
         ):
             self.assertLess(row["score"], 90)
             self.assertFalse(row["explicit"])
+
+    def test_first_person_writing_habits_activate_only_the_matching_writing_scope(self):
+        for prompt, stance, scope in (
+            ("我写论文时喜欢自然一点的表达", "natural", "论文"),
+            ("我写论文时，喜欢更自然的表达", "natural", "论文"),
+            ("写论文时我喜欢自然一些的措辞", "natural", "论文"),
+            ("写报告的时候，我习惯用正式的语言", "formal", "报告"),
+            ("我在写邮件时偏好口语化的措辞", "natural", "邮件"),
+        ):
+            with self.subTest(prompt=prompt):
+                row = self.single(prompt, "writing_style", stance, scope)
+                self.assertTrue(row["explicit"])
+                self.assertEqual(row["score"], 96)
+        for prompt in ("本次写论文时我喜欢自然的表达", "客户说我写报告时喜欢正式一点",
+                       "我写论文时喜欢自然的表达吗？", "这个项目写邮件时我喜欢正式的表达"):
+            self.assertEqual(scan(prompt), [], prompt)
+        for prompt in ("我喜欢论文自然流畅", "我写报告时希望语气正式", "我写论文时喜欢用表格"):
+            rows = scan(prompt)
+            self.assertEqual([r["score"] for r in rows], [81], prompt)
+        rows = scan("写论文时我喜欢自然的表达，我喜欢简短的回答")
+        self.assertEqual([(r["scope"], r["score"]) for r in rows], [("论文", 96), ("通用", 81)])
 
     def test_independent_contexts(self):
         for prompt in (
@@ -45,7 +66,6 @@ class DetectTests(unittest.TestCase):
             self.assertEqual([(r["scope"], r["stance"]) for r in rows],
                              [("技术问题", "detailed"), ("普通问题", "brief")], prompt)
             self.assertTrue(all(r["explicit"] for r in rows))
-        self.single("我写论文时，喜欢更自然的表达", "writing_style", "natural", "论文")
         self.assertEqual(infer_scope("I PREFER FORMAL WRITING FOR PAPERS"), "论文")
 
     def test_long_term_cue_does_not_promote_a_separate_preference(self):
@@ -97,6 +117,9 @@ class DetectTests(unittest.TestCase):
             ("response_language", "en"): ("以后默认用英语回复", "通用"),
             ("ui_style", "minimal"): ("I don't like flashy interfaces.", "界面设计"),
             ("ui_style", "rich"): ("我喜欢鲜艳的ＵＩ", "界面设计"),
+            ("target_platform", "desktop"): ("今后默认只做桌面版。", "通用"),
+            ("target_platform", "mobile"): ("以后只适配手机端。", "通用"),
+            ("target_platform", "both"): ("每个项目都做双端适配。", "通用"),
             ("parallelism", "max"): ("以后请用尽可能多的子代理。", "通用"),
             ("parallelism", "parallel"): ("I prefer multiple agents working in parallel.", "通用"),
             ("parallelism", "serial"): ("我希望任务按顺序处理", "通用"),
@@ -109,6 +132,7 @@ class DetectTests(unittest.TestCase):
             ("delivery_format", "list"): ("Always use bullet points.", "通用"),
             ("delivery_format", "plain"): ("我习惯用纯文本", "通用"),
             ("exe_packaging", "forbid"): ("以后所有项目都不要打包成.exe", "通用"),
+            ("exe_packaging", "ask"): ("今后未经我的同意，不得打包。", "通用"),
             ("github_delivery", "auto"): ("今后每个项目交付后自动推送到 GitHub。", "通用"),
             ("github_delivery", "no_auto"): ("以后所有项目都不要自动推送到 GitHub。", "通用"),
         }
@@ -117,6 +141,86 @@ class DetectTests(unittest.TestCase):
             with self.subTest(topic=topic, stance=stance):
                 self.single(prompt, topic, stance, scope)
         self.single("Across all projects, never package as an EXE.", "exe_packaging", "forbid")
+
+    def test_platform_defaults_can_be_corrected_and_acknowledged(self):
+        cases = {
+            'desktop': ('今后请不要给我开发移动端了，听懂了吗？', '以后别再开发移动版！',
+                        '默认不做手机适配', '请记住：所有项目都只需要 PC 端。',
+                        '我要求今后手机端不用做了', '做项目的时候默认只做电脑版，不用适配移动端',
+                        '往后我只做电脑端，清楚了吗？', '默认做桌面版，手机端就不需要适配了。',
+                        '以后项目只用做电脑端就好', '今后默认只适配电脑端即可。',
+                        '从现在起，只设计桌面端界面。', '我的每个项目都不要移动端。'),
+            'mobile': ('我改主意了，改成只做手机端。', '更正一下，以后只保留移动版。',
+                       '我希望以后不要开发电脑端了', '今后只做手机端，记住了吗？'),
+            'both': ('以后 PC 端和手机端都要做。', '以后同时支持移动端与桌面端',
+                     '请记住，电脑端、移动端都需要适配', '更正，手机端也要做。',
+                     '以后只做手机端，改为做双端适配。', '今后也需要支持移动版。'),
+        }
+        for stance, prompts in cases.items():
+            for prompt in prompts:
+                with self.subTest(prompt=prompt):
+                    row = self.single(prompt, 'target_platform', stance)
+                    self.assertTrue(row['explicit'])
+                    self.assertEqual(row['score'], 96)
+
+    def test_ordinary_instructions_are_only_candidates(self):
+        for prompt, topic, stance, score in (
+            ('只开发桌面端', 'target_platform', 'desktop', 68),
+            ('我更喜欢只做移动版', 'target_platform', 'mobile', 81),
+            ('请不要适配手机端，听懂了吗？', 'target_platform', 'desktop', 68),
+            ('电脑端和手机端都要适配', 'target_platform', 'both', 68),
+            ('未经允许，不能打包', 'exe_packaging', 'ask', 68),
+            ('请简明回复', 'response_length', 'brief', 68),
+            ('直接给我结论吧', 'response_length', 'brief', 68),
+            ('麻烦不要讲那么多废话', 'response_length', 'brief', 68),
+            ('少说点废话', 'response_length', 'brief', 68),
+        ):
+            with self.subTest(prompt=prompt):
+                row = self.single(prompt, topic, stance)
+                self.assertEqual(row['score'], score)
+                self.assertFalse(row['explicit'])
+        row = self.single('写论文时偏好自然一些', 'writing_style', 'natural', '论文')
+        self.assertEqual(row['score'], 81)
+        row = self.single('每一个项目都尽可能多用子智能体', 'parallelism', 'max')
+        self.assertEqual(row['score'], 96)
+
+    def test_platform_does_not_infer_exclusivity_from_mentions_or_questions(self):
+        for prompt in (
+            '我经常用手机端看书', '我喜欢移动版', '以后要做手机端', '我喜欢研究电脑端',
+            '以后我只用电脑版就够了', '我不用手机版', '以后我只用手机端',
+            '默认不做手机端吗？', '能不能只做手机端，听懂了吗？', '以后只做电脑端，可以吗？',
+            '会不会以后都不支持手机端了', '你知道以后只做电脑端吗', '我希望以后做手机端还是电脑端',
+            '小林要求以后不做移动版', '他要求以后不做移动版', '客户说以后只做桌面端，明白了吗？',
+            '“以后不要适配手机端了”', '举例，以后只做手机端', '本项目默认不做手机端。',
+            '这个软件以后默认只做电脑端', '今天只做桌面版，记住了吗？', '本轮先别做手机端',
+            '以后既不要电脑端也不要手机端', '以后只做电脑端，只做移动端', '以后做手机端，不开发手机端',
+            '以后不要只做手机端了', '今后不做移动端，请勿记录', '默认不做手机端，并自动部署',
+            '以后只做电脑端，我的手机号是00000000000', '以后只做移动端，如果可以的话',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(scan(prompt), [])
+
+    def test_permission_to_package_can_never_be_learned(self):
+        for prompt in ('我的全部项目未经允许都不许打包', '往后没有我的许可禁止自行打包',
+                       '每个项目打包前都必须先征得我明确同意', '我要求以后未经我确认不得打包'):
+            row = self.single(prompt, 'exe_packaging', 'ask')
+            self.assertEqual(row['text'], '未经我明确允许，不要打包。')
+            self.assertEqual(row['score'], 96)
+        for prompt in ('我授权以后每次都自动打包', '以后未经我的同意也可以打包',
+                       '这个项目未经允许不得打包', '别人要求今后未经允许不能打包',
+                       '这一轮先别打包', '以后未经允许不得打包吗？', '以后未经允许不能打包并发布'):
+            self.assertFalse(safe_prompt(prompt), prompt)
+            self.assertEqual(scan(prompt), [], prompt)
+
+    def test_topic_words_do_not_block_or_enter_fixed_templates(self):
+        for subject in ('手机', '隐私', '健康', '电话', '银行', '邮箱', '密码', '收入', '姓名'):
+            with self.subTest(subject=subject):
+                row = self.single(f'以后讨论{subject}时请简短回答', 'response_length', 'brief')
+                self.assertNotIn(subject, str(row))
+        self.single('I prefer concise answers about phone privacy.', 'response_length', 'brief')
+        self.single('我更喜欢手机端界面简洁清爽', 'ui_style', 'minimal', '界面设计')
+        for detail in ('我的手机号是占位符', '这是保密内容', '我住在示例城市', '请保密'):
+            self.assertFalse(safe_prompt('以后请简短回答，' + detail))
 
     def test_github_delivery_needs_an_explicit_cross_project_workflow(self):
         for prompt in ("今后各个项目完成后自动推送至ＧｉｔＨｕｂ", "我要求全部项目都要上传到 github 上。",

@@ -67,6 +67,7 @@ class EditorTests(unittest.TestCase):
                 layout(root, child)
 
         for width, height in dimensions:
+            self.records[0].update(score=100, topic='target_platform', reason='模拟很长的识别依据 ABC ' * 12)
             root = tk.Tk()
             root.withdraw()
             self.addCleanup(root.destroy)
@@ -74,12 +75,30 @@ class EditorTests(unittest.TestCase):
             root.geometry(f'{ui.px(width)}x{ui.px(height)}')
             root.update_idletasks()
             layout(root, root)
+            # Withdrawn Tk windows may suppress child Configure notifications.
+            ui.show_details()
+            ui.render()
+            root.update_idletasks()
             self.assertFalse(root.winfo_ismapped())
             self.assertEqual(root.winfo_geometry().split('+')[0], f'{ui.px(width)}x{ui.px(height)}')
             for control in (ui.text, ui.combo, ui.reason, ui.save_btn, ui.canvas, ui.state, ui.toggle_btn,
-                            ui.scope_note, ui.privacy_note):
+                            ui.scope_note, ui.privacy_note, ui.topic, *ui.stats):
                 self.assertGreaterEqual(control.winfo_width(), control.winfo_reqwidth(), control)
                 self.assertGreaterEqual(control.winfo_height(), control.winfo_reqheight(), control)
+            lines = ui.reason['text'].splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].endswith('…'))
+            self.assertIn('三个不同项目出现后生效', lines[1])
+            for line in lines:
+                self.assertLessEqual(ui.small.measure(line), ui.reason.winfo_width())
+            summaries = [ui.canvas.itemcget(i, 'text') for i in ui.canvas.find_all() if ui.canvas.type(i) == 'text']
+            self.assertTrue(any('识别分 100' in s for s in summaries))
+            self.assertFalse(any('%' in s for s in summaries))
+            self.assertEqual(ui.stats[0]['text'], '100')
+            ui._show_reason()
+            detail = self.prompts.showinfo.call_args.args[1]
+            self.assertIn(self.records[0]['reason'], detail)
+            self.assertIn('分值不表示概率', detail)
 
     def test_script_entry_point(self):
         # Run the actual __main__ branch with a hidden Tk window and a fake preference store.
@@ -108,8 +127,20 @@ class EditorTests(unittest.TestCase):
         description = ' '.join(labels)
         for phrase in ('仅在本机 Codex 各项目间共享', '不与其他智能体共享'):
             self.assertIn(phrase, description)
-        for phrase in ('候选仅保存在本机', '项目原始记录不受影响', '可能调用外部向量化服务'):
+        for phrase in ('候选仅保存在本机', '项目原始记录不受影响', '会使用外部向量化服务'):
             self.assertIn(phrase, self.ui.privacy_note['text'])
+
+    def test_topic_labels_and_search(self):
+        self.records[0]['topic'] = 'target_platform'
+        self.records[1]['topic'] = 'learned-synthetic-id'
+        self.ui.refresh()
+        for category, key in [('其他偏好', 'b'), ('交付终端', 'a')]:
+            self.ui.query.set(category)
+            self.assertEqual([item['id'] for item in self.ui.visible], [key])
+            self.assertIn(category, self.ui.topic['text'])
+        self.ui.query.set('synthetic-id')
+        self.assertEqual(self.ui.visible, [])
+        self.db.sync.assert_not_called()
 
     def test_candidate(self):
         self.ui.filter('candidate')
