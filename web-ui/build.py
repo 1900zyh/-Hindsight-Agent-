@@ -121,7 +121,8 @@ def plan_updates(assets):
 
 
 def build(dry_run):
-    if STATE.is_file() and 'zh_ui' in json.loads(STATE.read_bytes()):
+    prior = json.loads(STATE.read_bytes()) if STATE.is_file() else {}
+    if 'zh_ui' in prior:
         raise ValueError('此控制台已中文化，请使用配套的控制台补丁更新，避免覆盖已安装的定制页面。')
     version = json.loads((PACKAGE / "package.json").read_bytes())["version"]
     theme = (ROOT / "theme.css").read_bytes().removeprefix(b"\xef\xbb\xbf")
@@ -159,6 +160,11 @@ def build(dry_run):
             for name, (path, _, sha, _) in assets.items() if name.endswith(".js")
         },
     }
+    # A theme rebuild does not own the memory table chunk or its two routes.
+    if 'memory_dates' in prior:
+        from memory_dates import ASSET
+        state['scripts'][ASSET] = prior['scripts'][ASSET]
+        state['memory_dates'] = prior['memory_dates']
     report = (json.dumps(state, indent=2) + "\n").encode("utf-8")
     for name, (path, _, _, _) in assets.items():
         print(f"{name} -> {path.name}, {counts[name]}")

@@ -36,6 +36,18 @@ py -3.11 -m venv .venv
 4. 回到仓库根目录运行 `.\start-hindsight.ps1`，检查 [API 健康状态](http://127.0.0.1:8888/health)，打开 [管理页](http://127.0.0.1:9999/dashboard)。使用 `.\stop-hindsight.ps1` 停止服务。
 5. 按需将 Codex 的 `UserPromptSubmit` 和 `Stop` 事件指向 `codex/memory.py`，将 MCP 入口指向 `codex/project_mcp.py`。使用虚拟环境中的 Python 和 `-I -B -X utf8` 参数，并保留当前项目的工作目录。详细行为见 [Codex 接入说明](codex/使用说明.md)。
 
+## 记忆的发生时间
+
+完成网页构建后，在 `web-ui` 目录运行下列命令。先预览，核对版本和文件数量后再应用。运行中的控制台需要单独重启网页进程，记忆服务和数据库可保持运行。
+
+~~~powershell
+..\.venv\Scripts\python.exe -B memory_dates.py --dry-run
+..\.venv\Scripts\python.exe -B memory_dates.py
+node --test qa/memory_dates_test.cjs
+~~~
+
+表格、详情和按发生时间排列的时间线优先展示独立的事件时间。缺少起止时间时，页面只采纳正文中唯一、完整且有效的 `| When: YYYY-MM-DD` 或中文年月日字段，并标示「正文日期」。日期不含时刻时只显示到日。没有明确日期的条目标为「未注明」，仍能按提及时间查看。带时区的时间戳按浏览器本地时区显示。补丁不改写记忆或检索索引，也不会用提及时间代替发生时间。
+
 ## 数据与隐私
 
 此仓库只包含自定义源码、必要资源和测试样例。请将模型密钥、本机配置、记忆数据库、日志和备份留在仓库之外。运行本地服务时，所选模型提供商仍可能接收检索文本和摘要。启用自动记忆前请检查数据处理设置。
