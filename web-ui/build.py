@@ -15,14 +15,32 @@ NEXT = PACKAGE / "standalone/.next"
 CHUNKS = NEXT / "static/chunks"
 SOURCE = CHUNKS / "09wjwg644oqrb.css"
 STATE = ROOT / "build.json"
+PICKER = "3h9dp9ds9c11w.js"
+UPSTREAM = b"https://github.com/vectorize-io/hindsight"
+REPOSITORY = b"https://github.com/1900zyh/-Hindsight-Agent-"
+HEADER_CHUNKS = (
+    "hindsight-control-plane_src_1ed4vkstwf-qu._.js",
+    "hindsight-control-plane_src_20j66h6eta302._.js",
+)
 
 # Number of files referring to each original asset in the pinned 1.4.1 package.
 # Include the RSC segments and the manifests used on direct bank-page loads.
 EXPECTED = {
     SOURCE.name: {".html": 32, ".rsc": 124, ".js": 7},
     "2104qeq0wn4el.js": {".html": 10, ".rsc": 30, ".js": 1},
-    "3h9dp9ds9c11w.js": {".html": 20, ".rsc": 60, ".js": 4},
+    PICKER: {".html": 20, ".rsc": 60, ".js": 4},
 }
+
+
+def repository_link(content, *, html=False):
+    # Match only header anchors. Documentation links and other URLs stay intact.
+    template = (b'<a href="%s" target="_blank" rel="noopener noreferrer"' if html else
+                b'"a",{href:"%s",target:"_blank",rel:"noopener noreferrer"')
+    old, new = template % UPSTREAM, template % REPOSITORY
+    expected = 1 if html else 3  # Static HTML or menu, desktop and loading branches.
+    if (content.count(old), content.count(new)) not in ((expected, 0), (0, expected)):
+        raise ValueError("Unexpected GitHub header links in Hindsight 1.4.1")
+    return content.replace(old, new)
 
 
 def save(path, content):
@@ -67,6 +85,7 @@ def plan_updates(assets):
                 raise ValueError(f"Conflicting asset reference: {name}")
 
     updates = {}
+    dashboards = 0
     for directory in (NEXT / "server/app", NEXT / "server/pages"):
         for path in directory.rglob("*"):
             if not path.is_file():
@@ -79,10 +98,22 @@ def plan_updates(assets):
                 if target.name.encode("ascii") in updated:
                     files = counts[name]
                     files[path.suffix] = files.get(path.suffix, 0) + 1
+            if len(updated) != len(original):
+                raise ValueError(f"Changing the size of {path} is unsafe")
+            # Only literal HTML can grow. Do not resize embedded RSC records.
+            if path.name == 'dashboard.html':
+                dashboards += 1
+                updated = repository_link(updated, html=True)
             if updated != original:
-                if len(updated) != len(original):
-                    raise ValueError(f"Changing the size of {path} is unsafe")
                 updates[path] = updated
+    if dashboards != EXPECTED['2104qeq0wn4el.js']['.html']:
+        raise ValueError("Unexpected number of pre-rendered dashboards")
+    for name in HEADER_CHUNKS:
+        path = NEXT / 'server/chunks/ssr' / name
+        original = path.read_bytes()
+        updated = repository_link(original)
+        if updated != original:
+            updates[path] = updated
     for name, expected in EXPECTED.items():
         if counts[name] != expected:
             raise ValueError(f"Unexpected references to {name}: {counts[name]}, expected {expected}")
@@ -90,6 +121,8 @@ def plan_updates(assets):
 
 
 def build(dry_run):
+    if STATE.is_file() and 'zh_ui' in json.loads(STATE.read_bytes()):
+        raise ValueError('此控制台已中文化，请使用配套的控制台补丁更新，避免覆盖已安装的定制页面。')
     version = json.loads((PACKAGE / "package.json").read_bytes())["version"]
     theme = (ROOT / "theme.css").read_bytes().removeprefix(b"\xef\xbb\xbf")
     if not theme.decode("utf-8").strip():
@@ -107,7 +140,10 @@ def build(dry_run):
         if not patched.strip() or patched == original:
             raise ValueError(f"Missing UI changes in {name}")
         marker = f"/* Hindsight local script: {name} */\n".encode("ascii")
-        assets[name] = prepare_asset(source, marker, patched.encode("utf-8"))
+        body = patched.encode("utf-8")
+        if name == PICKER:
+            body = repository_link(body)
+        assets[name] = prepare_asset(source, marker, body)
 
     updates, counts = plan_updates(assets)
     target, _, digest, _ = assets[SOURCE.name]
