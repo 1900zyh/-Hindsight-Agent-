@@ -1,6 +1,12 @@
 # Hindsight Agent
 
-为 Windows 环境定制的 Hindsight 启动脚本、桌面管理器、网页界面和 Codex 项目记忆接入。服务端和网页控制台使用独立安装的 Hindsight 1.4.1 组件。
+Hindsight Agent 为 Windows 用户提供启动脚本、桌面管理器、网页界面定制和 Codex 项目记忆接入。
+
+> **引用与致谢**
+>
+> 本项目引用了开源项目 [Hindsight](https://github.com/hindsightai/hindsight) 的记忆服务（Hindsight API）和网页控制台（Hindsight Control Plane）。这两个组件需单独安装，当前适配版本为 1.4.1。
+>
+> 感谢 Hindsight 团队和社区贡献者。Hindsight 采用 [MIT 许可证](https://github.com/hindsightai/hindsight/blob/main/LICENSE)。
 
 | 目录 | 内容 |
 | --- | --- |
