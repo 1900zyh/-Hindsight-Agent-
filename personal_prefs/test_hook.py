@@ -1,0 +1,250 @@
+"""Synthetic stdin events. No real store, project resolver, model or bank."""
+
+import io
+import json
+from pathlib import Path
+import runpy
+import sys
+import unittest
+from unittest.mock import Mock, call, patch
+
+if __package__:
+    from . import hook
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import hook
+
+
+SUBMIT = dict(hook_event_name="UserPromptSubmit", session_id="s-1", turn_id="t-1", cwd="synthetic")
+STOP = dict(hook_event_name="Stop", session_id="s-1", turn_id="t-1")
+CONTEXT = "优先用纯文本交付。"
+OUTPUT = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": CONTEXT}}
+BRIEF = "以后回答简短一些，附加描述蓝色小船"
+IMPLICIT = "我更想先听结论，铺垫太多读起来累"
+CHECK = call("s-1", "t-1", "", [])
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self):
+        self.store = Mock(spec=["enabled", "stage", "context", "finish", "sync"])
+        self.store.enabled.return_value = self.store.stage.return_value = True
+        self.store.context.return_value = CONTEXT
+        self.store.finish.return_value = False
+        self.project = self.enterContext(patch.object(hook, "project"))
+        self.project.is_user_thread.return_value = True
+        self.project.key.return_value = "a" * 64
+        self.model = self.enterContext(patch.object(hook, "semantic"))
+        self.model.infer.return_value = []
+        self.enterContext(patch("socket.socket", side_effect=AssertionError("network disabled")))
+
+    def send(self, prompt, **overrides):
+        return hook.handle({**SUBMIT, "prompt": prompt, **overrides}, self.store)
+
+    def test_only_templates_are_staged_and_rules_take_precedence(self):
+        self.assertEqual(self.send(BRIEF), OUTPUT)
+        rows = hook.detect.scan(BRIEF)
+        self.assertEqual([r["stance"] for r in rows], ["brief"])
+        self.assertNotIn("蓝色小船", repr(rows))
+        self.assertEqual(self.store.stage.call_args_list, [CHECK, call("s-1", "t-1", "a" * 64, rows)])
+        self.project.key.assert_called_once_with("synthetic")
+        self.model.infer.assert_not_called()
+        self.store.finish.assert_not_called()
+        self.store.sync.assert_not_called()
+
+    def test_github_workflow_uses_only_a_fixed_template_and_never_a_model_guess(self):
+        prompt = '我要求以后每个项目完成后自动推送到 GitHub。'
+        self.assertEqual(self.send(prompt), OUTPUT)
+        rows = self.store.stage.call_args.args[-1]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['text'], hook.detect.TEMPLATES['github_delivery', 'auto'])
+        self.assertNotIn('我要求', rows[0]['text'])
+        self.assertTrue(rows[0]['explicit'])
+        for unsafe in ('客户要求以后每个项目完成后自动推送到 GitHub。',
+                       '请把这个项目上传到 GitHub', '我希望以后每个项目完成后推送到 GitHub 并部署'):
+            self.send(unsafe)
+            self.assertEqual(self.store.stage.call_args, CHECK)
+        self.model.infer.assert_not_called()
+        self.store.sync.assert_not_called()
+
+    def test_model_only_on_short_safe_unmatched_text(self):
+        suggestion = hook.detect.scan("我喜欢回答简洁")
+        self.model.infer.return_value = suggestion
+        self.assertEqual(self.send(IMPLICIT), OUTPUT)
+        self.model.infer.assert_called_once_with(IMPLICIT)
+        self.assertEqual(self.store.stage.call_args, call("s-1", "t-1", "a" * 64, suggestion))
+        self.model.infer.side_effect = RuntimeError("unavailable")
+        self.assertEqual(self.send(IMPLICIT), OUTPUT)
+        self.assertEqual(self.send(IMPLICIT + "啊" * 120), OUTPUT)
+        self.assertEqual(self.model.infer.call_count, 2)
+        self.assertEqual(self.project.key.call_count, 1)
+
+    def test_regular_questions_and_temporary_requests_are_read_only(self):
+        for prompt in ("这个词是什么意思？", "这一次用中文回答", "请临时详细解释", "今天只用英文回复",
+                       "我喜欢哪一种文风？", "For this task please reply in English."):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.send(prompt), OUTPUT)
+                self.assertEqual(self.store.stage.call_args, CHECK)
+                self.store.context.assert_called_with(prompt)
+        self.project.key.assert_not_called()
+        self.model.infer.assert_not_called()
+
+    def test_relayed_text_is_not_an_observation(self):
+        for prompt in ("同学建议以后用英文回答", "小明希望以后默认用英文回答", "例句是以后回答简短些",
+                       "Alice prefers that you always reply in Chinese.",
+                       "“我喜欢简短的回复”", "如果以后默认用中文回答就好了"):
+            self.send(prompt)
+        self.model.infer.assert_not_called()
+        self.project.key.assert_not_called()
+
+    def test_skip_archives_sensitive_and_machine_messages(self):
+        for prompt in (None, 5, [BRIEF], "", "   ", "文" * 401, BRIEF + "\x00", "[SA2:abc] " + BRIEF,
+                       "<codex_delegation>" + BRIEF, "Session Assistant v2 · 任务交接 / Handoff",
+                       "归档消息 " + BRIEF, "对话历史 " + BRIEF, "对话记录：本轮不记", "# AGENTS.md instructions\n" + BRIEF,
+                       "助手：" + BRIEF, "TOOL: " + BRIEF, "<subagent_notification>" + BRIEF,
+                       "\x60\x60\x60\n" + BRIEF, "我的密码是样例。" + BRIEF, "我叫样例。" + BRIEF,
+                       "Private data, " + BRIEF, "user@example.invalid", "api_key=synthetic-test-value-1",
+                       "Message Type: NEW_TASK\nPayload: " + BRIEF, "我的token是样例"):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(self.send(prompt))
+        for metadata in (dict(role="system"), dict(role="assistant"), dict(source="agent"),
+                         dict(subagent_id="other"), dict(is_automation=True), dict(is_replay=True)):
+            self.assertIsNone(self.send(BRIEF, **metadata))
+        self.store.enabled.assert_not_called()
+        self.store.stage.assert_not_called()
+        self.store.context.assert_not_called()
+        self.model.infer.assert_not_called()
+        self.project.key.assert_not_called()
+
+    def test_opt_out_and_followups_stop_before_classification(self):
+        for prompt in ("无痕", "本轮不记", "别存了", "请不要保存", "请别把这句话记下来", "我喜欢简洁回答，请勿记录",
+                       "不要保存这轮聊天记录", "无痕，后面是附件\n" + "文" * 800,
+                       "请勿学习我的偏好", "不要使用个人偏好", "Off the record", "Don't remember this."):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(self.send(prompt))
+                self.assertEqual(self.store.stage.call_args, call("s-1", "t-1", "", [], skip=True))
+        self.store.stage.return_value = False
+        for prompt in (BRIEF, IMPLICIT, "请写一封邮件"):
+            self.assertIsNone(self.send(prompt))
+        self.store.context.assert_not_called()
+        self.project.key.assert_not_called()
+        self.model.infer.assert_not_called()
+
+    def test_cancel_only_discards_pending_observations(self):
+        for prompt in ("取消刚才的要求", "请撤销上一条。", "撤回我刚才说的话", "刚才的要求作废！",
+                       "Cancel my last request.", "Undo that."):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(self.send(prompt))
+                self.assertEqual(self.store.stage.call_args, call("s-1", "t-1", "", [], cancel=True))
+        self.store.context.assert_not_called()
+        self.assertEqual(self.send("取消会议需要哪些手续？"), OUTPUT)
+        self.assertEqual(self.store.stage.call_args, CHECK)
+
+    def test_cancel_and_replace_in_one_message(self):
+        replacement = "以后默认用英文回答"
+        self.assertEqual(self.send("撤回刚才的指令，" + replacement), OUTPUT)
+        self.assertEqual(self.store.stage.call_args_list, [
+            call("s-1", "t-1", "", [], cancel=True), CHECK,
+            call("s-1", "t-1", "a" * 64, hook.detect.scan(replacement)),
+        ])
+        self.store.context.assert_called_once_with(replacement)
+
+    def test_no_identifier_no_inference_and_no_context(self):
+        for value in (None, "", "\n", "a/b", "a" * 500, 2, []):
+            self.assertIsNone(self.send(BRIEF, session_id=value))
+            self.assertIsNone(self.send(BRIEF, turn_id=value))
+        for event in (None, {}, [], {**SUBMIT, "hook_event_name": "PreToolUse", "prompt": BRIEF}):
+            self.assertIsNone(hook.handle(event, self.store))
+        self.store.enabled.assert_not_called()
+
+    def test_disabled_and_empty_context(self):
+        self.store.enabled.return_value = False
+        self.assertIsNone(self.send(BRIEF))
+        self.assertIsNone(hook.handle(STOP, self.store))
+        self.store.stage.assert_not_called()
+        self.store.finish.assert_not_called()
+        self.store.context.assert_not_called()
+        self.store.enabled.return_value = True
+        self.store.context.return_value = ""
+        self.assertIsNone(self.send("帮我解释一下云是怎样形成的。"))
+
+    def test_unknown_project_never_manufactures_evidence(self):
+        self.project.key.side_effect = ValueError
+        self.assertEqual(self.send(BRIEF, cwd=None), OUTPUT)
+        self.assertEqual(self.store.stage.call_args_list, [CHECK])
+
+    def test_foreign_host_and_child_events_do_not_read_or_commit(self):
+        for fields in (dict(host='other-client'), dict(client='another'), dict(harness='other'),
+                       dict(host='codex', source='other-client'), dict(agent='unknown'), dict(originator='other-client'),
+                       dict(source='agent'), dict(agent_id='child'), dict(parent_thread_id='root'),
+                       dict(role='assistant'), dict(is_replay=True), dict(is_automation=True)):
+            self.assertIsNone(self.send(BRIEF, **fields))
+            self.assertIsNone(hook.handle(dict(STOP, **fields), self.store))
+        self.assertFalse(self.store.mock_calls)
+        self.model.infer.assert_not_called()
+        self.project.key.assert_not_called()
+
+    def test_flagged_events_rejected_before_registry_or_store(self):
+        for fields in (dict(turnTrigger='automation'), dict(turn_trigger='automation'),
+                       dict(turn_trigger='user', turnTrigger='automation'),
+                       dict(threadSource='automation'), dict(thread_source='automation'),
+                       dict(isAutomation=True), dict(isReplay=True), dict(agentId='child'),
+                       dict(subagentId='child'), dict(senderRole='assistant'), dict(parentTurnId='parent')):
+            with self.subTest(fields=fields):
+                self.assertIsNone(self.send(BRIEF, **fields))
+                self.assertIsNone(hook.handle(dict(STOP, **fields), self.store))
+        self.project.is_user_thread.assert_not_called()
+        self.assertFalse(self.store.mock_calls)
+        self.model.infer.assert_not_called()
+
+    def test_unknown_thread_cannot_read_or_finish_an_open_turn(self):
+        self.project.is_user_thread.return_value = False
+        self.assertIsNone(self.send(BRIEF, transcript_path='unknown'))
+        self.assertIsNone(hook.handle(dict(STOP, transcript_path='other'), self.store))
+        self.assertEqual(self.project.is_user_thread.call_args_list,
+                         [call('s-1', 'unknown'), call('s-1', 'other')])
+        self.assertFalse(self.store.mock_calls)
+        self.model.infer.assert_not_called()
+
+    def test_stop_ignores_content(self):
+        class StopEvent(dict):
+            def get(self, key, default=None):
+                if key in ('last_assistant_message', 'prompt', 'cwd'):
+                    raise AssertionError("unexpected Stop field")
+                return super().get(key, default)
+
+        event = StopEvent(STOP, last_assistant_message=BRIEF, prompt=BRIEF, transcript_path="never-read")
+        self.assertIsNone(hook.handle(event, self.store))
+        self.store.finish.assert_called_once_with("s-1", "t-1")
+        self.store.sync.assert_not_called()
+        self.store.finish.return_value = True
+        self.assertIsNone(hook.handle(event, self.store))
+        self.store.sync.assert_called_once_with()
+        self.store.context.assert_not_called()
+        self.store.stage.assert_not_called()
+        self.project.key.assert_not_called()
+        self.model.infer.assert_not_called()
+
+    def test_standalone_stdin_contract_and_no_error_echo(self):
+        def execute(raw, *args):
+            modules = dict(prefs=self.store, project=self.project, semantic=self.model, detect=hook.detect)
+            stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.dict(sys.modules, modules), patch.object(sys, "path", sys.path.copy()), \
+                    patch.multiple(sys, argv=[hook.__file__, *args], stdin=stdin, stdout=stdout, stderr=stderr):
+                runpy.run_path(hook.__file__, run_name="__main__")
+            self.assertEqual(stderr.getvalue(), "")
+            return stdout.getvalue()
+
+        raw = json.dumps(dict(SUBMIT, prompt=BRIEF), ensure_ascii=False).encode()
+        for args in ((), ('other-client',), ('codex','other'), ('Codex',)):
+            self.assertEqual(execute(raw, *args), "")
+        self.assertFalse(self.store.mock_calls)
+        self.assertEqual(json.loads(execute(raw, 'codex')), OUTPUT)
+        self.assertEqual(execute(json.dumps(dict(STOP, last_assistant_message=BRIEF)).encode(), 'codex'), "")
+        self.assertEqual(execute(b"\xffinvalid", 'codex'), "")
+        self.store.context.side_effect = RuntimeError(BRIEF)
+        self.assertEqual(execute(raw, 'codex'), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

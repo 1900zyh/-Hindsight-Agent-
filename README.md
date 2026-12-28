@@ -5,6 +5,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | [codex](codex/使用说明.md) | 按项目召回记忆、生成回合摘要、恢复中断和补交未送达的摘要。包含 MCP 接口及离线测试。 |
+| [personal_prefs](personal_prefs/) | 可选的 Codex 跨项目偏好管理器。识别交付习惯，在本机保存候选并将生效项同步至专用库。 |
 | [manager](manager/) | Windows x64 桌面管理器的 C#、WPF 界面、图标和构建脚本。 |
 | [web-ui](web-ui/) | 项目分组、导航、主题样式和界面测试。 |
 | 根目录 | 负责启动和停止本地 API 与网页控制台的 Python 和 PowerShell 脚本。 |

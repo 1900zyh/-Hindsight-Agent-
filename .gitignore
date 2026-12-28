@@ -13,6 +13,8 @@
 /pg0-home/
 /run/
 /logs/
+/personal_prefs/model/*.onnx
+/personal_prefs/model/tokenizer.json
 *.sqlite*
 *.db
 *.db-*
