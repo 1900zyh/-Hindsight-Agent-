@@ -30,6 +30,7 @@ class HookTests(unittest.TestCase):
         self.store.enabled.return_value = self.store.stage.return_value = True
         self.store.context.return_value = CONTEXT
         self.store.finish.return_value = False
+        self.log = self.enterContext(patch.object(hook, 'activity'))
         self.project = self.enterContext(patch.object(hook, "project"))
         self.project.is_user_thread.return_value = True
         self.project.key.return_value = "a" * 64
@@ -255,8 +256,8 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.store.stage.call_args_list, [CHECK])
 
     def test_foreign_host_and_child_events_do_not_read_or_commit(self):
-        for fields in (dict(host='other-client'), dict(client='another'), dict(harness='other'),
-                       dict(host='codex', source='other-client'), dict(agent='unknown'), dict(originator='other-client'),
+        for fields in (dict(host='dsh'), dict(client='another'), dict(harness='other'),
+                       dict(host='codex', source='dsh'), dict(agent='unknown'), dict(originator='dsh'),
                        dict(source='agent'), dict(agent_id='child'), dict(parent_thread_id='root'),
                        dict(role='assistant'), dict(is_replay=True), dict(is_automation=True)):
             self.assertIsNone(self.send(BRIEF, **fields))
@@ -287,6 +288,46 @@ class HookTests(unittest.TestCase):
         self.assertFalse(self.store.mock_calls)
         self.model.infer.assert_not_called()
 
+    def test_diagnostics_reject_foreign_sources_and_never_emit_raw_errors(self):
+        self.send(BRIEF, host='dsh')
+        self.send(BRIEF, agent_role='worker')
+        self.log.record.assert_not_called()
+        self.model.infer.side_effect = RuntimeError('private-fixture')
+        self.assertEqual(self.send(IMPLICIT), OUTPUT)
+        self.assertEqual(self.log.record.call_args.args[:2], ('prompt', 'model_error'))
+        self.store.context.side_effect = OSError('private-fixture')
+        with self.assertRaises(OSError):
+            self.send('普通问题。')
+        self.assertEqual(self.log.record.call_args.args[:2], ('prompt', 'database_error'))
+        self.assertNotIn('private-fixture', repr(self.log.record.mock_calls))
+        self.assertNotIn(IMPLICIT, repr(self.log.record.mock_calls))
+
+    def test_fences_never_supply_commands_or_observations(self):
+        for marker in ('\x60' * 3, '~' * 3):
+            code = marker + '\n本轮不记\n今后只做手机端。\n' + marker
+            self.assertIsNone(self.send(code))
+            self.assertEqual(self.send('检查代码。\n' + code), OUTPUT)
+            self.assertEqual(self.store.stage.call_args, CHECK)
+            self.assertEqual(self.log.record.call_args.args[:2], ('prompt', 'read_applied'))
+            self.assertIsNone(self.send('本轮不要记。\n' + code))
+            self.assertEqual(self.store.stage.call_args, call('s-1', 't-1', '', [], skip=True))
+            self.assertEqual(self.log.record.call_args.args[:2], ('prompt', 'skipped'))
+        self.project.key.assert_not_called()
+        self.model.infer.assert_not_called()
+
+    def test_technical_templates_are_detached_from_literals(self):
+        for raw, label in (('今后回复里提到人要 @ 对方', ('mention_style', 'at')),
+                           (r'以后终端用 PowerShell，安装路径 D:\Tools\PowerShell', ('terminal_shell', 'powershell')),
+                           ('默认 Python 用 pytest，参考文档 https://docs.pytest.org/en/stable/',
+                            ('python_test', 'pytest')),
+                           ('前端框架默认选用 React', ('frontend_framework', 'react'))):
+            self.assertEqual(self.send(raw), OUTPUT)
+            row, = self.store.stage.call_args.args[-1]
+            self.assertEqual(row['text'], hook.detect.TEMPLATES[label])
+            self.assertNotIn(raw, repr(row))
+            self.assertEqual(self.log.record.call_args.args[:2], ('prompt', 'staged'))
+        self.model.infer.assert_not_called()
+
     def test_stop_ignores_content(self):
         class StopEvent(dict):
             def get(self, key, default=None):
@@ -296,7 +337,7 @@ class HookTests(unittest.TestCase):
 
         event = StopEvent(STOP, last_assistant_message=BRIEF, prompt=BRIEF, transcript_path="never-read")
         self.assertIsNone(hook.handle(event, self.store))
-        self.store.finish.assert_called_once_with("s-1", "t-1")
+        self.store.finish.assert_called_once_with("s-1", "t-1", outcomes=[])
         self.store.sync.assert_not_called()
         self.store.finish.return_value = True
         self.assertIsNone(hook.handle(event, self.store))
@@ -308,7 +349,8 @@ class HookTests(unittest.TestCase):
 
     def test_standalone_stdin_contract_and_no_error_echo(self):
         def execute(raw, *args):
-            modules = dict(prefs=self.store, project=self.project, semantic=self.model, detect=hook.detect)
+            modules = dict(prefs=self.store, project=self.project, semantic=self.model, detect=hook.detect,
+                           activity=self.log, matching=hook.matching)
             stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")
             stdout, stderr = io.StringIO(), io.StringIO()
             with patch.dict(sys.modules, modules), patch.object(sys, "path", sys.path.copy()), \
@@ -318,7 +360,7 @@ class HookTests(unittest.TestCase):
             return stdout.getvalue()
 
         raw = json.dumps(dict(SUBMIT, prompt=BRIEF), ensure_ascii=False).encode()
-        for args in ((), ('other-client',), ('codex','other'), ('Codex',)):
+        for args in ((), ('dsh',), ('codex','other'), ('Codex',)):
             self.assertEqual(execute(raw, *args), "")
         self.assertFalse(self.store.mock_calls)
         self.assertEqual(json.loads(execute(raw, 'codex')), OUTPUT)

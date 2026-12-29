@@ -2,6 +2,19 @@
 
 这个可选组件让本机 Codex 的不同项目共享通用偏好。各项目的代码、聊天和项目记忆保持独立。识别器可选用固定模板，也能根据简短的动作和对象归纳新的工作习惯。候选和项目计数留在本机，只有已生效的短句和场景会同步至 Hindsight 的专用库。
 
+## 大模型主要识别模式
+
+新模式固定使用智谱 glm-4.7-flash，后台异步采集和处理 Codex 主用户会话。提取模型接收必要的脱敏用户消息片段，待处理文本与证据使用 Windows DPAPI 加密保存。接口失败时保留队列重试，不自动切换其他模型。
+
+启用前请阅读 [大模型识别说明](LLM识别说明.md) 的数据范围和凭据说明。在已有两条钩子的环境中运行以下命令即可启用。
+
+~~~powershell
+.\.venv\Scripts\python.exe -I -B -X utf8 personal_prefs/service.py --enable
+.\.venv\Scripts\python.exe -I -B -X utf8 personal_prefs/service.py --status
+~~~
+
+桌面管理器提供“学习状态”与本机来源证据查看。DSH 保持独立，原有项目记忆配置保持不变。以下本机规则、ONNX 和消息长度限制的说明适用于未启用大模型的兼容模式。
+
 ## 运行和测试
 
 使用 Windows、Python 3.11 及带 Tk 的标准库。从仓库根目录运行以下命令。

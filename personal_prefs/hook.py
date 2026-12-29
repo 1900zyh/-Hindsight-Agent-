@@ -3,15 +3,17 @@
 import json
 from pathlib import Path
 import re
+import sqlite3
 import sys
+import time
 import unicodedata
 
 if __package__:
-    from . import detect, project, semantic
+    from . import activity, detect, matching, project, semantic
 else:
     # -I excludes the script directory. Never search the user's project for code.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import detect, project, semantic
+    import activity, detect, matching, project, semantic
 
 
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,191}")
@@ -52,7 +54,11 @@ _REPORTED = re.compile(
 )
 
 
-def _classify(prompt, text):
+def _classify(prompt, text, diagnostics):
+    # Narrow full-sentence technical patterns can safely replace a generic @
+    # or an approved reference with a template. Never keep the literal data.
+    if not _REPORTED.search(text) and (canonical := detect.technical_prompt(prompt)):
+        return detect.scan(canonical)
     if _REPORTED.search(text) or not detect.safe_prompt(prompt):
         # Only complete statements about defaults or limitations are allowed here.
         return (detect.github_delivery(prompt) or detect.platform_preference(prompt)
@@ -70,6 +76,7 @@ def _classify(prompt, text):
         return adaptive.infer(prompt)
     except Exception:
         # A missing or damaged offline model must not disable existing preferences.
+        diagnostics.append('model_error')
         return []
 
 
@@ -106,11 +113,11 @@ def _without_fields(text):
     return ''.join(out).strip(' ,;。!\n')
 
 
-def _candidates(prompt, text):
+def _candidates(prompt, text, diagnostics):
     if _OPT_OUT.search(text) or _PRIVATE_REQUEST.search(text) or _ARCHIVE.search(text):
         return []
     if _QUOTED.search(text):
-        return _classify(prompt, text)
+        return _classify(prompt, text, diagnostics)
     clean = _without_fields(text)
     if not clean:
         return []
@@ -118,7 +125,7 @@ def _candidates(prompt, text):
         prompt = text = clean
     if re.search(r'除外|例外|仅限|仅当|仅今天|待我|只在|仅在|仅对|前提', text):
         return []
-    whole = _classify(prompt, text)
+    whole = _classify(prompt, text, diagnostics)
     # Keep questions, corrections, exceptions and restrictive policies intact.
     if (_REPORTED.search(text) or _QUALIFIER.search(text) or not detect.safe_prompt(prompt)
             or re.search(r'更正|纠正|改[成用为回]|换[成用为回]|[?吗呢]|酌情|或许|大概', text)):
@@ -136,7 +143,7 @@ def _candidates(prompt, text):
     rows = {(r['topic'], r['scope']): r for r in whole}
     for part in parts:
         if _STANDING.match(part):
-            for row in _classify(part, part):
+            for row in _classify(part, part, diagnostics):
                 if row['explicit'] and row['topic'] not in known:
                     rows[row['topic'], row['scope']] = row
     return list(rows.values())
@@ -174,10 +181,37 @@ def handle(event, prefs):
         return
     if not project.is_user_thread(session, event.get('transcript_path')):
         return
+    kind = 'stop' if name == 'Stop' else 'prompt'
+    started = time.monotonic()
+    try:
+        return _process(event, prefs, session, turn, name, started)
+    except (sqlite3.Error, OSError, ValueError):
+        activity.record(kind, 'database_error', started)
+        raise
+    except Exception:
+        activity.record(kind, 'bridge_error', started)
+        raise
+
+
+def _process(event, prefs, session, turn, name, started):
+    if getattr(prefs, 'learning_enabled', lambda: False)():
+        return _process_llm(event, prefs, session, turn, name, started)
     if name == "Stop":
         # Never read the assistant's answer, transcript contents or workspace.
-        if prefs.enabled() and prefs.finish(session, turn):
-            prefs.sync()
+        if not prefs.enabled():
+            return
+        outcomes = []
+        pending = prefs.finish(session, turn, outcomes=outcomes)
+        reason = next((value for value in ('active', 'candidate', 'unchanged', 'no_stage', 'skipped')
+                       if value in outcomes), 'no_match')
+        if reason not in ('no_stage', 'skipped'):
+            activity.record('stop', reason, started)
+        if pending:
+            try:
+                prefs.sync()
+            except Exception:
+                # sync() records its own outcome and retains outstanding changes.
+                pass
         return
 
     prompt = event.get("prompt")
@@ -189,43 +223,107 @@ def handle(event, prefs):
         envelope = prompt.replace('\r\n','\n')
         delimiter = '\n## My request:\n'
         if envelope.count(delimiter) != 1:
+            activity.record('prompt', 'archive', started)
             return
         prompt = envelope.split(delimiter, 1)[1].strip()
     # Respect a direct opt-out even before a long attachment. Never act on one
     # quoted inside an archive or classify a truncated prompt as a preference.
     text = unicodedata.normalize("NFKC", prompt[:32000]).strip().casefold().replace("\r\n", "\n")
+    prose = matching.prose(text).strip()
+    read_only = prose != text or len(prompt) > 400 or text.count('\n') > 3
+    text = prose
     archive = _ARCHIVE.search(text)
     opt_out = _OPT_OUT.search(text) or _PRIVATE_REQUEST.search(text)
     if opt_out and (not archive or opt_out.start() < archive.start()):
         if prefs.enabled():
             prefs.stage(session, turn, "", [], skip=True)
+        activity.record('prompt', 'skipped', started)
         return
     if (not text or len(prompt) > 32000 or archive
-            or any(unicodedata.category(c).startswith("C") and c not in "\n\t" for c in text)
-            or not prefs.enabled()):
+            or any(unicodedata.category(c).startswith("C") and c not in "\n\t" for c in text)):
+        activity.record('prompt', 'too_large' if len(prompt) > 32000 else 'archive' if archive else 'protected', started)
+        return
+    if not prefs.enabled():
+        activity.record('prompt', 'paused', started)
         return
     head, *tail = re.split(r"[,.。;!\n]+", text, maxsplit=1)
     if _CANCEL.fullmatch(head.strip()):
-        if not prefs.stage(session, turn, "", [], cancel=True) or not tail or not tail[0].strip():
+        if not prefs.stage(session, turn, "", [], cancel=True) or not tail or not tail[0].strip() or read_only:
+            activity.record('prompt', 'skipped', started)
             return
         prompt = text = tail[0].strip()
 
     # Check a prior opt-out before either classifier sees a follow-up prompt.
     if not prefs.stage(session, turn, "", []):
+        activity.record('prompt', 'skipped', started)
         return
     # A lengthy specification can use existing preferences. Do not learn new
     # ones from a fragment or from arbitrary lines of pasted source material.
-    rows = _candidates(prompt, text) if len(prompt) <= 400 and text.count('\n') <= 3 else []
+    diagnostics = []
+    rows = [] if read_only else _candidates(prompt, text, diagnostics)
     if rows:
         try:
             key = project.key(event.get("cwd"))
         except ValueError:
             key = None  # An unidentified project cannot supply evidence.
-        if key and not prefs.stage(session, turn, key, rows):
+        if not key:
+            diagnostics.append('not_eligible')
+        elif not prefs.stage(session, turn, key, rows):
+            activity.record('prompt', 'skipped', started)
             return
     context = prefs.context(prompt)
+    if read_only:
+        reason = 'read_applied' if context else 'read_only'
+    else:
+        reason = 'staged' if rows else 'applied' if context else 'checked'
+    activity.record('prompt', diagnostics[0] if diagnostics else reason, started)
     if context:
         return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": context}}
+
+
+def _process_llm(event, store, session, turn, name, started):
+    if __package__:
+        from . import learning, llm, service
+    else:
+        import learning, llm, service
+    if not store.enabled():
+        activity.record('prompt' if name != 'Stop' else 'stop', 'paused', started)
+        return
+    if name == 'Stop':
+        completed = event.get('stop_reason') not in ('cancelled', 'interrupted', 'error', 'aborted')
+        learning.finish_turn(session, turn, completed=completed)
+        service.start()
+        activity.record('stop', 'llm_queued' if completed else 'interrupted', started)
+        return
+    prompt = event.get('prompt')
+    if not isinstance(prompt, str) or not prompt:
+        return
+    if prompt.startswith('# Files mentioned by the user:'):
+        marker = '\n## My request:\n'
+        if prompt.count(marker) != 1:
+            return
+        prompt = prompt.split(marker, 1)[1].strip()
+    if llm._ENVELOPE.search(prompt):
+        activity.record('prompt', 'archive', started)
+        return
+    if llm._OPT_OUT.search(prompt):
+        learning.finish_turn(session, turn, completed=False)
+        activity.record('prompt', 'skipped', started)
+        return
+    clean = llm.prepare(prompt)
+    queued = False
+    if clean:
+        try:
+            key = project.key(event.get('cwd'))
+            queued = bool(learning.enqueue(session, turn, key, prompt, time.time(),
+                                           project_name=Path(event['cwd']).name))
+        except ValueError:
+            activity.record('prompt', 'not_eligible', started)
+    service.start()
+    context = store.context(prompt)
+    activity.record('prompt', 'llm_queued' if queued else 'applied' if context else 'checked', started)
+    if context:
+        return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': context}}
 
 
 def main():

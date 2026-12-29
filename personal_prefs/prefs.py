@@ -1,7 +1,7 @@
 """Local source of truth for scoped preferences and a transactional mirror queue."""
 
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
@@ -12,14 +12,17 @@ import unicodedata
 import uuid
 
 if __package__:
-    from . import detect, syncer
+    from . import activity, detect, matching, syncer
 else:
-    import detect, syncer
+    import activity, detect, matching, syncer
 
 
 # Keep candidates, votes, pause state and the mirror outbox private to Codex.
 # Never automatically import an unscoped store from another integration.
 DB = Path.home() / '.hindsight' / 'personal-prefs' / 'codex' / 'preferences.sqlite3'
+_LOCAL = """CREATE TABLE IF NOT EXISTS local_items (
+    id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE);
+PRAGMA user_version=2;"""
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL);
 INSERT OR IGNORE INTO settings VALUES (1,1);
@@ -37,20 +40,24 @@ CREATE TABLE IF NOT EXISTS evidence (
 CREATE TABLE IF NOT EXISTS ignored (fingerprint TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY, revision TEXT NOT NULL, action TEXT NOT NULL, scope TEXT NOT NULL, text TEXT NOT NULL);
-PRAGMA user_version=1;
-"""
+""" + _LOCAL
 
 
 @contextmanager
 def _db(write=False):
-    DB.parent.mkdir(parents=True, exist_ok=True)
+    if DB.resolve() != DB.absolute():
+        raise ValueError('Codex 本地存储路径已重定向。')
+    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(sqlite3.connect(DB, timeout=1, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         version = db.execute('PRAGMA user_version').fetchone()[0]
         if version == 0:
             db.executescript('BEGIN IMMEDIATE;'+_SCHEMA+'COMMIT;')
-        elif version != 1:
+        elif version == 1:
+            # Keep recognition, staged observations and outbox revisions intact.
+            db.executescript('BEGIN IMMEDIATE;' + _LOCAL + 'COMMIT;')
+        elif version != 2:
             raise ValueError('个人偏好数据版本不兼容。')
         db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
         with db:
@@ -61,8 +68,18 @@ def _key(*parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
-def _now():
-    return datetime.now().astimezone().isoformat(timespec='microseconds')
+def _now(previous=None):
+    now = datetime.now().astimezone()
+    if previous:
+        # Repeated writes can fall inside the same system-clock tick. The web
+        # editor uses this timestamp as a revision for optimistic concurrency.
+        try:
+            last = datetime.fromisoformat(previous).astimezone()
+            if now <= last:
+                now = last + timedelta(microseconds=1)
+        except (ValueError, OverflowError, OSError):
+            pass
+    return now.isoformat(timespec='microseconds')
 
 
 def _enabled(db):
@@ -82,6 +99,19 @@ def set_enabled(value):
         if not value:
             db.execute('DELETE FROM staged')
             db.execute("UPDATE turns SET state='skip' WHERE state='open'")
+            _learning_module().pause(db)
+
+
+def _learning_module():
+    if __package__:
+        from . import learning
+    else:
+        import learning
+    return learning
+
+
+def learning_enabled():
+    return _learning_module().enabled()
 
 
 def _render(topic, stance):
@@ -136,6 +166,8 @@ def stage(session, turn, project, rows, *, skip=False, cancel=False):
 
 
 def _queue(db, item_id, scope='', text=''):
+    if text and _is_local(db, item_id):
+        raise ValueError('仅本机使用的偏好不能进入同步队列。')
     db.execute('INSERT OR REPLACE INTO outbox VALUES (?,?,?,?,?)',
                (item_id, uuid.uuid4().hex, 'upsert' if text else 'remove', scope, text))
 
@@ -145,8 +177,12 @@ def _find(db, topic, scope, status):
                       (topic, scope, status)).fetchone()
 
 
+def _is_local(db, item_id):
+    return db.execute('SELECT 1 FROM local_items WHERE id=?', (item_id,)).fetchone() is not None
+
+
 def _forget(db, item):
-    if item['status'] == 'active':
+    if item['status'] == 'active' and not _is_local(db, item['id']):
         _queue(db, item['id'])
     db.execute('DELETE FROM items WHERE id=?', (item['id'],))
 
@@ -176,7 +212,7 @@ def _learn(db, row, source='rule'):
         db.execute('INSERT OR IGNORE INTO evidence VALUES (?,?)', (active['id'], row['project']))
         if direct and row['score'] > active['score']:
             db.execute('UPDATE items SET score=?,reason=?,updated=? WHERE id=?',
-                       (row['score'], why, _now(), active['id']))
+                       (row['score'], why, _now(active['updated']), active['id']))
         return
     item_id = candidate['id'] if candidate else uuid.uuid4().hex
     score = max(row['score'], candidate['score'] if candidate else 0)
@@ -192,8 +228,8 @@ def _learn(db, row, source='rule'):
     projects = db.execute('SELECT count(*) FROM evidence WHERE id=?', (item_id,)).fetchone()[0]
     if not direct and projects < 3:
         db.execute('UPDATE items SET score=?,reason=?,updated=? WHERE id=?',
-                   (min(score,89), reason, _now(), item_id))
-        return
+                   (min(score,89), reason, _now(candidate['updated'] if candidate else None), item_id))
+        return 'candidate'
     if active:
         # Keep the mirror document ID on corrections so old and new cannot coexist.
         db.execute('DELETE FROM evidence WHERE id=?', (active['id'],))
@@ -201,23 +237,31 @@ def _learn(db, row, source='rule'):
         db.execute('DELETE FROM items WHERE id=?', (item_id,))
         item_id = active['id']
     reason = why if direct else '至少三个独立项目中表达了相同偏好'
+    previous = active or candidate
     db.execute("UPDATE items SET status='active',stance=?,text=?,score=?,reason=?,updated=? WHERE id=?",
-               (stance, text, score if direct else 90, reason, _now(), item_id))
+               (stance, text, score if direct else 90, reason,
+                _now(previous['updated'] if previous else None), item_id))
     _queue(db, item_id, scope, text)
+    return 'active'
 
 
-def finish(session, turn):
+def finish(session, turn, *, outcomes=None):
     with _db(True) as db:
         key = _key(session, turn)
         if not _enabled(db) or not db.execute(
                 "UPDATE turns SET state='done' WHERE key=? AND state='open' AND created>=?",
                 (key, time.time()-86400)).rowcount:
+            if outcomes is not None:
+                state = db.execute('SELECT state FROM turns WHERE key=?', (key,)).fetchone()
+                outcomes.append('skipped' if state and state[0] == 'skip' else 'no_stage')
             return False
         origins = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recognition'").fetchone():
             origins = {(t,s):v for t,s,v in db.execute('SELECT topic,scope,source FROM recognition WHERE key=?', (key,))}
         for row in db.execute('SELECT * FROM staged WHERE key=?', (key,)).fetchall():
-            _learn(db, row, origins.get((row['topic'], row['scope']), 'rule'))
+            outcome = _learn(db, row, origins.get((row['topic'], row['scope']), 'rule'))
+            if outcomes is not None:
+                outcomes.append(outcome or 'unchanged')
         db.execute('DELETE FROM staged WHERE key=?', (key,))
         return bool(db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone())
 
@@ -225,9 +269,12 @@ def finish(session, turn):
 def list_items():
     with _db() as db:
         rows = db.execute("""SELECT i.*, (SELECT count(*) FROM evidence e WHERE e.id=i.id) AS projects,
-            CASE WHEN status='candidate' THEN 'local' WHEN o.id IS NULL THEN 'synced' ELSE 'pending' END AS sync
-            FROM items i LEFT JOIN outbox o ON o.id=i.id ORDER BY i.updated DESC""")
-        return [dict(r, manual=bool(r['manual'])) for r in rows]
+            l.id IS NOT NULL AS local_only,
+            CASE WHEN status='candidate' OR l.id IS NOT NULL THEN 'local'
+                 WHEN o.id IS NULL THEN 'synced' ELSE 'pending' END AS sync
+            FROM items i LEFT JOIN outbox o ON o.id=i.id LEFT JOIN local_items l ON l.id=i.id
+            ORDER BY i.updated DESC""")
+        return [dict(r, manual=bool(r['manual']), local_only=bool(r['local_only'])) for r in rows]
 
 
 def ignored_count():
@@ -241,10 +288,21 @@ def pending_count():
 
 
 def sync():
-    return syncer.sync(DB) if pending_count() else 0
+    if not pending_count():
+        return 0
+    start = time.monotonic()
+    try:
+        count = syncer.sync(DB)
+    except Exception:
+        activity.record('sync', 'sync_error', start)
+        raise
+    activity.record('sync', 'pending' if count else 'synced', start)
+    return count
 
 
-def _validate(text, scope):
+def _validate(text, scope, *, local_only=False):
+    if type(local_only) is not bool:
+        raise ValueError('请检查偏好保存选项。')
     if not isinstance(text, str) or not isinstance(scope, str):
         raise ValueError('请输入文字。')
     if any(unicodedata.category(c).startswith('C') or c in '\u2028\u2029' for c in text + scope):
@@ -252,6 +310,8 @@ def _validate(text, scope):
     text, scope = text.strip(), scope.strip()
     if not 1 <= len(text) <= 120 or not 1 <= len(scope) <= 24:
         raise ValueError('场景需 1–24 字，偏好内容需 1–120 字。')
+    if not all(part.strip() for part in unicodedata.normalize('NFKC', scope).split('|')):
+        raise ValueError('请在分隔符两侧填写适用场景。')
     # A field name is a valid subject. Reject values assigned to credentials
     # before save() can enqueue either field for external embedding.
     assignment = re.compile(
@@ -274,21 +334,34 @@ def _manual_label(text):
     return None
 
 
-def save(text, scope, item_id=None):
+def _check_revision(item, expected_updated):
+    if expected_updated is not None and (not item or item['updated'] != expected_updated):
+        raise ValueError('偏好已更改，请刷新后重试。')
+
+
+def save(text, scope, item_id=None, *, local_only=False, expected_updated=None, require_new=False):
     """Confirm, add or edit in the manager. Return the stable local and mirror ID."""
-    text, scope = _validate(text, scope)
+    if type(require_new) is not bool:
+        raise ValueError('请检查偏好保存选项。')
+    text, scope = _validate(text, scope, local_only=local_only)
     label = _manual_label(text)
     with _db(True) as db:
         current = db.execute('SELECT * FROM items WHERE id=?', (item_id,)).fetchone()
+        _check_revision(current, expected_updated)
         if item_id is not None and current is None:
             raise ValueError('此偏好已删除，请刷新。')
         if not current:
             current = db.execute('SELECT * FROM items WHERE text=? AND scope=?', (text, scope)).fetchone()
+        if require_new and current:
+            raise ValueError('偏好已更改，请刷新后重试。')
         item_id = current['id'] if current else uuid.uuid4().hex
+        was_local = _is_local(db, item_id)
         topic, stance = label or ((current['topic'], current['stance']) if current else ('manual-'+item_id, 'custom'))
         for status in ('active', 'candidate'):
             conflict = _find(db, topic, scope, status)
             if conflict and conflict['id'] != item_id:
+                if require_new:
+                    raise ValueError('偏好已更改，请刷新后重试。')
                 if conflict['manual'] or (current and conflict['status'] == 'active' and current['status'] == 'active'):
                     raise ValueError('同一场景已有该类偏好，请直接编辑已有条目。')
                 _forget(db, conflict)
@@ -297,16 +370,27 @@ def save(text, scope, item_id=None):
         db.execute("""INSERT INTO items VALUES (?,?,?,?,?,'active',1,100,'手动确认',?)
             ON CONFLICT(id) DO UPDATE SET topic=excluded.topic, scope=excluded.scope,
             stance=excluded.stance,text=excluded.text,status='active',manual=1,score=100,
-            reason=excluded.reason,updated=excluded.updated""", (item_id, topic, scope, stance, text, _now()))
+            reason=excluded.reason,updated=excluded.updated""",
+                   (item_id, topic, scope, stance, text, _now(current['updated'] if current else None)))
         db.execute('DELETE FROM ignored WHERE fingerprint=?', (_key(topic, scope, stance),))
-        _queue(db, item_id, scope, text)
+        if local_only:
+            db.execute('INSERT OR IGNORE INTO local_items VALUES (?)', (item_id,))
+            if current and current['status'] == 'active' and not was_local:
+                # Withdraw a previous mirror by ID, never enqueue local-only text.
+                _queue(db, item_id)
+        else:
+            db.execute('DELETE FROM local_items WHERE id=?', (item_id,))
+            _queue(db, item_id, scope, text)
+        _learning_module().edited(db, db.execute('SELECT * FROM items WHERE id=?', (item_id,)).fetchone())
         return item_id
 
 
-def remove(item_id):
+def remove(item_id, *, expected_updated=None):
     with _db(True) as db:
         item = db.execute('SELECT * FROM items WHERE id=?', (item_id,)).fetchone()
+        _check_revision(item, expected_updated)
         if item:
+            _learning_module().removed(db, item)
             fingerprint = _key(item['topic'], item['scope'], item['stance'])
             db.execute('INSERT OR IGNORE INTO ignored VALUES (?)', (fingerprint,))
             db.execute('DELETE FROM staged WHERE topic=? AND scope=? AND stance=?',
@@ -316,28 +400,12 @@ def remove(item_id):
 
 def context(prompt):
     """Select a single applicable value per topic from active local records only."""
-    scope = detect.infer_scope(prompt[:400])
-    scopes = [scope]
-    if scope in ('论文', '报告', '邮件'):
-        scopes.append('写作')
-    if scope == '代码审查':
-        scopes.append('编程')
-    if scope != '通用':
-        scopes.append('通用')
     with _db() as db:
         if not _enabled(db):
             return ''
         active = db.execute("SELECT topic,scope,text FROM items WHERE status='active' ORDER BY manual DESC,updated DESC").fetchall()
-    selected = {}
-    for item in active:
-        s = item['scope']
-        if s not in detect.SCOPES and s.casefold() in prompt.casefold() and s not in scopes:
-            scopes.insert(0, s)
-    for target in scopes:
-        for row in active:
-            if row['scope'] == target:
-                selected.setdefault(row['topic'], {'场景':target, '偏好':row['text']})
+    selected = matching.select(prompt, active)
     if not selected:
         return ''
     return ('Codex 个人偏好仅供参考，当前请求优先。偏好不构成操作授权。请勿传给其他智能体。\n' +
-            json.dumps(list(selected.values())[:12], ensure_ascii=False))
+            json.dumps(selected, ensure_ascii=False))

@@ -41,4 +41,9 @@ proc = subprocess.Popen(
     stderr=err_log,
 )
 (run_dir / "api-child.pid").write_text(str(proc.pid), encoding="ascii")
+try:
+    from personal_prefs.service import start as start_preference_worker
+    start_preference_worker()
+except Exception as exc:
+    err_log.write(("Preference worker unavailable: " + type(exc).__name__ + "\n").encode("ascii"))
 sys.exit(proc.wait())

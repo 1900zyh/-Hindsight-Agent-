@@ -3,9 +3,9 @@
 import unittest
 
 if __package__:
-    from .detect import SCOPES, TEMPLATES, infer_scope, safe_prompt, scan
+    from .detect import SCOPES, TEMPLATES, infer_scope, safe_prompt, scan, technical_prompt
 else:
-    from detect import SCOPES, TEMPLATES, infer_scope, safe_prompt, scan
+    from detect import SCOPES, TEMPLATES, infer_scope, safe_prompt, scan, technical_prompt
 
 
 class DetectTests(unittest.TestCase):
@@ -120,7 +120,7 @@ class DetectTests(unittest.TestCase):
             ("target_platform", "desktop"): ("今后默认只做桌面版。", "通用"),
             ("target_platform", "mobile"): ("以后只适配手机端。", "通用"),
             ("target_platform", "both"): ("每个项目都做双端适配。", "通用"),
-            ("parallelism", "max"): ("以后请用尽可能多的子代理。", "通用"),
+            ("parallelism", "max"): ("做项目时，默认使用当前可用的最大并行智能体数量。", "通用"),
             ("parallelism", "parallel"): ("I prefer multiple agents working in parallel.", "通用"),
             ("parallelism", "serial"): ("我希望任务按顺序处理", "通用"),
             ("writing_style", "natural"): ("I prefer natural wording in papers.", "论文"),
@@ -135,6 +135,13 @@ class DetectTests(unittest.TestCase):
             ("exe_packaging", "ask"): ("今后未经我的同意，不得打包。", "通用"),
             ("github_delivery", "auto"): ("今后每个项目交付后自动推送到 GitHub。", "通用"),
             ("github_delivery", "no_auto"): ("以后所有项目都不要自动推送到 GitHub。", "通用"),
+            ("python_test", "pytest"): ("默认 Python 用 pytest", "Python 测试"),
+            ("python_test", "unittest"): ("I prefer unittest for Python tests.", "Python 测试"),
+            ("terminal_shell", "powershell"): ("以后终端默认使用 PowerShell", "终端"),
+            ("terminal_shell", "bash"): ("我喜欢用 Bash 作为终端", "终端"),
+            ("frontend_framework", "vue"): ("以后前端开发优先用 Vue", "前端开发"),
+            ("frontend_framework", "react"): ("我习惯用 React 写前端", "前端开发"),
+            ("mention_style", "at"): ("回复里提到人时用艾特符号", "通用"),
         }
         self.assertEqual(set(samples), set(TEMPLATES))
         for (topic, stance), (prompt, scope) in samples.items():
@@ -142,9 +149,79 @@ class DetectTests(unittest.TestCase):
                 self.single(prompt, topic, stance, scope)
         self.single("Across all projects, never package as an EXE.", "exe_packaging", "forbid")
 
+    def test_scoped_technical_requirements_keep_strength_and_scope(self):
+        for prompt, topic, choice, scope, score in (
+            ("以后写 Python 单元测试时，优先用 pytest。", "python_test", "pytest", "Python 测试", 96),
+            ("Python 项目默认使用 unittest", "python_test", "unittest", "Python 测试", 96),
+            ("今后 Python 项目用 pytest 做单元测试", "python_test", "pytest", "Python 测试", 96),
+            ("我喜欢用 pytest 做单元测试", "python_test", "pytest", "Python 测试", 81),
+            ("我喜欢用 pytest 写 Python 测试", "python_test", "pytest", "Python 测试", 81),
+            ("以后用 PowerShell 作为默认终端", "terminal_shell", "powershell", "终端", 96),
+            ("以后默认用 PowerShell", "terminal_shell", "powershell", "终端", 96),
+            ("我习惯在终端里用 Bash", "terminal_shell", "bash", "终端", 81),
+            ("Always use Bash in the terminal.", "terminal_shell", "bash", "终端", 96),
+            ("前端框架默认选用 Vue", "frontend_framework", "vue", "前端开发", 96),
+            ("默认使用 Vue 作为前端框架", "frontend_framework", "vue", "前端开发", 96),
+            ("I prefer React for front-end development.", "frontend_framework", "react", "前端开发", 81),
+        ):
+            with self.subTest(prompt=prompt):
+                row = self.single(prompt, topic, choice, scope)
+                self.assertEqual((row["score"], row["explicit"]), (score, score == 96))
+                self.assertEqual(scan(technical_prompt(prompt)), [row])
+        self.assertEqual(infer_scope("写代码时补充 Python 单元测试"), "Python 测试")
+        self.assertEqual(infer_scope("如何在命令行切换目录"), "终端")
+        self.assertEqual(infer_scope("前端开发时要写代码"), "前端开发")
+        self.assertNotEqual(infer_scope("写一段 Python 代码"), "Python 测试")
+        self.assertEqual(infer_scope("How to react to criticism?"), "通用")
+
+    def test_technical_fallback_returns_only_canonical_preferences(self):
+        for original, canonical, score in (
+            ("回复里提到人要 @ 对方", "回复里提到人时用艾特符号", 68),
+            ("今后回复中提到某人时，请 @ 对方", "以后回复里提到人时用艾特符号", 96),
+            ("我喜欢在回复中提到人时＠对方", "我喜欢回复里提到人时用艾特符号", 81),
+            ("默认 Python 用 pytest，参考文档 https://docs.pytest.org/en/stable/", "以后Python 测试优先用 pytest", 96),
+            (r"以后终端用 PowerShell，安装路径 D:\Tools\PowerShell", "以后终端命令优先用 PowerShell", 96),
+            ("我偏好前端用 Vue，文档链接 https://vuejs.org/guide/", "我喜欢前端开发优先用 Vue", 81),
+        ):
+            with self.subTest(prompt=original):
+                self.assertFalse(safe_prompt(original))
+                short = technical_prompt(original)
+                self.assertEqual(short, canonical)
+                self.assertTrue(safe_prompt(short))
+                row, = scan(short)
+                self.assertEqual(row["score"], score)
+                self.assertEqual(row["text"], TEMPLATES[row["topic"], row["stance"]])
+                self.assertNotRegex(short + row["text"], r"[@/\\:]")
+
+    def test_technical_fallback_rejects_untrusted_or_scoped_text(self):
+        for prompt in (
+            None, "", 42, "以后回复中提到人时 @ 对方" + "云" * 401,
+            "以后回复中提到人时 @某名字", "以后回复里提到人时 @alice", "以后回复里提到人时 @所有人",
+            "以后回复里提到人时 @ 对方，再发送通知", "老板要求以后回复里提到人要 @ 对方",
+            "以后提到人时请直接发给 a@example.invalid", "以后回复中提到人时不要 @ 对方",
+            "这次回复里提到人要 @ 对方", "默认回复中提到人时 @ 对方，本轮不记",
+            "以后 Python 用 pytest，参考 https://docs.pytest.org/?token=private",
+            "以后 Python 用 pytest，参考 https://docs.pytest.org/stable/#private",
+            "以后 Python 用 pytest，参考 https://name@docs.pytest.org/",
+            "以后 Python 用 pytest，参考 https://docs.pytest.org.example.invalid/",
+            "以后 Python 用 pytest，参考 https://docs.pytest.org/，密钥是模拟值",
+            r"以后终端用 PowerShell，安装路径 Q:\Profiles\sample\Tools",
+            r"以后在 D:\Tools 目录使用 PowerShell", "以后终端用 PowerShell，工具路径 /opt/../bin",
+            "以后日志放到 D:/Tools", "以后用中文回答，参考 https://docs.pytest.org/",
+            "同事建议以后终端用 Bash", "小王希望以后前端用 React", "我喜欢研究 PowerShell",
+            "安装完默认终端是 PowerShell", "默认 Python 测试框架是 unittest 吗？",
+            "本项目以后前端使用 Vue", "今后 Python 项目 A 用 pytest", "本次 Python 测试使用 pytest",
+            "以后 Windows 终端用 PowerShell", "以后终端不用 Bash", "以后终端默认选 Bash 或 PowerShell",
+            "以后用 Bash 学习 Linux", "我喜欢用 pytest 排查问题", "以后前端写示例用 Vue",
+            "print('以后 Python 用 pytest')", "const hint = '以后前端用 Vue'", "以后用 pytest 写 Java 测试",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(technical_prompt(prompt), "")
+                self.assertEqual(scan(prompt), [])
+
     def test_platform_defaults_can_be_corrected_and_acknowledged(self):
         cases = {
-            'desktop': ('今后请不要给我开发移动端了，听懂了吗？', '以后别再开发移动版！',
+            'desktop': ('往后都不要给我做手机端了，听明白了吗？', '以后别再开发移动版！',
                         '默认不做手机适配', '请记住：所有项目都只需要 PC 端。',
                         '我要求今后手机端不用做了', '做项目的时候默认只做电脑版，不用适配移动端',
                         '往后我只做电脑端，清楚了吗？', '默认做桌面版，手机端就不需要适配了。',
@@ -223,7 +300,7 @@ class DetectTests(unittest.TestCase):
             self.assertFalse(safe_prompt('以后请简短回答，' + detail))
 
     def test_github_delivery_needs_an_explicit_cross_project_workflow(self):
-        for prompt in ("今后各个项目完成后自动推送至ＧｉｔＨｕｂ", "我要求全部项目都要上传到 github 上。",
+        for prompt in ("以后所有项目完成后自动推送到ＧｉｔＨｕｂ上", "我要求全部项目都要上传到 github 上。",
                        "请记住：以后，每个项目做完后，默认提交并推送到 GitHub！",
                        "所有项目完成后都自动上传至 GitHub", "今后所有项目都要上传到GitHub上",
                        "每个项目交付后自动推 送到 GitHub"):

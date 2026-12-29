@@ -14,8 +14,8 @@ TEMPLATES = {
     ("response_language", "en"): "默认用英文回答。",
     ("ui_style", "minimal"): "界面设计偏好简洁清爽，避免花哨。",
     ("ui_style", "rich"): "界面设计偏好丰富醒目的视觉效果。",
-    ("target_platform", "desktop"): "默认只适配电脑端。明确要求适配手机端时再增加对应布局。",
-    ("target_platform", "mobile"): "默认只适配手机端。明确要求适配电脑端时再增加对应布局。",
+    ("target_platform", "desktop"): "所有项目默认只做电脑端，除非我明确要求，否则不做手机端适配。",
+    ("target_platform", "mobile"): "所有项目默认只做手机端，除非我明确要求，否则不做电脑端适配。",
     ("target_platform", "both"): "所有项目默认同时适配电脑端和手机端。",
     ("parallelism", "max"): "做项目时优先使用当前可用的最大并行智能体数量。",
     ("parallelism", "parallel"): "可独立处理的任务优先并行完成。",
@@ -32,6 +32,13 @@ TEMPLATES = {
     ("exe_packaging", "ask"): "未经我明确允许，不要打包。",
     ("github_delivery", "auto"): "希望所有项目完成并通过检查后，自动提交并推送到 GitHub。",
     ("github_delivery", "no_auto"): "希望所有项目都不自动推送到 GitHub。",
+    ("python_test", "pytest"): "Python 测试优先用 pytest。",
+    ("python_test", "unittest"): "Python 测试优先用 unittest。",
+    ("terminal_shell", "powershell"): "终端命令优先用 PowerShell。",
+    ("terminal_shell", "bash"): "终端命令优先用 Bash。",
+    ("frontend_framework", "vue"): "前端开发优先用 Vue。",
+    ("frontend_framework", "react"): "前端开发优先用 React。",
+    ("mention_style", "at"): "回复里提到人时，在称呼前写艾特符号。",
 }
 
 _CONTEXT = {
@@ -39,6 +46,10 @@ _CONTEXT = {
     "技术问题": r"(?<!非)技术(?:性)?(?:问题|问答|类|方面)|(?<!non-)\btechnical (?:questions?|topics?|answers?)\b",
     "普通问题": r"(?:普通|一般|非技术|日常)(?:性)?(?:问题|问答|类)|\b(?:ordinary|general|everyday|non-technical) questions?\b",
     "代码审查": r"代码(?:审查|评审|审核)|审查代码|\bcode reviews?\b",
+    "Python 测试": r"\b(?:pytest|unittest)\b|\bpython\b[^,。.!;\n]{0,12}(?:测试|\btests?\b)|测试\s*python\b",
+    "Python": r"\bpython(?:3)?\b|\b(?:pytest|unittest)\b",
+    "终端": r"终端|命令行|\b(?:powershell|pwsh|bash|shell|terminal|command line)\b",
+    "前端开发": r"前端|\b(?:front[ -]?end|vue|react(?!\s+to\b))\b",
     "编程": r"编程|写代码|\b(?:coding|programming)\b",
     "报告": r"报告|\breports?\b",
     "邮件": r"邮件|\be-?mails?\b",
@@ -253,6 +264,78 @@ def packaging_preference(prompt: str) -> list[dict]:
     return _instruction("exe_packaging", "ask", text)
 
 
+_LEAD = (r"(?:请你?|我(?:希望你?|更?喜欢|偏好|习惯|偏爱))?"
+         r"(?:以后|今后|往后|从现在起|每次|一律|平时)?(?:默认)?")
+_PICK = _LEAD + r"(?:都)?(?:要|请)?(?:优先|统一)?(?:用|使用|采用|选用|改用|换用|设为|改成)"
+_TOOLS = (
+    ("python_test", "Python 测试", ("pytest", "unittest"),
+     r"(?:(?:写|跑|做)?python(?:项目)?(?:的)?(?:单元测试|测试框架|测试)?|(?:用python)?(?:写|跑|做)(?:单元)?测试)",
+     r"(?:(?:写|跑|做)(?:python)?(?:单元)?测试)?",
+     r"forpython(?:unit)?tests?"),
+    ("terminal_shell", "终端", ("powershell", "bash"),
+     r"(?:在)?(?:终端(?:命令)?|命令行|shell)(?:里|中)?", r"(?:(?:作为|当作)(?:默认)?(?:终端|命令行|shell))?",
+     r"(?:intheterminal|asmy(?:default)?shell)"),
+    ("frontend_framework", "前端开发", ("vue", "react"),
+     r"(?:写|做)?前端(?:开发|框架)?", r"(?:(?:写|做)前端(?:开发)?|(?:作为|当作)前端框架)",
+     r"forfront-?end(?:development)?"),
+)
+_TOOL_REQUESTS = {
+    (topic, choice, scope): re.compile(
+        rf"{_LEAD}{subject}(?:时|的时候)?,?{_PICK}{choice}(?:{tail})?|{_PICK}{choice}{tail}|"
+        rf"(?:iprefer(?:using)?|i?alwaysuse|bydefaultuse){choice}{english}"
+    )
+    for topic, scope, choices, subject, tail, english in _TOOLS for choice in choices
+}
+_MENTION = re.compile(
+    rf"{_LEAD}(?:在)?(?:回复|答复)(?:里|中)?(?:提到|提及)(?:人|某人|成员|对方|他人)时?,?"
+    rf"{_LEAD}(?:都)?(?:要|请)?(?:优先)?(?:用|使用)?(?:@(?:对方|符号)?|艾特符号)"
+)
+
+
+def _technical_label(text):
+    compact = text.rstrip("。!.").replace(" ", "")
+    if _MENTION.fullmatch(compact):
+        return "mention_style", "at", "通用"
+    return next((label for label, pattern in _TOOL_REQUESTS.items() if pattern.fullmatch(compact)), None)
+
+
+# Only a detached, labelled reference to public documentation or a generic
+# install location may follow a tool preference. No handles, user directories,
+# query strings, fragments or arbitrary file / link text are admitted.
+_REFERENCE = re.compile(
+    r"[,;。]\s*(?:(?:参考(?:文档|链接)?|文档(?:链接)?)\s*:?\s*https?://"
+    r"(?:docs\.(?:python|pytest)\.org|learn\.microsoft\.com|(?:zh\.)?vuejs\.org|react\.dev|www\.gnu\.org)"
+    r"(?:/(?:en|stable|latest|guide|docs|zh-cn|en-us|powershell|software|bash|learn|3)){0,4}/?|"
+    r"(?:安装路径|工具路径|安装目录)\s*:?\s*(?:[a-z]:[/\\]|/)"
+    r"(?:tools|apps|bin|program files|usr|opt)(?:[/\\](?:bin|python|pytest|powershell|bash|vue|react)){0,3}[/\\]?)\Z"
+)
+
+
+def technical_prompt(prompt: str) -> str:
+    """Rebuild one safe technical request from a closed vocabulary or abstain."""
+    text = _normalize(prompt).rstrip("。!.")
+    if not text or "\n" in text or "\t" in text:
+        return ""
+    ref = _REFERENCE.search(text)
+    if ref:
+        text = text[:ref.start()].strip()
+    label = _technical_label(text)
+    if not label:
+        return ""
+    topic, choice, _ = label
+    if _LONG_TERM.search(text):
+        lead = "以后"
+    elif _PERSONAL.search(text):
+        lead = "我喜欢"
+    elif topic == "mention_style" and _DIRECT.search(text):
+        lead = ""
+    else:
+        return ""
+    if topic == "mention_style":
+        return lead + "回复里提到人时用艾特符号"
+    return lead + TEMPLATES[topic, choice].removesuffix("。")
+
+
 def _checked(prompt: str) -> str:
     text = _normalize(prompt)
     # The delivery grammar also accepts spaces within Chinese phrases.
@@ -267,7 +350,7 @@ def _checked(prompt: str) -> str:
         return ""
     if re.search(r"(?:中文|英文|英语|汉语)(?:的)?问题|\b(?:chinese|english) questions?\b", text):
         return ""  # Language-dependent scopes are not in the canonical vocabulary.
-    if _PROJECT.search(_GLOBAL.sub("", text)):
+    if _PROJECT.search(_GLOBAL.sub("", text)) and not _technical_label(text):
         return ""
     if re.search(r"打包|\b(?:exe|package|packaging)\b", text):
         if not (_LONG_TERM.search(text) and _NO_EXE.search(text)):
@@ -375,6 +458,8 @@ def scan(prompt: str) -> list[dict]:
     text = _checked(prompt)
     if not text:
         return github_delivery(prompt)
+    if label := _technical_label(text):
+        return [_candidate(*label, bool(_LONG_TERM.search(text)), _PERSONAL.search(text))]
     found = {}
     for sentence in re.split(r"[。!\n]|\.(?!exe\b)", text):
         # Keep the optional comma inside a first-person writing habit from

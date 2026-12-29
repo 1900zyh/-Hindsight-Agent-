@@ -175,6 +175,95 @@ class PreferenceTests(unittest.TestCase):
         self.assertNotIn(BRIEF, prefs.context(QUESTION))
         self.assertEqual(prefs.ignored_count(), 1)
 
+    def test_local_only_can_be_applied_and_removed_without_creating_a_sync_request(self):
+        key = prefs.save('归档目录用 ./fixture', '摄影|相机', local_only=True, require_new=True)
+        item = self.single()
+        self.assertEqual(item['id'], key)
+        self.assertTrue(item['local_only'])
+        self.assertEqual(item['sync'], 'local')
+        self.assertIn('./fixture', prefs.context('相机设置'))
+        self.assertNotIn('./fixture', prefs.context('怎样写论文'))
+        self.assertEqual(prefs.pending_count(), 0)
+        with self.assertRaisesRegex(ValueError, '仅本机'), prefs._db(True) as db:
+            prefs._queue(db, key, '摄影', '应拦截的短句')
+        prefs.remove(key, expected_updated=item['updated'])
+        self.assertEqual(prefs.pending_count(), 0)
+        self.assertEqual(prefs.list_items(), [])
+
+    def test_switch_to_local_only_queues_removal_by_id_never_the_new_text(self):
+        key = prefs.save('测试样式甲', '示例', require_new=True)
+        first = self.single()
+        self.assertFalse(first['local_only'])
+        prefs.save('测试样式乙', '示例', key, local_only=True, expected_updated=first['updated'])
+        with closing(sqlite3.connect(prefs.DB)) as db:
+            self.assertEqual(db.execute('SELECT id,action,scope,text FROM outbox').fetchall(),
+                             [(key, 'remove', '', '')])
+        item = self.single()
+        self.assertEqual(item['sync'], 'local')
+        prefs.save('测试样式丙', '示例', key, expected_updated=item['updated'])
+        with closing(sqlite3.connect(prefs.DB)) as db:
+            self.assertEqual(db.execute('SELECT id,action,scope,text FROM outbox').fetchall(),
+                             [(key, 'upsert', '示例', '测试样式丙')])
+        self.assertFalse(self.single()['local_only'])
+
+    def test_stale_save_and_remove_are_rejected_before_mutating(self):
+        key = prefs.save('手动选择甲', '示例', require_new=True)
+        first = self.single()
+        prefs.save('手动选择乙', '示例', key, expected_updated=first['updated'])
+        second = self.single()
+        self.assertNotEqual(first['updated'], second['updated'])
+        error = '^偏好已更改，请刷新后重试。$'
+        for _ in range(2):
+            before = prefs.DB.read_bytes()
+            with self.assertRaisesRegex(ValueError, error):
+                prefs.save('不应保存', '示例', key, local_only=True, expected_updated=first['updated'])
+            with self.assertRaisesRegex(ValueError, error):
+                prefs.remove(key, expected_updated=first['updated'])
+            self.assertEqual(prefs.DB.read_bytes(), before)
+            if prefs.list_items():
+                self.assertEqual(self.single(), second)
+                prefs.remove(key, expected_updated=second['updated'])
+        self.assertEqual(prefs.list_items(), [])
+
+    def test_require_new_cannot_claim_duplicate_or_replace_active_or_candidate(self):
+        self.submit('one', A, WEAK)
+        candidate = self.single()
+        for text in (BRIEF, DETAILED):
+            with self.assertRaises(ValueError):
+                prefs.save(text, '通用', require_new=True)
+            self.assertEqual(self.single(), candidate)
+        self.submit('two', B, '以后回答简短一些')
+        active = self.single()
+        for text in (BRIEF, DETAILED):
+            with self.assertRaises(ValueError):
+                prefs.save(text, '通用', require_new=True)
+        with self.assertRaises(ValueError):
+            prefs.save('新值', '通用', active['id'], require_new=True)
+        self.assertEqual(self.single(), active)
+        # Existing non-web callers retain their original upsert behavior.
+        self.assertEqual(prefs.save(BRIEF, '通用'), active['id'])
+        self.assertTrue(self.single()['manual'])
+
+    def test_migration_keeps_pending_queue_staged_recognition_and_votes(self):
+        self.submit('one', A, WEAK)
+        key = prefs.save('格式示例', '测试')
+        self.stage('two', B, WEAK)
+        with closing(sqlite3.connect(prefs.DB)) as db:
+            # A disposable v1 fixture with an interrupted user turn.
+            db.executescript('DROP TABLE local_items; PRAGMA user_version=1;')
+            queued = db.execute('SELECT * FROM outbox').fetchall()
+            before = db.execute('SELECT * FROM recognition').fetchall()
+        self.assertTrue(before)
+        self.assertEqual(len(prefs.list_items()), 2)
+        with closing(sqlite3.connect(prefs.DB)) as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone(), (2,))
+            self.assertEqual(db.execute('SELECT * FROM recognition').fetchall(), before)
+            self.assertEqual(db.execute('SELECT * FROM outbox').fetchall(), queued)
+        prefs.finish('s', 'two')
+        items = prefs.list_items()
+        self.assertEqual(next(i['projects'] for i in items if i['status'] == 'candidate'), 2)
+        self.assertEqual(next(i['sync'] for i in items if i['id'] == key), 'pending')
+
     def test_specific_scope_overrides_only_its_own_topic(self):
         self.submit("one", A, "以后技术问题给我详细解释")
         self.submit("two", A, "以后回答简短一些")

@@ -38,6 +38,18 @@ class ManualValidationTests(unittest.TestCase):
                     with self.subTest(text=text, scope=scope), self.assertRaisesRegex(ValueError, '凭据值'):
                         prefs.save(text, scope)
 
+    def test_validation_for_local_mode_and_aliased_scopes(self):
+        for local in (True, False):
+            self.assertEqual(prefs._validate('示例', '摄影|相机', local_only=local), ('示例', '摄影|相机'))
+            with self.assertRaisesRegex(ValueError, '凭据值'):
+                prefs._validate('password=fixture', '普通', local_only=local)
+            for malformed in ('|相机', '摄影| |相机', '摄影｜'):
+                with self.assertRaises(ValueError):
+                    prefs._validate('示例', malformed, local_only=local)
+        for key in ('require_new', 'local_only'):
+            with self.assertRaises(ValueError):
+                prefs.save('示例', '通用', **{key: 'false'})
+
     def test_size_and_single_line_rules_apply_to_both_fields(self):
         for invalid in (None, '', '   ', 'a\nb', 'a\rb', 'a\tb', 'a\u200bb', 'a\u2028b', 'a\u2029b', 'a\0b'):
             for text, scope in [(invalid, '通用'), ('示例', invalid)]:

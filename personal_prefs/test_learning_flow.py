@@ -134,8 +134,8 @@ class LearningFlowTests(unittest.TestCase):
         self.assertFalse(prefs.context('请润色邮件。'))
 
     def test_project_only_temporary_and_question_prompts_do_not_add_evidence(self):
-        for prompt in ('这个项目以后默认不做手机端。', '这个软件以后都用橙色主题。',
-                       '这个项目用 Rust 开发原型。', '这次先别打包程序。',
+        for prompt in ('这个项目以后默认不做手机端。', '这个软件以后都用蓝色主题。',
+                       '这个项目用 Python 开发原型。', '这次先别打包程序。',
                        '默认不开发手机端吗？', '你觉得深色界面怎么样呢？'):
             with self.subTest(prompt=prompt):
                 self.assertIsNone(self.run_turn(prompt))
@@ -156,6 +156,29 @@ class LearningFlowTests(unittest.TestCase):
         self.sync.assert_not_called()
         self.run_turn('往后用中文回答。')
         self.single('response_language', 'zh')
+
+    def test_activity_for_a_real_local_lifecycle_uses_only_canonical_outcomes(self):
+        def latest():
+            return prefs.activity.recent(limit=1)[0]['reason']
+
+        event, _ = self.submit('我喜欢简短回答')
+        self.assertEqual(latest(), 'staged')
+        self.stop(event)
+        self.assertEqual(latest(), 'candidate')
+        self.run_turn('以后用中文回答')
+        self.assertEqual(latest(), 'active')
+        self.run_turn('解释风的成因。')
+        self.assertEqual(latest(), 'no_match')
+        self.run_turn('本轮不记。')
+        self.assertEqual(latest(), 'skipped')
+        self.run_turn('归档消息，今后只做手机端。')
+        self.assertEqual(latest(), 'archive')
+        prefs.set_enabled(False)
+        self.run_turn('下一个问题。')
+        self.assertEqual(latest(), 'paused')
+        logs = (prefs.DB.parent / 'activity.jsonl').read_text(encoding='utf8')
+        for private in ('chat-', 'turn-', 'a' * 64, '简短回答', '用中文', '风的成因', '手机端', str(prefs.DB)):
+            self.assertNotIn(private, logs)
 
     def test_conditional_packaging_requires_explicit_permission(self):
         self.run_turn('今后每个项目未经允许都不能打包。')
