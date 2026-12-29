@@ -60,14 +60,30 @@ async function main(){
       await page.getByRole('button',{name:'LLM 设置',exact:true}).filter({visible:true}).click()
       await page.getByLabel('记忆提取模型',{exact:true}).waitFor()
     }
+    async function home(reload=false,navigate=false){
+      if(navigate){
+        await page.goBack({waitUntil:'networkidle'})
+        await page.waitForURL(/\/dashboard(?:\?.*)?$/)
+      }else await page.goto(base+'/dashboard',{waitUntil:'networkidle'})
+      if(reload)await page.reload({waitUntil:'networkidle'})
+      await page.getByRole('button',{name:'LLM 设置',exact:true}).filter({visible:true}).click()
+      await page.getByLabel('Codex 个人偏好模型',{exact:true}).waitFor()
+      assert.equal(await page.getByLabel('记忆提取模型',{exact:true}).count(),0)
+      await page.getByText('请进入具体项目页面，设置该项目的记忆提取、心智模型和反思模型。',{exact:true}).waitFor()
+      if(process.env.HS_SCREENSHOT)await page.screenshot({path:process.env.HS_SCREENSHOT,fullPage:true})
+      await page.getByRole('button',{name:'关闭',exact:true}).filter({visible:true}).click()
+    }
+    await home()
+    await home(true)
     await open();assert.equal(writes.length,0)
     if(process.env.HS_LIVE_READONLY){
       assert.equal(await page.getByLabel('记忆提取模型',{exact:true}).inputValue(),'default')
       assert.equal(await page.getByLabel('Codex 个人偏好模型',{exact:true}).inputValue(),'default')
       assert.equal(await page.getByText(/项目模型切换尚未加载/).count(),0)
       assert.deepEqual(errors,[])
+      await home(false,true)
       if(process.env.HS_SCREENSHOT)await page.screenshot({path:process.env.HS_SCREENSHOT,fullPage:true})
-      console.log('PASS installed browser UI and actual read-only local settings API')
+      console.log('PASS installed dashboard direct load, reload, return from project, project UI and read-only local settings API')
       return
     }
     await page.getByLabel('记忆提取模型',{exact:true}).selectOption('synthetic-one')
@@ -99,6 +115,8 @@ async function main(){
     await open('codex-next')
     assert.equal(await page.getByLabel('反思模型',{exact:true}).inputValue(),'default')
     assert.equal(await page.getByLabel('Codex 个人偏好模型',{exact:true}).inputValue(),'synthetic-two')
+    await page.getByRole('button',{name:'关闭',exact:true}).filter({visible:true}).click()
+    await home()
     if(process.env.HS_SCREENSHOT)await page.screenshot({path:process.env.HS_SCREENSHOT,fullPage:true})
     assert.deepEqual(errors,[]);assert.deepEqual(external,[])
     console.log('PASS synthetic browser selection, four scopes, isolation, shared preferences, add profile, test connection, restore, secret clearing')

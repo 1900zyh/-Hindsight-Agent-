@@ -199,6 +199,25 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaises(ValueError):ui.render_client(b'unknown')
         with self.assertRaises(ValueError):ui.render_host(b'unknown')
 
+    def test_live_route_cache_updates_when_templates_already_current(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            base=root/ui.PACKAGE/'standalone/.next/server'
+            cached=base/'route-cache/APP_PAGE/sample/dashboard.html'
+            cached.parent.mkdir(parents=True)
+            old='ad8aa16c87037.js';new='c620e485d63d8.js'
+            cached.write_bytes(('<script src="'+old+'"></script>').encode())
+            backup=base/'route-cache.before-test/dashboard.html'
+            backup.parent.mkdir();backup.write_bytes(cached.read_bytes())
+            edits=ui.cached_references(root,{old,new},new)
+            self.assertEqual(len(edits),1)
+            for rel,(before,after) in edits.items():
+                self.assertEqual(len(before),len(after))
+                (root/rel).write_bytes(after)
+            self.assertEqual(ui.cached_references(root,{old,new},new),{})
+            self.assertIn(old.encode(),backup.read_bytes())
+            self.assertIn(new.encode(),cached.read_bytes())
+
     def test_runtime_integrations_preserve_existing_routing(self):
         spec=importlib.util.spec_from_file_location('runtime_install',ROOT/'web-ui/install_llm_runtime.py')
         runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)

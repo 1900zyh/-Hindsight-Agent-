@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -63,6 +64,32 @@ def render_host(data):
     return text.replace(anchor, addition + anchor).encode()
 
 
+def cached_references(root, names, target):
+    """Reconcile the live Next route cache as well as its packaged templates."""
+    cache = root / PACKAGE / 'standalone/.next/server/route-cache'
+    if not cache.exists():
+        return {}
+    if cache.is_symlink() or not cache.resolve().is_relative_to(root.resolve()):
+        raise ValueError('Expected local route cache')
+    changes = {}
+    for directory, folders, files in os.walk(cache, followlinks=False):
+        folders[:] = [name for name in folders if not (Path(directory)/name).is_symlink()]
+        for name in files:
+            path = Path(directory)/name
+            if path.suffix not in ('.html', '.rsc', '.js', '.json'):
+                continue
+            rel = path.relative_to(root)
+            before = local(root, rel).read_bytes()
+            after = before
+            for previous in names:
+                after = after.replace(previous.encode(), target.encode())
+            if before != after:
+                if len(before) != len(after):
+                    raise ValueError('Cached RSC length changed')
+                changes[rel] = (before, after)
+    return changes
+
+
 def plan(root, app_root, python):
     root = root.resolve()
     before = local(root, STATE).read_bytes()
@@ -101,6 +128,22 @@ def plan(root, app_root, python):
         if not hits:
             raise ValueError('Header reference missing')
     info.update(file=new.name, sha256=digest)
+    # Cached HTML/RSC can outlive a restart and still name an earlier bundle.
+    # Recognize only header resources retained in the verified build inventory.
+    header_names = set()
+    for filename, expected in outputs.items():
+        rel = Path(filename)
+        if rel.parent != CHUNKS or rel.suffix != '.js':
+            continue
+        candidate = local(root, rel)
+        if not candidate.exists():
+            continue
+        content = candidate.read_bytes()
+        if ('/* Hindsight local script: ' + ASSET + ' */').encode() in content:
+            if sha(content) != expected:
+                raise ValueError('Changed prior header asset')
+            header_names.add(rel.name)
+    changes.update(cached_references(root, header_names, new.name))
     host = local(root, HOST).read_bytes()
     host_after = render_host(host)
     inventory_rel = PACKAGE / 'standalone/local-preferences/install.json'
