@@ -4,12 +4,12 @@
 
 ## 大模型主要识别模式
 
-新模式固定使用智谱 glm-4.7-flash，后台异步采集和处理 Codex 主用户会话。提取模型接收必要的脱敏用户消息片段，待处理文本与证据使用 Windows DPAPI 加密保存。接口失败时保留队列重试，不自动切换其他模型。
+新模式固定使用智谱 glm-4.7-flash，以 Codex 项目的逐条事实记忆为主，发现候选后按需核验来源用户消息。普通提问不再重复排队，心智摘要页和 DSH 保持独立。提取模型接收必要的脱敏用户消息片段，待处理文本与证据使用 Windows DPAPI 加密保存。接口失败时保留队列重试，不自动切换其他模型。
 
 启用前请阅读 [大模型识别说明](LLM识别说明.md) 的数据范围和凭据说明。在已有两条钩子的环境中运行以下命令即可启用。
 
 ~~~powershell
-.\.venv\Scripts\python.exe -I -B -X utf8 personal_prefs/service.py --enable
+.\.venv\Scripts\python.exe -I -B -X utf8 personal_prefs/service.py --use-project-facts --enable
 .\.venv\Scripts\python.exe -I -B -X utf8 personal_prefs/service.py --status
 ~~~
 

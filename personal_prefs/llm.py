@@ -159,6 +159,9 @@ def validate(data, messages):
         if row['duration'] == 'once' or row['scope_type'] == 'project':
             continue
         sid, topic, scope = row.get('source_id'), row.get('topic'), row.get('scope')
+        if isinstance(scope,str):
+            scope={'写报告':'报告','报告写作':'报告','写论文':'论文','写邮件':'邮件',
+                   '代码评审':'代码审查','审查代码':'代码审查','项目交付':'交付'}.get(scope,scope)
         text, evidence, action = row.get('text'), row.get('evidence'), row.get('action')
         if (sid not in sources or not isinstance(topic, str) or not _TOPIC.fullmatch(topic)
                 or not isinstance(scope, str) or not 1 <= len(scope) <= 24
@@ -200,12 +203,19 @@ def validate(data, messages):
     return output
 
 
-def extract(messages, *, transport=None):
+def extract(messages, *, transport=None, facts=False):
     if (not isinstance(messages, list) or not 1 <= len(messages) <= 8
             or any(not isinstance(m, dict) or not isinstance(m.get('id'), str)
                    or not _ID.fullmatch(m['id']) or not isinstance(m.get('text'), str) for m in messages)):
         raise ModelError('invalid_input')
-    payload = dict(model=MODEL, messages=[{'role': 'system', 'content': SYSTEM},
+    system = SYSTEM
+    if facts:
+        system = SYSTEM.replace('只从用户本人的直接表达中提取可长期复用的工作偏好。',
+            '输入是从项目会话提取的事实记录。仅分析明确归属于用户的工作偏好，允许用户要求、用户偏好等第三人称事实。')
+        system += ('\n这是事实层候选发现，不是用户原话授权。不要把助手报告、建议、项目进展、系统说明、'
+                   '既有偏好列表或复制的历史摘要当作新的偏好证据。来源无法判断时不输出。'
+                   '证据必须逐字来自事实记录。范围和时间不确定时explicit=false，保留条件和例外。')
+    payload = dict(model=MODEL, messages=[{'role': 'system', 'content': system},
         {'role': 'user', 'content': json.dumps({'messages': messages}, ensure_ascii=False)}],
         response_format={'type': 'json_object'}, thinking={'type': 'disabled'},
         temperature=0, max_tokens=4096, stream=False)

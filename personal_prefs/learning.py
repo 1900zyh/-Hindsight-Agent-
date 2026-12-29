@@ -135,7 +135,7 @@ def enqueue(session, turn, project, text, occurred, *, source='hook', project_na
                 VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
                 (result, sh, th, project, str(project_name)[:80], payload,
                  'ready' if state == 'done' else 'waiting', float(occurred), time.time(),
-                 'hook' if source == 'hook' else 'scan', int(len(chunks) > 1)))
+                 source if source in ('hook','control') else 'scan', int(len(chunks) > 1)))
     return result
 
 
@@ -218,7 +218,7 @@ def _apply(db, job, row):
                       (scope, topic, prefs._key(text))).fetchone()
     if tomb and (job['occurred'] <= tomb[0] or not row['explicit']):
         return 'removed'
-    direct = row['explicit'] and not job['chunked']
+    direct = row['explicit'] and not job['chunked'] and row.get('verified',True)
     if row['action'] == 'retract':
         if not direct:
             return 'ambiguous_retraction'
@@ -237,8 +237,9 @@ def _apply(db, job, row):
             return 'removed'
         db.execute('DELETE FROM ignored WHERE fingerprint=?', (fingerprint,))
     if active and (active['text'] == text or active['stance'] == stance):
-        db.execute('INSERT OR IGNORE INTO evidence VALUES (?,?)', (active['id'], job['project']))
-        db.execute('INSERT OR REPLACE INTO learning_revisions VALUES (?,?,?)', (topic, scope, job['occurred']))
+        if row.get('verified',True):
+            db.execute('INSERT OR IGNORE INTO evidence VALUES (?,?)', (active['id'], job['project']))
+            db.execute('INSERT OR REPLACE INTO learning_revisions VALUES (?,?,?)', (topic, scope, job['occurred']))
         return 'unchanged'
     if candidate and candidate['stance'] != stance:
         prefs._forget(db, candidate)
@@ -247,9 +248,10 @@ def _apply(db, job, row):
     if not candidate:
         db.execute("INSERT INTO items VALUES (?,?,?,?,?,'candidate',0,81,?,?)",
                    (item_id, topic, scope, stance, text, '大模型识别到的工作偏好，等待独立项目证据', prefs._now()))
-    db.execute('INSERT OR IGNORE INTO evidence VALUES (?,?)', (item_id, job['project']))
+    if row.get('verified',True):
+        db.execute('INSERT OR IGNORE INTO evidence VALUES (?,?)', (item_id, job['project']))
     projects = db.execute('SELECT count(*) FROM evidence WHERE id=?', (item_id,)).fetchone()[0]
-    if not direct and projects < 3:
+    if not direct and (projects < 3 or not row.get('verified',True)):
         return 'candidate'
     if active:
         db.execute('DELETE FROM evidence WHERE id=?', (active['id'],))
@@ -279,7 +281,7 @@ def _take():
             return []
         db.execute("UPDATE learning_jobs SET status='retry',lease=0 WHERE status='running' AND lease<?", (now,))
         first = db.execute("SELECT * FROM learning_jobs WHERE status IN ('ready','retry') AND next_attempt<=? "
-                           "ORDER BY (source='hook') DESC,occurred,id LIMIT 1", (now,)).fetchone()
+                           "ORDER BY (source IN ('hook','control')) DESC,occurred,id LIMIT 1", (now,)).fetchone()
         if first is None:
             return []
         rows = db.execute("SELECT * FROM learning_jobs WHERE session=? AND status IN ('ready','retry') "
@@ -304,20 +306,39 @@ def drain_once(*, extractor=None):
     started = time.monotonic()
     try:
         messages = [{'id': job['id'], 'text': _unseal(job['payload'])} for job in jobs]
+        fact_batch = jobs[0]['source']=='fact'
         # Previous direct user messages supply limited context, never stored preferences.
         with prefs._db() as db:
             context = db.execute('SELECT id,payload FROM learning_context WHERE session=? AND occurred<=? '
                                  'AND occurred>=? ORDER BY occurred DESC LIMIT 2',
                                  (jobs[0]['session'], min(j['occurred'] for j in jobs), time.time() - 86400)).fetchall()
+        if fact_batch:
+            context=[]
         known = {m['id'] for m in messages}
         for row in context:
             if row['id'] not in known:
                 messages.insert(0, {'id': row['id'], 'text': _unseal(row['payload'])})
+        if jobs[0]['source']=='control' and not context:
+            if __package__:
+                from . import facts
+            else:
+                import facts
+            try:
+                messages=facts.control_context(jobs[0])+messages
+            except (OSError,ValueError,KeyError,sqlite3.Error):
+                pass
         # Avoid an oversized request when recent context itself came from a
         # very long input. Current jobs always take precedence over context.
-        while len(messages) > len(jobs) and sum(len(m['text']) for m in messages) > 18000:
+        while len(messages) > len(jobs) and (len(messages)>8 or sum(len(m['text']) for m in messages) > 18000):
             messages.pop(0)
-        rows = (extractor or llm.extract)(messages)
+        if fact_batch:
+            if __package__:
+                from . import facts
+            else:
+                import facts
+            rows=facts.analyze(messages,jobs,extractor=extractor)
+        else:
+            rows = extractor(messages) if extractor else llm.extract(messages)
         # Context sources explain references, their already-processed output is ignored.
         source_text = {m['id']: m['text'] for m in messages}
         outcomes = []
@@ -335,20 +356,41 @@ def drain_once(*, extractor=None):
                         continue
                     if not isinstance(row.get('evidence'), str) or row['evidence'] not in source_text[job['id']]:
                         raise llm.ModelError('invalid_evidence')
-                    result = _apply(db, job, row)
+                    applied_job = dict(job)
+                    if fact_batch and row.get('verified'):
+                        applied_job['occurred']=row['event_time']
+                        applied_job['chunked']=0
+                    result = _apply(db, applied_job, row)
                     outcomes.append(result)
                     job_outcomes.append(result)
                     proof_topic, _ = _identity(row)
                     db.execute('INSERT OR REPLACE INTO learning_proofs VALUES (?,?,?,?,?,?,?)',
                         (job['id'], proof_topic, row['scope'], job['project'], job['occurred'],
                          _seal(row['evidence']), row['action']))
-                db.execute('INSERT OR REPLACE INTO learning_context VALUES (?,?,?,?)',
-                           (job['id'], job['session'], job['payload'], job['occurred']))
+                    if fact_batch:
+                        if row.get('original_evidence'):
+                            db.execute('INSERT OR REPLACE INTO fact_verification VALUES (?,?,?,?,?)',
+                                (job['id'],proof_topic,row['scope'],_seal(row['original_evidence']),row['event_time']))
+                        item=prefs._find(db,proof_topic,row['scope'],'active' if result in ('active','unchanged') else 'candidate')
+                        if item and result in ('active','candidate'):
+                            reason=('项目事实已匹配用户原话' if row.get('verified') and row['explicit'] else
+                                    '已核验的三个独立项目事实' if result=='active' else '项目事实待核验，候选仅供审核')
+                            db.execute('UPDATE items SET reason=? WHERE id=?',(reason,item['id']))
+                            db.execute('INSERT OR IGNORE INTO fact_support VALUES (?,?,?,?)',
+                                       (item['id'],job['id'],int(row['explicit']),int(row.get('verified',False))))
+                        elif item and result=='unchanged' and db.execute('SELECT 1 FROM fact_support WHERE item=?',(item['id'],)).fetchone():
+                            db.execute('INSERT OR IGNORE INTO fact_support VALUES (?,?,?,?)',
+                                       (item['id'],job['id'],int(row['explicit']),int(row.get('verified',False))))
+                if not fact_batch:
+                    db.execute('INSERT OR REPLACE INTO learning_context VALUES (?,?,?,?)',
+                               (job['id'], job['session'], job['payload'], job['occurred']))
                 db.execute('DELETE FROM learning_context WHERE session=? AND id NOT IN '
                            '(SELECT id FROM learning_context WHERE session=? ORDER BY occurred DESC LIMIT 2)',
                            (job['session'], job['session']))
                 db.execute("UPDATE learning_jobs SET status='done',payload=NULL,lease=0,reason=? WHERE id=?",
                            (next((v for v in ('active','candidate','retracted','unchanged') if v in job_outcomes), 'no_match'), job['id']))
+                if fact_batch:
+                    db.execute('DELETE FROM fact_candidates WHERE job=?',(job['id'],))
             db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)', ('last_success', str(time.time())))
             db.execute("DELETE FROM learning_meta WHERE key IN ('last_error','provider_code','api_not_before')")
             db.execute('DELETE FROM learning_context WHERE occurred<?', (time.time() - 86400,))
@@ -409,8 +451,18 @@ def evidence(item_id):
     result = []
     for row in rows:
         try:
-            result.append({'project': row['project_name'], 'at': row['occurred'],
-                           'text': _unseal(row['evidence']), 'action': row['action']})
+            detail={'project': row['project_name'], 'at': row['occurred'],
+                    'text': _unseal(row['evidence']), 'action': row['action']}
+            with prefs._db() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='fact_sources'").fetchone():
+                    source=db.execute('SELECT bank,memory,document FROM fact_sources WHERE job=?',(row['source_id'],)).fetchone()
+                    if source:
+                        detail.update(bank=source['bank'],memory=source['memory'],document=source['document'])
+                    original=db.execute('SELECT evidence FROM fact_verification WHERE job=? AND topic=? AND scope=?',
+                                        (row['source_id'],row['topic'],row['scope'])).fetchone()
+                    if original:
+                        detail['text']+='\n已核验用户原话\n'+_unseal(original['evidence'])
+            result.append(detail)
         except Exception:
             continue
     return result

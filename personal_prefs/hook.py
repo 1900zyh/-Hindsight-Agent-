@@ -283,14 +283,16 @@ def _process(event, prefs, session, turn, name, started):
 
 def _process_llm(event, store, session, turn, name, started):
     if __package__:
-        from . import learning, llm, service
+        from . import facts, learning, llm, service
     else:
-        import learning, llm, service
+        import facts, learning, llm, service
     if not store.enabled():
         activity.record('prompt' if name != 'Stop' else 'stop', 'paused', started)
         return
     if name == 'Stop':
         completed = event.get('stop_reason') not in ('cancelled', 'interrupted', 'error', 'aborted')
+        if facts.mode():
+            facts.control_turn(session,turn,stop=True,private=not completed)
         learning.finish_turn(session, turn, completed=completed)
         service.start()
         activity.record('stop', 'llm_queued' if completed else 'interrupted', started)
@@ -306,16 +308,23 @@ def _process_llm(event, store, session, turn, name, started):
     if llm._ENVELOPE.search(prompt):
         activity.record('prompt', 'archive', started)
         return
+    fact_mode=facts.mode()
+    if fact_mode:
+        facts.control_turn(session,turn)
     if llm._OPT_OUT.search(prompt):
+        if fact_mode:
+            facts.control_turn(session,turn,private=True)
         learning.finish_turn(session, turn, completed=False)
         activity.record('prompt', 'skipped', started)
         return
     clean = llm.prepare(prompt)
     queued = False
-    if clean:
+    correction=bool(re.search(r'更正|纠正|撤回|撤销|改主意|不再|改成|改为|改用|取消.{0,15}偏好|'
+                              r'(?i:no longer|retract|withdraw|correction)',prompt))
+    if clean and (not fact_mode or correction):
         try:
             key = project.key(event.get('cwd'))
-            queued = bool(learning.enqueue(session, turn, key, prompt, time.time(),
+            queued = bool(learning.enqueue(session, turn, key, prompt, time.time(),source='control' if fact_mode else 'hook',
                                            project_name=Path(event['cwd']).name))
         except ValueError:
             activity.record('prompt', 'not_eligible', started)

@@ -10,9 +10,9 @@ import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import activity, collector, learning, prefs, syncer
+    import activity, collector, facts, learning, prefs, syncer
 else:
-    from . import activity, collector, learning, prefs, syncer
+    from . import activity, collector, facts, learning, prefs, syncer
 
 
 def start():
@@ -67,7 +67,10 @@ def run(*, once=False, scan_only=False):
             if learning.enabled():
                 try:
                     if time.monotonic() - scanned >= 5 or once or scan_only:
-                        collector.scan_once()
+                        if facts.mode():
+                            facts.scan_once()
+                        else:
+                            collector.scan_once()
                         scanned = time.monotonic()
                     if not scan_only:
                         done = learning.drain_once()
@@ -88,6 +91,7 @@ def run(*, once=False, scan_only=False):
 
 def status():
     result = learning.status()
+    result['input_source']='project_facts' if facts.mode() else 'sessions'
     try:
         path = prefs.DB.parent / 'learning-heartbeat.json'
         beat = json.loads(path.read_text('utf8'))
@@ -106,11 +110,14 @@ def main(argv=None):
     parser.add_argument('--daemon', action='store_true')
     parser.add_argument('--enable', action='store_true')
     parser.add_argument('--disable', action='store_true')
+    parser.add_argument('--use-project-facts',action='store_true')
     args = parser.parse_args(argv)
     if args.enable and args.disable:
         parser.error('请只指定一种学习状态。')
     if args.enable or args.disable:
         learning.configure(args.enable)
+    if args.use_project_facts:
+        facts.activate()
     if args.status:
         print(json.dumps(status(), ensure_ascii=False))
     elif args.daemon or args.once or args.scan_only:

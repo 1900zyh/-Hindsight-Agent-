@@ -197,6 +197,7 @@ class Manager:
             labels = {'waiting': '等待回合结束', 'ready': '等待识别', 'running': '正在识别',
                       'retry': '等待重试', 'done': '处理完成', 'cancelled': '已跳过'}
             lines = ['识别模型  ' + data['model'],
+                     '主要来源  ' + ('项目事实记忆' if data.get('input_source')=='project_facts' else '用户会话'),
                      '学习方式  ' + ('大模型为主' if data['enabled'] else '本机兼容模式'),
                      '后台服务  ' + ('正在运行' if data.get('worker', {}).get('recent') else '暂无近期运行记录'),
                      '接口失败时保留队列重试，不切换其他模型。', '']
@@ -211,7 +212,10 @@ class Manager:
                 lines.append('供应商错误代码  ' + errors['provider_code'])
             if errors.get('api_not_before'):
                 lines.append('下次重试时间  ' + datetime.fromtimestamp(float(errors['api_not_before'])).strftime('%m-%d %H:%M:%S'))
-            lines.extend(['', '仅发送必要的脱敏用户消息片段。候选及证据留在本机。',
+            if data.get('input_source')=='project_facts':
+                lines.extend(['', '事实采集错误数  '+errors.get('fact_scan_errors','尚未采集'),
+                              '仅在发现偏好候选时核验对应用户原话。'])
+            lines.extend(['', '仅发送必要的脱敏事实及核验片段。候选及证据留在本机。',
                           '此窗口不显示聊天原文、密钥或完整项目路径。'])
             window = tk.Toplevel(self.root, bg=BG)
             window.title('Codex 个人偏好学习状态')
@@ -457,6 +461,8 @@ class Manager:
                 for proof in learning.evidence(self.current['id']):
                     at = datetime.fromtimestamp(proof['at']).strftime('%Y-%m-%d %H:%M')
                     details += '\n\n' + (proof['project'] or '未命名项目') + '  ' + at + '\n' + proof['text']
+                    if proof.get('memory'):
+                        details+='\n事实编号  '+proof['memory']+'\n项目库  '+proof['bank']
             except Exception:
                 pass
             messagebox.showinfo('识别依据', details, parent=self.root)
