@@ -65,3 +65,17 @@ py -3.11 -I -B -X utf8 .\web-ui\repair_dsh_status.py apply --source-root $source
 ~~~powershell
 py -3.11 -I -B -X utf8 .\web-ui\qa\test_repair_dsh_status.py
 ~~~
+
+## 个人偏好大模型事件兼容
+
+启用 Codex 大模型偏好识别后，运行状态可能包含 learn 事件。旧版网页会拒绝这一新事件，导致首页和详情页显示本机状态不可用，即使后台接口仍正常返回。
+
+完成现有网页构建及其他补丁后，运行下列命令更新首页与详情页的事件校验。更新会生成新的缓存资源地址，保留原资源，并校验更新前后的文件摘要。请只重启网页服务，记忆 API 和数据库可以继续运行。
+
+~~~powershell
+.\.venv\Scripts\python.exe -I -B -X utf8 web-ui/preference_events.py --dry-run
+.\.venv\Scripts\python.exe -I -B -X utf8 web-ui/preference_events.py
+.\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s web-ui/qa -p test_preference_events.py
+~~~
+
+补丁同时兼容 Codex 与 DSH 的既有事件，并继续拒绝未知事件。重新构建控制台或重新应用其他前端补丁后，请再次运行该兼容补丁。校验通过后刷新浏览器页面即可读取新资源。
