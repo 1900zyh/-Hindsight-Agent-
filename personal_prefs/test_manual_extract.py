@@ -9,6 +9,7 @@ import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import facts,learning,manual,prefs,service
+import llm
 
 
 def concurrent_request(path):
@@ -24,6 +25,7 @@ class ManualExtractionTests(unittest.TestCase):
         self.enterContext(patch.object(learning,'_seal',lambda value:value[::-1].encode('utf8')))
         self.enterContext(patch.object(learning,'_unseal',lambda value:bytes(value).decode('utf8')[::-1]))
         self.enterContext(patch('socket.socket',side_effect=AssertionError('network disabled')))
+        self.enterContext(patch.object(llm,'compare',side_effect=lambda rows,_:[dict(id=r['id'],match='',relation='distinct') for r in rows]))
         self.wake=self.enterContext(patch.object(service,'start',return_value=True))
         learning.configure(True);facts.activate()
 

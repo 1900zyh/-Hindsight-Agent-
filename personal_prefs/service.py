@@ -10,9 +10,9 @@ import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import activity, collector, facts, learning, manual, prefs, syncer
+    import activity, collector, comparison, facts, learning, manual, prefs, syncer
 else:
-    from . import activity, collector, facts, learning, manual, prefs, syncer
+    from . import activity, collector, comparison, facts, learning, manual, prefs, syncer
 
 
 def start():
@@ -78,6 +78,7 @@ def run(*, once=False, scan_only=False):
                             collector.scan_once()
                         scanned = time.monotonic()
                     if not scan_only:
+                        comparison.sweep_once()
                         done = learning.drain_once()
                         if done and prefs.pending_count():
                             prefs.sync()

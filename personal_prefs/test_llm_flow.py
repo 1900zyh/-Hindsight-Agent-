@@ -22,6 +22,7 @@ class PrimaryFlowTests(unittest.TestCase):
         self.enterContext(patch.object(hook.project, 'key', return_value='a' * 64))
         self.wake = self.enterContext(patch.object(service, 'start', return_value=True))
         self.enterContext(patch('socket.socket', side_effect=AssertionError('network disabled')))
+        self.enterContext(patch.object(llm,'compare',side_effect=lambda rows,_:[dict(id=r['id'],match='',relation='distinct') for r in rows]))
         self.legacy = self.enterContext(patch.object(hook, '_candidates', side_effect=AssertionError('legacy recognizer called')))
         learning.configure(True)
         self.event = dict(hook_event_name='UserPromptSubmit', session_id='session', turn_id='one',

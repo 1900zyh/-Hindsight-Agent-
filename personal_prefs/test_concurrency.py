@@ -37,7 +37,8 @@ class ConcurrencyTests(unittest.TestCase):
                         text='交付时附上复现步骤。', evidence=m['text'], explicit=False, action='upsert') for m in messages]
                 processed = 0
                 for _ in range(40):
-                    count = learning.drain_once(extractor=extract)
+                    count = learning.drain_once(extractor=extract,comparer=lambda rows,_:
+                        [dict(id=r['id'],match='',relation='distinct') for r in rows])
                     processed += count
                     if not count:
                         break

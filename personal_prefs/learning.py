@@ -182,6 +182,8 @@ def _timestamp(value):
 
 
 def _identity(row):
+    if row.get('_canonical_topic'):
+        return row['_canonical_topic'],row['_canonical_stance']
     label = prefs._manual_label(row['text'])
     topic = label[0] if label else row['topic']
     stance = label[1] if label else 'llm-' + prefs._key(row['text'])[:24]
@@ -218,6 +220,9 @@ def _equivalent(left, right):
 
 
 def _apply(db, job, row):
+    review=row.get('_review')
+    if review:
+        row=dict(row,explicit=False,verified=False,action='upsert')
     text, scope = prefs._validate(row['text'], row['scope'])
     topic, stance = _identity(row)
     same = db.execute('SELECT * FROM items WHERE text=? AND scope=?', (text, scope)).fetchone()
@@ -225,6 +230,10 @@ def _apply(db, job, row):
         topic, stance = same['topic'], same['stance']
     active = prefs._find(db, topic, scope, 'active')
     candidate = prefs._find(db, topic, scope, 'candidate')
+    if candidate and candidate['reason'] in ('与已有偏好存在补充，保留原项并等待审核','与已有偏好存在冲突，保留原项并等待审核'):
+        review='supplement' if '补充' in candidate['reason'] else 'conflict'
+        row['_review']=review
+        row=dict(row,explicit=False,verified=False,action='upsert')
     for existing in (active, candidate):
         if existing and _equivalent(existing['text'], text):
             text, stance = existing['text'], existing['stance']
@@ -234,8 +243,8 @@ def _apply(db, job, row):
     if job['occurred'] < latest:
         return 'older_evidence'
     tomb = db.execute('SELECT occurred FROM learning_tombstones WHERE scope=? AND '
-                      '(topic=? OR fingerprint=?) ORDER BY occurred DESC LIMIT 1',
-                      (scope, topic, prefs._key(text))).fetchone()
+                      '(topic=? OR topic=? OR fingerprint=?) ORDER BY occurred DESC LIMIT 1',
+                      (scope, topic, row.get('_source_topic',topic),prefs._key(text))).fetchone()
     if tomb and (job['occurred'] <= tomb[0] or not row['explicit']):
         return 'removed'
     direct = row['explicit'] and not job['chunked'] and row.get('verified',True)
@@ -272,6 +281,12 @@ def _apply(db, job, row):
         db.execute('INSERT OR IGNORE INTO evidence VALUES (?,?)', (item_id, job['project']))
     projects = db.execute('SELECT count(*) FROM evidence WHERE id=?', (item_id,)).fetchone()[0]
     if not direct and (projects < 3 or not row.get('verified',True)):
+        if review:
+            if __package__:
+                from . import comparison
+            else:
+                import comparison
+            db.execute('UPDATE items SET reason=? WHERE id=?',(comparison.REASONS[review],item_id))
         return 'candidate'
     if active:
         db.execute('DELETE FROM evidence WHERE id=?', (active['id'],))
@@ -320,7 +335,7 @@ def _take(*, job_id=None):
         return selected
 
 
-def drain_once(*, extractor=None, job_id=None):
+def drain_once(*, extractor=None, job_id=None, comparer=None):
     jobs = _take(job_id=job_id)
     if not jobs:
         return 0
@@ -360,15 +375,27 @@ def drain_once(*, extractor=None, job_id=None):
             rows=facts.analyze(messages,jobs,extractor=extractor)
         else:
             rows = extractor(messages) if extractor else llm.extract(messages)
+        if __package__:
+            from . import comparison
+        else:
+            import comparison
         # Context sources explain references, their already-processed output is ignored.
         source_text = {m['id']: m['text'] for m in messages}
+        order={job['id']:index for index,job in enumerate(jobs)}
+        rows=sorted((row for row in rows if row.get('source_id') in order),key=lambda row:order[row['source_id']])
+        for row in rows:
+            if not isinstance(row.get('evidence'),str) or row['evidence'] not in source_text[row['source_id']]:
+                raise llm.ModelError('invalid_evidence')
+        rows,expected=comparison.plan(rows,jobs,comparer=comparer)
         outcomes = []
         stages = []
         processed = 0
+        resolved = {}
         with prefs._db(True) as db:
             if not prefs._enabled(db) or not db.execute('SELECT enabled FROM learning_config').fetchone()[0]:
                 pause(db)
                 return 0
+            comparison.check(db,expected)
             for job in jobs:
                 current = db.execute('SELECT status,lease FROM learning_jobs WHERE id=?', (job['id'],)).fetchone()
                 if not current or current[0] != 'running' or current[1]!=job['lease']:
@@ -384,10 +411,13 @@ def drain_once(*, extractor=None, job_id=None):
                     if fact_batch and row.get('verified'):
                         applied_job['occurred']=row['event_time']
                         applied_job['chunked']=0
-                    result = _apply(db, applied_job, row)
+                    result = comparison.route(db,row,resolved) or _apply(db, applied_job, row)
                     outcomes.append(result)
                     job_outcomes.append(result)
                     proof_topic, _ = _identity(row)
+                    matched=prefs._find(db,proof_topic,row['scope'],'active') or prefs._find(db,proof_topic,row['scope'],'candidate')
+                    resolved[row['_proposal']]=row.get('_target','') if result=='duplicate' else matched['id'] if matched else ''
+                    comparison.record(db,job,row,resolved[row['_proposal']])
                     db.execute('INSERT OR REPLACE INTO learning_proofs VALUES (?,?,?,?,?,?,?)',
                         (job['id'], proof_topic, row['scope'], job['project'], job['occurred'],
                          _seal(row['evidence']), row['action']))
@@ -397,11 +427,13 @@ def drain_once(*, extractor=None, job_id=None):
                                 (job['id'],proof_topic,row['scope'],_seal(row['original_evidence']),row['event_time']))
                         item=prefs._find(db,proof_topic,row['scope'],'active' if result in ('active','unchanged') else 'candidate')
                         if item and result in ('active','candidate'):
-                            reason=('项目事实已匹配用户原话' if row.get('verified') and row['explicit'] else
+                            reason=(comparison.REASONS[row['_review']] if row.get('_review') else
+                                    '项目事实已匹配用户原话' if row.get('verified') and row['explicit'] else
                                     '已核验的三个独立项目事实' if result=='active' else '项目事实待核验，候选仅供审核')
                             db.execute('UPDATE items SET reason=? WHERE id=?',(reason,item['id']))
                             db.execute('INSERT OR IGNORE INTO fact_support VALUES (?,?,?,?)',
-                                       (item['id'],job['id'],int(row['explicit']),int(row.get('verified',False))))
+                                       (item['id'],job['id'],int(row['explicit'] and not row.get('_review')),
+                                        int(row.get('verified',False) and not row.get('_review'))))
                         elif item and result=='unchanged' and db.execute('SELECT 1 FROM fact_support WHERE item=?',(item['id'],)).fetchone():
                             db.execute('INSERT OR IGNORE INTO fact_support VALUES (?,?,?,?)',
                                        (item['id'],job['id'],int(row['explicit']),int(row.get('verified',False))))
@@ -411,7 +443,7 @@ def drain_once(*, extractor=None, job_id=None):
                 db.execute('DELETE FROM learning_context WHERE session=? AND id NOT IN '
                            '(SELECT id FROM learning_context WHERE session=? ORDER BY occurred DESC LIMIT 2)',
                            (job['session'], job['session']))
-                result=next((v for v in ('active','candidate','retracted','unchanged','older_evidence','removed',
+                result=next((v for v in ('active','candidate','retracted','duplicate','unchanged','older_evidence','removed',
                                         'manual_protected','ambiguous_retraction') if v in job_outcomes),'no_match')
                 if fact_batch:
                     detail=db.execute('SELECT stage FROM fact_diagnostics WHERE job=?',(job['id'],)).fetchone()
@@ -430,6 +462,7 @@ def drain_once(*, extractor=None, job_id=None):
             db.execute("DELETE FROM learning_meta WHERE key IN ('last_error','provider_code','api_not_before')")
             db.execute('DELETE FROM learning_context WHERE occurred<?', (time.time() - 86400,))
         reason = 'active' if 'active' in outcomes else 'candidate' if 'candidate' in outcomes else 'llm_done'
+        if 'duplicate' in outcomes and reason=='llm_done':reason='duplicate'
         if reason!='active':
             reason=next((stage for stage in ('origin_missing','verification_rejected','verification_ambiguous',
                                             'discovery_empty') if stage in stages),reason)
@@ -437,7 +470,7 @@ def drain_once(*, extractor=None, job_id=None):
         return processed
     except Exception as exc:
         allowed = {'rate_limited','auth_error','http_error','credential_error','transport_error',
-                   'invalid_reply','invalid_evidence','truncated_reply','lost_condition'}
+                   'invalid_reply','invalid_evidence','truncated_reply','lost_condition','invalid_comparison','comparison_stale'}
         reason = exc.reason if isinstance(exc, llm.ModelError) and exc.reason in allowed else 'processing_error'
         wait = max(getattr(exc, 'retry_after', 0), min(3600, 15 * 2 ** min(8, max(j['attempts'] for j in jobs))))
         if reason == 'rate_limited':

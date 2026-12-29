@@ -29,6 +29,7 @@ class FactsTests(unittest.TestCase):
         self.enterContext(patch.object(learning,'_seal',lambda t:base64.b64encode(t.encode('utf8'))))
         self.enterContext(patch.object(learning,'_unseal',lambda b:base64.b64decode(b).decode('utf8')))
         self.enterContext(patch('socket.socket',side_effect=AssertionError('network disabled')))
+        self.enterContext(patch.object(llm,'compare',side_effect=lambda rows,_:[dict(id=r['id'],match='',relation='distinct') for r in rows]))
         self.enterContext(patch.object(facts.project,'key',side_effect=lambda cwd:{'project-a':A,'project-b':B,'project-c':C}[cwd]))
         self.at=time.time()-100
         learning.configure(True)

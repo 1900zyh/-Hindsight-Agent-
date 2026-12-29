@@ -14,6 +14,9 @@ else:
 # Labels are constants. Neither exceptions nor strings from the prompt/manager
 # are accepted as event details, including when reading a damaged local log.
 _LABELS = {
+    'duplicate': '已识别重复或被现有偏好完整包含，保留已有条目',
+    'comparison_review': '已比对偏好，补充或冲突保留原项并等待审核',
+    'comparison_done': '已有候选的语义比对已完成',
     'discovery_empty': '事实识别完成，模型未发现长期偏好',
     'origin_missing': '已发现候选，未找到可核验的用户原话',
     'verification_rejected': '已发现候选，原话核验未识别到对应偏好',

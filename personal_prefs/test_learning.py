@@ -30,6 +30,7 @@ class LearningTests(unittest.TestCase):
         self.enterContext(patch.object(learning, '_seal', lambda text: base64.b64encode(text.encode('utf8'))))
         self.enterContext(patch.object(learning, '_unseal', lambda blob: base64.b64decode(blob).decode('utf8')))
         self.enterContext(patch('socket.socket', side_effect=AssertionError('network disabled')))
+        self.enterContext(patch.object(llm,'compare',side_effect=lambda rows,_:[dict(id=r['id'],match='',relation='distinct') for r in rows]))
         learning.configure(True)
         self.at = time.time() - 20
 

@@ -118,16 +118,22 @@ def invalidate(db, job):
     db.execute('DELETE FROM fact_candidates WHERE job=?',(job,))
     db.execute('DELETE FROM learning_suspensions WHERE id=?',(job,))
     db.execute('DELETE FROM fact_diagnostics WHERE job=?',(job,))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='comparison_archive_sources'").fetchone():
+        db.execute('DELETE FROM comparison_archives WHERE id IN '
+                   '(SELECT archive FROM comparison_archive_sources WHERE job=?)',(job,))
+        db.execute('DELETE FROM comparison_archive_sources WHERE archive NOT IN (SELECT id FROM comparison_archives)')
     # Only retract a value created solely by these fact sources. Baseline and
     # manually edited preferences are never removed as a side effect.
     items = db.execute('SELECT i.* FROM items i JOIN fact_support s ON s.item=i.id WHERE s.job=?', (job,)).fetchall()
     db.execute('DELETE FROM fact_support WHERE job=?', (job,))
     for item in items:
-        if item['manual'] or item['reason'] not in ('项目事实已匹配用户原话','项目事实待核验，候选仅供审核','已核验的三个独立项目事实'):
+        managed=('项目事实已匹配用户原话','项目事实待核验，候选仅供审核','已核验的三个独立项目事实',
+                 '与已有偏好存在补充，保留原项并等待审核','与已有偏好存在冲突，保留原项并等待审核')
+        if item['manual'] or item['reason'] not in managed:
             continue
         remaining=db.execute('SELECT s.*,j.project FROM fact_support s JOIN learning_jobs j ON j.id=s.job WHERE s.item=?',
                              (item['id'],)).fetchall()
-        if not remaining and item['reason'] in ('项目事实已匹配用户原话', '项目事实待核验，候选仅供审核', '已核验的三个独立项目事实'):
+        if not remaining and item['reason'] in managed:
             prefs._forget(db, item)
         elif remaining:
             owners={r['project'] for r in remaining if r['verified']}
