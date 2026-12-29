@@ -113,6 +113,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _post(payload):
+    # Read the operator's selection for each new call. Preserve the original
+    # transport and credential when no override was saved.
+    try:
+        import importlib.util
+        from pathlib import Path
+        module_path = Path(__file__).resolve().parent.parent / 'manager/llm_settings.py'
+        if module_path.is_file():
+            module_spec = importlib.util.spec_from_file_location('_hindsight_llm_settings', module_path)
+            settings = importlib.util.module_from_spec(module_spec)
+            module_spec.loader.exec_module(settings)
+            chosen = settings.selected(None, 'preferences')
+            if chosen is not None:
+                return settings.post(chosen, payload)
+    except Exception as exc:
+        reason = str(exc) if type(exc).__name__ == 'SettingsError' else 'model_error'
+        raise ModelError('rate_limited' if reason == 'rate_limit' else 'credential_error'
+                         if reason == 'credential' else 'auth_error' if reason == 'auth' else 'transport_error') from None
     request = urllib.request.Request(ENDPOINT, data=json.dumps(payload, ensure_ascii=False).encode('utf8'),
         headers={'Authorization': 'Bearer ' + _key(), 'Content-Type': 'application/json'}, method='POST')
     try:

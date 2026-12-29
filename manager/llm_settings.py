@@ -1,0 +1,381 @@
+"""Local model selection, credential references and Hindsight request routing."""
+import contextlib
+from contextvars import ContextVar
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+_skip_routing = ContextVar('hindsight_local_keep_original_model', default=False)
+SCOPES = ('retain', 'mental', 'reflect')
+ZHIPU = 'https://open.bigmodel.cn/api/paas/v4'
+SILICON = 'https://api.siliconflow.cn/v1'
+PRESETS = {
+    'zhipu-flash': dict(label='智谱 GLM-4.7-Flash', model='glm-4.7-flash', base_url=ZHIPU, credential='zhipu', thinking=True, max_tokens=4096),
+    'silicon-glm9': dict(label='硅基流动 GLM-4-9B', model='THUDM/GLM-4-9B-0414', base_url=SILICON, credential='silicon', thinking=False, max_tokens=4096),
+    'silicon-glm5': dict(label='硅基流动 GLM-5.3-Flash', model='zai-org/GLM-5.3-Flash', base_url=SILICON, credential='silicon', thinking=False, max_tokens=4096),
+}
+
+
+class SettingsError(Exception):
+    pass
+
+
+class OriginalModel:
+    """Keep the vision slot independent even inside a retain operation."""
+    def __init__(self, provider):
+        self.provider_handle = provider
+
+    def __getattr__(self, name):
+        return getattr(self.provider_handle, name)
+
+    def with_config(self, *args, **kwargs):
+        return OriginalModel(self.provider_handle.with_config(*args, **kwargs))
+
+    async def call(self, *args, **kwargs):
+        token = _skip_routing.set(True)
+        try:
+            return await self.provider_handle.call(*args, **kwargs)
+        finally:
+            _skip_routing.reset(token)
+
+    async def call_with_tools(self, *args, **kwargs):
+        token = _skip_routing.set(True)
+        try:
+            return await self.provider_handle.call_with_tools(*args, **kwargs)
+        finally:
+            _skip_routing.reset(token)
+
+
+def state_path(root=ROOT):
+    return root / 'run/llm-settings.json'
+
+
+def load(root=ROOT):
+    path = state_path(root)
+    if not path.exists():
+        return dict(version=1, revision='initial', profiles={}, banks={}, preferences='default')
+    try:
+        if path.is_symlink() or path.stat().st_size > 256 * 1024:
+            raise ValueError
+        state = json.loads(path.read_bytes())
+        if state['version'] != 1 or not isinstance(state['profiles'], dict) or not isinstance(state['banks'], dict):
+            raise ValueError
+        return state
+    except Exception:
+        raise SettingsError('storage') from None
+
+
+def bank_valid(bank):
+    return isinstance(bank, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}', bank) is not None
+
+
+def selected(bank, scope, root=ROOT):
+    state = load(root)
+    identity = state['preferences'] if scope == 'preferences' else state['banks'].get(bank, {}).get(scope, 'default')
+    if identity == 'default':
+        return None
+    spec = {**PRESETS, **state['profiles']}.get(identity)
+    if spec is None:
+        raise SettingsError('invalid')
+    return dict(spec, id=identity)
+
+
+def env_values(root=ROOT):
+    values = {}
+    path = root / '.env'
+    for line in path.read_text('utf8').splitlines() if path.exists() else []:
+        if '=' in line and not line.lstrip().startswith('#'):
+            k, v = line.split('=', 1)
+            values[k.strip()] = v.strip()
+    return values
+
+
+def credential(spec, root=ROOT):
+    ref = spec['credential']
+    if ref == 'none':
+        return ''
+    if ref == 'silicon':
+        env = env_values(root)
+        key = env.get('HINDSIGHT_API_LLM_API_KEY', '')
+        if env.get('HINDSIGHT_API_LLM_BASE_URL', '').rstrip('/') != SILICON or not key:
+            raise SettingsError('credential')
+        return key
+    try:
+        import win32cred
+        target = 'Hindsight/retain/zhipu-glm-4.7-flash' if ref == 'zhipu' else 'Hindsight/llm-settings/' + spec['id']
+        value = win32cred.CredRead(target, win32cred.CRED_TYPE_GENERIC)['CredentialBlob']
+        key = value.decode('utf-16-le') if isinstance(value, bytes) else value
+        if not isinstance(key, str) or not key or any(c.isspace() for c in key):
+            raise ValueError
+        return key
+    except Exception:
+        raise SettingsError('credential') from None
+
+
+def endpoint(value):
+    if not isinstance(value, str) or len(value) > 500 or any(c.isspace() for c in value):
+        raise SettingsError('invalid')
+    u = urllib.parse.urlsplit(value)
+    if (u.scheme not in ('https', 'http') or not u.hostname or u.username or u.password or u.query or u.fragment
+            or (u.scheme == 'http' and u.hostname not in ('localhost', '127.0.0.1', '::1'))):
+        raise SettingsError('invalid')
+    return value.rstrip('/')
+
+
+def atomic(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(dir=path.parent, suffix='.tmp')
+    try:
+        with os.fdopen(handle, 'w', encoding='utf8', newline='\n') as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.write('\n')
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def locked(root=ROOT):
+    path = root / 'run/llm-settings.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as stream:
+        try:
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise SettingsError('busy') from None
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def summary(bank, root=ROOT):
+    if bank is not None and not bank_valid(bank):
+        raise SettingsError('invalid')
+    state = load(root)
+    profiles = []
+    for identity, spec in {**PRESETS, **state['profiles']}.items():
+        try:
+            credential(dict(spec, id=identity), root)
+            ready = True
+        except SettingsError:
+            ready = False
+        profiles.append({k: spec[k] for k in ('label', 'model', 'base_url')} | dict(id=identity, ready=ready))
+    runtime = root / 'run/llm-settings-runtime.json'
+    active = False
+    try:
+        import ctypes
+        info = json.loads(runtime.read_bytes())
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        handle = kernel.OpenProcess(0x1000, False, int(info['pid']))
+        if handle:
+            code = ctypes.c_ulong()
+            active = bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259 and info.get('version') == 1
+            kernel.CloseHandle(handle)
+    except Exception:
+        pass
+    env = env_values(root)
+    base = env.get('HINDSIGHT_API_LLM_MODEL', '沿用服务配置')
+    return dict(ok=True, revision=state['revision'], profiles=profiles, bank=bank, runtime_ready=active,
+                selection={**{s: 'default' for s in SCOPES}, **state['banks'].get(bank, {})},
+                preferences=state['preferences'], defaults=dict(
+                    retain='沿用现有项目提取配置（保留已安装的主备路由）',
+                    mental=env.get('HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_MODEL', env.get('HINDSIGHT_API_REFLECT_LLM_MODEL', base)),
+                    reflect=env.get('HINDSIGHT_API_REFLECT_LLM_MODEL', base), preferences='智谱 glm-4.7-flash'))
+
+
+def save(request, root=ROOT):
+    bank = request.get('bank')
+    scope, identity = request.get('scope'), request.get('profile')
+    if scope not in (*SCOPES, 'preferences') or (scope != 'preferences' and not bank_valid(bank)):
+        raise SettingsError('invalid')
+    with locked(root):
+        state = load(root)
+        if request.get('revision') != state['revision']:
+            raise SettingsError('conflict')
+        profiles = {**PRESETS, **state['profiles']}
+        if identity != 'default':
+            if identity not in profiles:
+                raise SettingsError('invalid')
+            credential(dict(profiles[identity], id=identity), root)
+        if scope == 'preferences':
+            state['preferences'] = identity
+        else:
+            state['banks'].setdefault(bank, {})[scope] = identity
+        state['revision'] = uuid.uuid4().hex
+        atomic(state_path(root), state)
+    return summary(bank, root)
+
+
+def add_profile(request, root=ROOT):
+    raw = request.get('spec', {})
+    if not isinstance(raw, dict) or set(raw) != {'label', 'model', 'base_url', 'credential', 'api_key', 'thinking'}:
+        raise SettingsError('invalid')
+    for key, maximum in [('label', 80), ('model', 160)]:
+        if (not isinstance(raw[key], str) or not 1 <= len(raw[key].strip()) <= maximum
+                or any(ord(c) < 32 for c in raw[key])):
+            raise SettingsError('invalid')
+    if raw['credential'] not in ('zhipu', 'silicon', 'new', 'none') or type(raw['thinking']) is not bool:
+        raise SettingsError('invalid')
+    identity = 'custom-' + uuid.uuid4().hex
+    spec = {k: raw[k].strip() for k in ('label', 'model')}
+    spec.update(base_url=endpoint(raw['base_url']), credential=raw['credential'], thinking=raw['thinking'])
+    spec['max_tokens'] = 4096
+    key = raw['api_key']
+    if not isinstance(key, str) or len(key) > 2000 or any(c.isspace() for c in key):
+        raise SettingsError('invalid')
+    if spec['credential'] in ('zhipu', 'silicon'):
+        expected = ZHIPU if spec['credential'] == 'zhipu' else SILICON
+        if spec['base_url'] != expected or key:
+            raise SettingsError('invalid')
+        credential(dict(spec, id=identity), root)
+    elif spec['credential'] == 'none':
+        if key or urllib.parse.urlsplit(spec['base_url']).hostname not in ('localhost', '127.0.0.1', '::1'):
+            raise SettingsError('invalid')
+    elif not key:
+        raise SettingsError('credential')
+    with locked(root):
+        state = load(root)
+        if request.get('revision') != state['revision']:
+            raise SettingsError('conflict')
+        if len(state['profiles']) >= 100:
+            raise SettingsError('limit')
+        if spec['credential'] == 'new':
+            import win32cred
+            win32cred.CredWrite(dict(Type=win32cred.CRED_TYPE_GENERIC, TargetName='Hindsight/llm-settings/' + identity,
+                UserName='Hindsight', CredentialBlob=key.encode('utf-16-le'), Persist=win32cred.CRED_PERSIST_LOCAL_MACHINE), 0)
+        state['profiles'][identity] = spec
+        state['revision'] = uuid.uuid4().hex
+        atomic(state_path(root), state)
+    return summary(request.get('bank'), root)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def post(spec, payload, root=ROOT):
+    data = dict(payload, model=spec['model'])
+    data['max_tokens'] = min(data.get('max_tokens', 4096), spec.get('max_tokens', 4096))
+    data.pop('thinking', None)
+    if spec.get('thinking'):
+        data['thinking'] = {'type': 'disabled'}
+    key = credential(spec, root)
+    request = urllib.request.Request(spec['base_url'] + '/chat/completions',
+        data=json.dumps(data, ensure_ascii=False).encode('utf8'),
+        headers={'Content-Type': 'application/json', **({'Authorization': 'Bearer ' + key} if key else {})}, method='POST')
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=40) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            raise SettingsError('model_error')
+        return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        raise SettingsError('auth' if exc.code in (401, 403) else 'rate_limit' if exc.code == 429 else 'model_error') from None
+    except SettingsError:
+        raise
+    except Exception:
+        raise SettingsError('model_error') from None
+
+
+def test_profile(request, root=ROOT):
+    state = load(root)
+    identity = request.get('profile')
+    spec = {**PRESETS, **state['profiles']}.get(identity)
+    if spec is None:
+        raise SettingsError('invalid')
+    before = time.monotonic()
+    reply = post(dict(spec, id=identity), dict(messages=[dict(role='user', content='Reply with OK.')], max_tokens=16, stream=False), root)
+    if not isinstance(reply.get('choices'), list) or not reply['choices']:
+        raise SettingsError('model_error')
+    return dict(ok=True, elapsed_ms=round((time.monotonic() - before) * 1000))
+
+
+def operation_scope(operation):
+    if operation == 'retain':
+        return 'retain'
+    if operation == 'mental_model_delta_ops' or (isinstance(operation, str) and operation.endswith('refresh_mental_model')):
+        return 'mental'
+    if operation == 'reflect':
+        return 'reflect'
+    return None
+
+
+def install(entry):
+    from hindsight_api.config import LLMMemberConfig
+    from hindsight_api.extensions.llm_request import (LLMRequestExtension, LLMRequestOverrides, install_llm_request_extension)
+    from hindsight_api.schema_context import get_current_schema
+
+    class ModelSettingsExtension(LLMRequestExtension):
+        async def resolve(self, target):
+            scope = operation_scope(target.operation)
+            if _skip_routing.get() or target.schema != self.config['schema'] or not scope or not bank_valid(target.bank_id):
+                return None
+            spec = selected(target.bank_id, scope)
+            if spec is None:
+                return None
+            return LLMRequestOverrides(llm=LLMMemberConfig(provider='openai', model=spec['model'],
+                base_url=spec['base_url'], api_key=credential(spec) or 'local-no-key', reasoning_effort='none',
+                extra_body={**({'thinking': {'type': 'disabled'}} if spec.get('thinking') else {}),
+                            'max_tokens': spec.get('max_tokens', 4096)}))
+
+        async def on_startup(self):
+            atomic(ROOT / 'run/llm-settings-runtime.json', dict(version=1, pid=os.getpid()))
+
+        async def on_shutdown(self):
+            path = ROOT / 'run/llm-settings-runtime.json'
+            try:
+                if json.loads(path.read_bytes()).get('pid') == os.getpid():
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    base = entry.MemoryEngine
+
+    class ModelSettingsEngine(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if self._llm_request_extension is not None:
+                raise RuntimeError('An LLM request extension is already installed')
+            extension = ModelSettingsExtension({'schema': get_current_schema()})
+            extension.set_context(self._ext_ctx)
+            self._llm_request_extension = extension
+            install_llm_request_extension(extension)
+            if getattr(self, '_vlm_config', None) is not None:
+                self._vlm_config = OriginalModel(self._vlm_config)
+    entry.MemoryEngine = ModelSettingsEngine
+
+
+def main(root=ROOT):
+    try:
+        request = json.loads(sys.stdin.buffer.read(16385))
+        action = request.get('action')
+        handler = {'summary': lambda r, root: summary(r.get('bank'), root), 'save': save, 'add': add_profile, 'test': test_profile}.get(action)
+        if handler is None:
+            raise SettingsError('invalid')
+        result = handler(request, root)
+    except SettingsError as exc:
+        result = dict(ok=False, error=str(exc))
+    except Exception:
+        result = dict(ok=False, error='unavailable')
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

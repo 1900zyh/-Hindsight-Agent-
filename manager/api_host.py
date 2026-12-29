@@ -51,7 +51,10 @@ def wait_for_stop():
 
 
 if __name__ == "__main__":
-    from hindsight_api.main import main
+    import hindsight_api.main as entry
+    from llm_settings import install
+    install(entry)
+    main = entry.main
 
     threading.Thread(target=wait_for_stop, name="HindsightStop", daemon=True).start()
     sys.exit(main())

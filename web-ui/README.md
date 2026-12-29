@@ -1,5 +1,40 @@
 # 网页控制台
 
+## 按用途切换 LLM
+
+控制台顶部的「LLM 设置」可以分别配置当前记忆库的记忆提取、心智模型和反思模型，以及跨 Codex 项目共享的个人偏好提取模型。首页可以配置个人偏好，进入项目后还可以配置该项目的三种用途。DSH 个人偏好保持原样。
+
+- 初次安装全部沿用原配置，不改模型、不重跑记忆、不自动测试远程接口。
+- 选择模型后点击对应用途的保存按钮，后续调用读取新配置。已发出的调用继续完成。当前任务的后续模型调用也会读取新选择。
+- 选择「沿用原配置」并保存可以恢复原有模型。原项目提取主备路由只在显式覆盖时被替代。
+- 提供三个预设模型，也可以添加支持 Chat Completions 的 OpenAI 兼容模型。支持 HTTPS 服务，以及使用 HTTP 的本机接口。
+- 复用智谱或硅基流动凭据时，只能使用该凭据原有的基础地址。其他服务应选择新 API Key，密钥写入 Windows 凭据管理器，配置文件和网页响应不保存或回显密钥。本机无密钥接口仅限回环地址。
+- 显式选择的模型使用 4096 tokens 的单次输出上限，避免较小模型收到原服务的大输出预算。沿用原配置时保持原输出预算。
+- 测试连接只发送固定短句，不写入记忆，可能产生少量供应商费用。测试成功仅说明接口返回有效响应，不能代替提取质量或工具调用兼容性验证。
+
+配置保存在应用的 run/llm-settings.json，通过版本号避免两个页面相互覆盖。项目模型切换使用 Hindsight 1.4.1 的 LLMRequestExtension，按记忆库和实际操作区分路由。心智模型包含完整刷新、预览和增量操作。嵌入、重排、观察合并、附件视觉模型和 DSH 偏好不在本功能范围内。
+
+### 安装与验证
+
+先更新本仓库源码，确保正在使用的控制台已经包含中文和本机个人偏好接口。下面的路径参数指向实际安装目录，源码可以位于另一个目录。安装前应备份计划更新的应用文件与网页资源，并在独立副本验证。
+
+~~~powershell
+$app = 'C:/Hindsight'
+py -3.11 -I -B -X utf8 web-ui/install_llm_runtime.py --app-root $app --dry-run
+py -3.11 -I -B -X utf8 web-ui/llm_settings.py --app-root $app --web-root "$app/web-ui" --dry-run
+py -3.11 -I -B -X utf8 web-ui/install_llm_runtime.py --app-root $app
+py -3.11 -I -B -X utf8 web-ui/llm_settings.py --app-root $app --web-root "$app/web-ui" --python "$app/.venv/Scripts/python.exe"
+~~~
+
+首次安装后，等待现有任务结束，通过现有管理器正常重启记忆 API、网页服务和 Codex 个人偏好后台。不要另开第二个数据库进程。后续在网页保存模型选择无需重启。安装器保留既有项目路由和其他网页补丁，生成新的缓存资源名称，并核对更新前后的文件摘要。更新控制台基础包后需要重新适配。
+
+~~~powershell
+..venv/Scripts/python.exe -I -B -X utf8 web-ui/qa/test_llm_settings.py
+node --test web-ui/qa/llm_api_test.cjs
+~~~
+
+浏览器回归位于 qa/llm_settings_browser.cjs。设置 HS_WEB_ROOT 为控制台安装目录、HS_PYTHON 为 Python 解释器路径，使用已安装 Playwright 的 Node 环境运行。HS_NODE_MODULES 可指定已有的 Node 模块目录。所有 API 请求被合成响应拦截，不会更改真实记忆和配置，也不调用真实模型。
+
 基础界面的构建和启动步骤见[项目说明](../README.md#在本机运行)。已经接入个人偏好的中文控制台可以单独检查下面的 DSH 修复，无需重新构建界面。
 
 ## 一键刷新全部心智模型
