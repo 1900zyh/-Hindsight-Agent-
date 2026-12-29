@@ -34,8 +34,8 @@ class StoreTests(unittest.TestCase):
         self.key.start()
         self.addCleanup(self.key.stop)
 
-    def save(self, scope='retain', profile='zhipu-flash', bank='codex-demo', revision=None):
-        return settings.save(dict(bank=bank, scope=scope, profile=profile,
+    def save(self, scope='retain', profile='zhipu-flash', bank=None, revision=None):
+        return settings.save(dict(target='global', bank=bank, scope=scope, profile=profile,
             revision=revision or settings.load(self.root)['revision']), self.root)
 
     def test_read_does_not_create_configuration(self):
@@ -43,10 +43,11 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(d['selection'], dict(retain='default', mental='default', reflect='default'))
         self.assertFalse(settings.state_path(self.root).exists())
 
-    def test_bank_and_operation_isolation(self):
+    def test_global_projects_share_model_but_operations_stay_independent(self):
         self.save()
-        self.assertEqual(settings.selected('codex-demo', 'retain', self.root)['model'], 'glm-4.7-flash')
-        for bank, scope in [('codex-other','retain'), ('codex-demo','mental'), ('codex-demo','reflect'), (None,'preferences')]:
+        for bank in ['codex-demo','codex-other','dsh-demo','other-project','future-project']:
+            self.assertEqual(settings.selected(bank, 'retain', self.root)['model'], 'glm-4.7-flash')
+        for bank, scope in [('personal-preferences','retain'), ('personal-preferences-dsh','retain'), ('codex-demo','mental'), ('codex-demo','reflect'), (None,'preferences'), (None,'retain')]:
             self.assertIsNone(settings.selected(bank, scope, self.root))
 
     def test_each_scope_independent(self):
@@ -56,13 +57,97 @@ class StoreTests(unittest.TestCase):
 
     def test_preferences_shared_without_touching_banks(self):
         self.save('preferences', 'silicon-glm5', None)
-        self.assertEqual(settings.load(self.root)['banks'], {})
+        self.assertEqual(settings.load(self.root)['project_models'], {s:'default' for s in settings.SCOPES})
         self.assertEqual(settings.selected(None, 'preferences', self.root)['model'], 'zai-org/GLM-5.3-Flash')
 
     def test_restore_defaults(self):
         self.save()
         self.save(profile='default')
         self.assertIsNone(settings.selected('codex-demo', 'retain', self.root))
+        self.assertIsNone(settings.selected('dsh-demo', 'retain', self.root))
+
+    def test_single_project_choices_upgrade_to_global_and_keep_catalog(self):
+        original=dict(version=1,revision='old',profiles={},banks={'codex-demo':dict(retain='zhipu-flash',mental='silicon-glm5',reflect='silicon-glm9')},preferences='zhipu-flash')
+        settings.atomic(settings.state_path(self.root),original)
+        before=settings.state_path(self.root).read_bytes()
+        upgraded=settings.load(self.root)
+        self.assertEqual(upgraded['version'],2)
+        self.assertEqual(upgraded['project_models'],original['banks']['codex-demo'])
+        self.assertEqual(upgraded['preferences'],original['preferences'])
+        self.assertEqual(before,settings.state_path(self.root).read_bytes())
+        for bank in ['codex-demo','dsh-project','new-project']:
+            self.assertEqual(settings.selected(bank,'reflect',self.root)['model'],'THUDM/GLM-4-9B-0414')
+
+    def test_conflicting_legacy_models_wait_for_explicit_global_selection(self):
+        original=dict(version=1,revision='old',profiles={},banks={'codex-a':dict(retain='zhipu-flash'),'dsh-b':dict(retain='silicon-glm9')},preferences='default')
+        settings.atomic(settings.state_path(self.root),original)
+        self.assertIn('retain',settings.summary(None,self.root)['mixed_scopes'])
+        self.assertEqual(settings.selected('codex-a','retain',self.root)['model'],'glm-4.7-flash')
+        self.assertEqual(settings.selected('dsh-b','retain',self.root)['model'],'THUDM/GLM-4-9B-0414')
+        self.save(profile='default')
+        for bank in ['codex-a','dsh-b','future-project']:
+            self.assertIsNone(settings.selected(bank,'retain',self.root))
+        self.assertEqual(settings.summary(None,self.root)['mixed_scopes'],[])
+
+    def test_stale_project_client_cannot_write_global_settings(self):
+        for request in [dict(bank='codex-demo'),dict(target='global',bank='codex-demo'),{}]:
+            with self.subTest(request=request),self.assertRaisesRegex(settings.SettingsError,'invalid'):
+                settings.save(dict(scope='retain',profile='zhipu-flash',revision='initial',**request),self.root)
+        self.assertFalse(settings.state_path(self.root).exists())
+
+    def test_summary_on_home_and_project_always_reports_global_selection(self):
+        self.save('mental','silicon-glm5')
+        home=settings.summary(None,self.root)
+        for bank in ['codex-demo','dsh-demo','new-project']:
+            project=settings.summary(bank,self.root)
+            self.assertEqual(project['selection'],home['selection'])
+            self.assertEqual(project['target'],'global')
+
+    def test_save_all_publishes_four_choices_in_one_revision(self):
+        choices=dict(retain='zhipu-flash',mental='silicon-glm5',reflect='silicon-glm9',preferences='zhipu-flash')
+        result=settings.save_all(dict(target='global',revision='initial',selection=choices),self.root)
+        self.assertEqual(result['selection'],{s:choices[s] for s in settings.SCOPES})
+        self.assertEqual(result['preferences'],choices['preferences'])
+        self.assertNotEqual(result['revision'],'initial')
+        for bank in ['codex-one','dsh-two','other-project','future-project']:
+            for scope in settings.SCOPES:
+                self.assertEqual(settings.selected(bank,scope,self.root)['id'],choices[scope])
+
+    def test_save_all_rejects_incomplete_or_stale_requests_without_partial_write(self):
+        choices=dict(retain='zhipu-flash',mental='silicon-glm5',reflect='silicon-glm9',preferences='zhipu-flash')
+        self.save()
+        before=settings.state_path(self.root).read_bytes()
+        revision=settings.load(self.root)['revision']
+        for changes in [dict(revision='old'),dict(selection={'retain':'zhipu-flash'}),dict(selection={**choices,'reflect':'missing'}),dict(target='project'),dict(bank='codex-demo')]:
+            request=dict(target='global',revision=revision,selection=choices)
+            request.update(changes)
+            with self.subTest(changes=changes),self.assertRaises(settings.SettingsError):settings.save_all(request,self.root)
+            self.assertEqual(before,settings.state_path(self.root).read_bytes())
+
+    def test_save_all_missing_credential_leaves_previous_settings(self):
+        self.save()
+        before=settings.state_path(self.root).read_bytes()
+        with patch.object(settings,'credential',side_effect=settings.SettingsError('credential')):
+            with self.assertRaises(settings.SettingsError):
+                settings.save_all(dict(target='global',revision=settings.load(self.root)['revision'],
+                    selection=dict(retain='zhipu-flash',mental='silicon-glm5',reflect='silicon-glm9',preferences='zhipu-flash')),self.root)
+        self.assertEqual(before,settings.state_path(self.root).read_bytes())
+
+    def test_runtime_installer_persists_upgrade_without_changing_profiles(self):
+        spec=importlib.util.spec_from_file_location('runtime_upgrade',ROOT/'web-ui/install_llm_runtime.py')
+        runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)
+        for rel in ['manager/api_host.py','personal_prefs/llm.py']:
+            target=self.root/rel;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes((ROOT/rel).read_bytes())
+        original=dict(version=1,revision='old',profiles={},banks={'codex-demo':dict(retain='zhipu-flash',mental='silicon-glm5',reflect='silicon-glm9')},preferences='zhipu-flash')
+        settings.atomic(settings.state_path(self.root),original)
+        changes=runtime.plan(self.root)
+        self.assertIn(Path('run/llm-settings.json'),changes)
+        for rel,(before,after) in changes.items():(self.root/rel).write_bytes(after)
+        upgraded=settings.load(self.root)
+        self.assertEqual(upgraded['project_models'],original['banks']['codex-demo'])
+        self.assertEqual(upgraded['preferences'],original['preferences'])
+        self.assertNotEqual(upgraded['revision'],'old')
+        self.assertEqual(runtime.plan(self.root),{})
 
     def test_revision_prevents_lost_update(self):
         self.save()

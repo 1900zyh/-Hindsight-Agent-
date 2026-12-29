@@ -1,70 +1,145 @@
-// Model selection is scoped explicitly. Rendering never writes model settings.
-function HsLlmSettings({React,jsx}){
-  const h=React.createElement,[open,setOpen]=React.useState(false),[data,setData]=React.useState(null),
-    [busy,setBusy]=React.useState(false),[message,setMessage]=React.useState(''),[advanced,setAdvanced]=React.useState(false),
-    [draft,setDraft]=React.useState({label:'',model:'',base_url:'https://api.siliconflow.cn/v1',credential:'silicon',api_key:'',thinking:false}),
-    [selection,setSelection]=React.useState({}),[preference,setPreference]=React.useState('default'),[mounted,setMounted]=React.useState(false)
-  const path=typeof window==='undefined'?'':window.location.pathname,match=path.match(/\/banks\/([^/]+)/),
-    bank=match?decodeURIComponent(match[1]):null,isProject=bank&&!['personal-preferences','personal-preferences-dsh'].includes(bank)
-  const errors={credential:'模型凭据未配置或不可读取，请添加模型并填写对应密钥。',conflict:'设置已被其他页面更新，请重新打开后保存。',
-    invalid:'请检查模型名称、接口地址和凭据选项。复用凭据时接口地址必须与原供应商一致。',
-    auth:'供应商拒绝了凭据，请检查密钥和模型权限。',rate_limit:'供应商正在限流，请稍后重试。',
-    model_error:'模型调用失败，请检查模型名称、接口兼容性或网络。',busy:'另一项操作正在进行，请稍后再试。',
-    timeout:'请求超时，请刷新状态核对结果。',csrf:'页面已过期，请刷新页面后重试。',unavailable:'本机模型设置暂不可用，请稍后重试。'}
-  async function request(body){
+// Desktop model management, available from the dashboard only.
+function HsLlmSettings({React}) {
+  const h=React.createElement, scopes=['retain','mental','reflect','preferences']
+  const titles={retain:'记忆提取',mental:'心智模型',reflect:'反思',preferences:'Codex 个人偏好'}
+  const [mounted,setMounted]=React.useState(false),[open,setOpen]=React.useState(false),[data,setData]=React.useState(null)
+  const [selection,setSelection]=React.useState({}),[busy,setBusy]=React.useState(''),[notice,setNotice]=React.useState(null)
+  const [catalogId,setCatalogId]=React.useState(''),[testResult,setTestResult]=React.useState(null)
+  const [adding,setAdding]=React.useState(false),[addTarget,setAddTarget]=React.useState(null),[confirm,setConfirm]=React.useState(null)
+  const empty=()=>({label:'',model:'',base_url:'',credential:'new',api_key:'',thinking:false})
+  const [draft,setDraft]=React.useState(empty),[showKey,setShowKey]=React.useState(false),[formError,setFormError]=React.useState('')
+  const root=React.useRef(null),trigger=React.useRef(null)
+  const path=typeof window==='undefined'?'':window.location.pathname
+  const isHome=/^\/(?:[a-z]{2}(?:-[A-Za-z]+)?\/)?(?:dashboard)?\/?$/.test(path)
+  const saved=d=>({...d.selection,preferences:d.preferences})
+  const dirty=data?scopes.filter(s=>selection[s]!==saved(data)[s]||(data.mixed_scopes||[]).includes(s)):[]
+  const catalog=data?.profiles||[],view=catalog.find(p=>p.id===catalogId)||catalog[0]
+  const errors={credential:'密钥无法保存或读取，请检查后重试。',conflict:'配置已在其他页面更新。请重新加载，再确认你的选择。',
+    invalid:'请检查模型名称、基础地址和凭据来源。复用凭据时须使用对应供应商的原接口。',
+    auth:'认证失败，请检查 API Key 和模型使用权限。',rate_limit:'供应商正在限流，请稍后重试。',
+    model_error:'连接失败，请检查接口地址、模型名称或网络。',busy:'另一项操作正在进行，请稍后重试。',
+    timeout:'请求超时。请重新加载状态，核对是否已经完成。',csrf:'页面会话已过期，请刷新主页后重试。',
+    unavailable:'本机服务暂时不可用，请稍后重新加载。',storage:'本机配置无法读取，现有设置未被覆盖。',limit:'保存的模型数量已达上限。'}
+  function icon(name,size=20) {
+    const paths={tune:['M4 7h16M4 17h16M8 4v6M16 14v6'],layers:['m12 3 9 5-9 5-9-5 9-5Z','m3 12 9 5 9-5','m3 16 9 5 9-5'],
+      extract:['M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3M21 16v3a2 2 0 0 1-2 2h-3','M8 9h8M8 13h5M8 17h8'],
+      chat:['M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-2 2V11.5A8.5 8.5 0 0 1 10.5 3h2a8.5 8.5 0 0 1 8.5 8.5Z','M7 9h9M7 13h6'],
+      user:['M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2','M20 8v6M17 11h6','M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z'],
+      plus:['M12 5v14M5 12h14'],close:['m6 6 12 12M18 6 6 18'],check:['m5 12 4 4L19 6'],
+      globe:['M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z','M3 12h18M12 3a18 18 0 0 1 0 18 18 18 0 0 1 0-18Z'],
+      server:['M4 4h16v6H4zM4 14h16v6H4z','M7 7h.01M7 17h.01'],test:['m9 3 6 0M10 3v6l-6 10a1 1 0 0 0 1 2h14a1 1 0 0 0 1-2L14 9V3','M8 14h8']}
+    return h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},...(paths[name]||paths.tune).map((d,i)=>h('path',{d,key:i})))
+  }
+  const button=(text,fn,kind='secondary',disabled=false,extra={})=>h('button',{type:'button',className:'hl-btn hl-'+kind,onClick:fn,disabled:!!busy||disabled,...extra},text)
+  async function request(body) {
     if(busy)return
-    setBusy(true);setMessage('')
-    try{
+    setBusy(body.action);setNotice(null);setFormError('')
+    if(body.action==='test')setTestResult(null)
+    try {
       const response=await fetch('/api/local-llm',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',
-        'X-Llm-Client':'dashboard-v1',...(data?.csrf?{'X-Llm-Csrf':data.csrf}:{})},body:JSON.stringify({...body,bank})})
+        'X-Llm-Client':'dashboard-v1',...(data?.csrf?{'X-Llm-Csrf':data.csrf}:{})},body:JSON.stringify({...body,target:'global'})})
       const result=await response.json()
       if(!response.ok||!result.ok)throw new Error(result.error||'unavailable')
-      if(body.action==='test')setMessage('连接成功，耗时 '+result.elapsed_ms+' 毫秒。此测试只验证接口响应，未写入记忆。')
-      else{
-        setData(result);setSelection(result.selection);setPreference(result.preferences)
-        if(body.action==='save')setMessage('已保存，后续模型调用使用新设置。进行中的调用继续完成。')
-        if(body.action==='add'){setDraft({...draft,label:'',model:'',api_key:''});setAdvanced(false);setMessage('模型已添加，请在需要的用途下选择并保存。')}
+      if(body.action==='test')setTestResult({id:body.profile,ok:true,text:'连接成功 · '+result.elapsed_ms+' ms'})
+      else {
+        setData(result)
+        if(body.action==='summary'||body.action==='save_all')setSelection(saved(result))
+        if(!catalogId)setCatalogId(result.profiles[0]?.id||'')
+        if(body.action==='save_all')setNotice({ok:true,text:'全局设置已保存，所有项目的后续调用均会使用新选择。'})
+        if(body.action==='add') {
+          const identity=result.added_profile||result.profiles.find(p=>!catalog.some(old=>old.id===p.id))?.id
+          if(identity) {setCatalogId(identity);if(addTarget)setSelection(current=>({...current,[addTarget]:identity}))}
+          setAdding(false);setDraft(empty());setShowKey(false)
+          setNotice({ok:true,text:addTarget?'模型已添加并选用于'+titles[addTarget]+'，点击「保存设置」后生效。':'模型已添加到模型库，可以在左侧选择用途。'})
+        }
       }
-    }catch(error){setMessage(errors[error.message]||'操作未确认完成，请刷新状态核对后重试。')}finally{setBusy(false)}
+    } catch(error) {
+      const text=errors[error.message]||'操作未确认完成，请重新加载状态后核对。'
+      if(body.action==='add')setFormError(text)
+      else if(body.action==='test')setTestResult({id:body.profile,ok:false,text})
+      else setNotice({ok:false,text})
+    } finally {setBusy('')}
   }
-  React.useEffect(()=>{if(open){setData(null);setMessage('');request({action:'summary'})}},[open,bank])
+  function close() {if(busy)return;if(adding){cancelAdd();return}if(dirty.length)setConfirm('close');else setOpen(false)}
+  function cancelAdd() {if(busy)return;if(Object.values(draft).some(v=>typeof v==='string'&&v&&v!=='new'))setConfirm('form');else setAdding(false)}
+  function startAdd(scope=null) {setAddTarget(scope);setAdding(true);setFormError('');setDraft(empty());setShowKey(false)}
+  function reload() {if(dirty.length)setConfirm('reload');else request({action:'summary'})}
+  function discard() {const action=confirm;setConfirm(null);if(action==='form'){setDraft(empty());setAdding(false)}else if(action==='close')setOpen(false);else request({action:'summary'})}
   React.useEffect(()=>setMounted(true),[])
-  React.useEffect(()=>{if(!open)return;const close=e=>{if(e.key==='Escape'&&!busy)setOpen(false)};window.addEventListener('keydown',close);return()=>window.removeEventListener('keydown',close)},[open,busy])
-  const style={fontSize:14,lineHeight:1.6},input={width:'100%',padding:'8px 10px',border:'1px solid #b7c5d8',borderRadius:7,background:'var(--background,white)',color:'var(--foreground,#182337)'},
-    buttonStyle={padding:'7px 13px',border:'1px solid #a9bad0',borderRadius:7,cursor:busy?'wait':'pointer'},
-    button=(text,onClick,disabled=false)=>h('button',{type:'button',style:buttonStyle,disabled:busy||disabled,onClick},text)
-  function row(scope,title,note){
-    const value=scope==='preferences'?preference:selection[scope]||'default',changed=value!==(scope==='preferences'?data.preferences:data.selection[scope])
-    return h('section',{key:scope,style:{border:'1px solid #d6dfeb',borderRadius:10,padding:15,marginBottom:12}},
-      h('h3',{style:{fontSize:16,fontWeight:650,margin:0}},title),h('p',{style:{margin:'4px 0 10px',opacity:.8}},note),
-      h('div',{style:{display:'flex',gap:8}},h('select',{'aria-label':title+'模型',style:{...input,flex:1},value,disabled:busy,onChange:e=>scope==='preferences'?setPreference(e.target.value):setSelection({...selection,[scope]:e.target.value})},
-        h('option',{value:'default'},'沿用原配置 · '+data.defaults[scope]),...data.profiles.map(p=>h('option',{key:p.id,value:p.id,disabled:!p.ready},p.label+(p.ready?'':'（未配置凭据）')))),
-        button('保存'+title,()=>request({action:'save',scope,profile:value,revision:data.revision}),!changed||scope!=='preferences'&&!data.runtime_ready)),
-      h('p',{style:{margin:'8px 0 0',fontSize:12,opacity:.8}},'当前已保存 · '+((scope==='preferences'?data.preferences:data.selection[scope])==='default'?'沿用原配置':data.profiles.find(p=>p.id===(scope==='preferences'?data.preferences:data.selection[scope]))?.label||'未知模型')+'。选择“沿用原配置”并保存可恢复。'),
-      value!=='default'?h('div',{style:{marginTop:8}},h('small',null,(data.profiles.find(p=>p.id===value)?.model||'')+' · '+(data.profiles.find(p=>p.id===value)?.base_url||'')),
-        h('div',null,button('测试'+title+'连接',()=>request({action:'test',profile:value})),h('small',{style:{marginLeft:8}},'发送固定测试短句，可能产生少量费用。'))):null)
+  React.useEffect(()=>{if(!isHome)setOpen(false)},[isHome])
+  React.useEffect(()=>{if(!open)return;setData(null);setSelection({});setNotice(null);setAdding(false);setDraft(empty());setConfirm(null);request({action:'summary'})},[open])
+  React.useEffect(()=>{if(open)root.current?.querySelector('[data-hl-close]')?.focus();else trigger.current?.focus()},[open])
+  React.useEffect(()=>{
+    if(!open||(!adding&&!confirm))return
+    const dialogs=root.current?.querySelectorAll('[role=dialog]'),active=dialogs?.[dialogs.length-1]
+    active?.querySelector(confirm?'button':'input')?.focus()
+  },[adding,confirm])
+  React.useEffect(()=>{
+    if(!open)return
+    const previous=document.body.style.overflow;document.body.style.overflow='hidden'
+    const key=e=>{
+      if(e.key==='Escape'){e.preventDefault();if(confirm)setConfirm(null);else close()}
+      if(e.key==='Tab'){
+        const dialogs=root.current?.querySelectorAll('[role=dialog]'),active=dialogs?.[dialogs.length-1]
+        const nodes=[...(active?.querySelectorAll('button:not(:disabled),input:not(:disabled),select:not(:disabled),a[href]')||[])].filter(n=>n.getClientRects().length)
+        if(!nodes.length)return
+        if(e.shiftKey&&(document.activeElement===nodes[0]||!active.contains(document.activeElement))){e.preventDefault();nodes.at(-1).focus()}
+        else if(!e.shiftKey&&(document.activeElement===nodes.at(-1)||!active.contains(document.activeElement))){e.preventDefault();nodes[0].focus()}
+      }
+    }
+    document.addEventListener('keydown',key)
+    return()=>{document.body.style.overflow=previous;document.removeEventListener('keydown',key)}
+  },[open,dirty.length,busy,adding,confirm])
+  function useRow(scope,description,color,graphic) {
+    const changed=dirty.includes(scope),profile=catalog.find(p=>p.id===selection[scope]),mixed=(data.mixed_scopes||[]).includes(scope)
+    return h('section',{className:'hl-purpose'+(changed?' hl-changed':''),key:scope},
+      h('div',{className:'hl-purpose-head'},h('span',{className:'hl-icon '+color},icon(graphic)),h('div',{className:'hl-grow'},h('h4',null,titles[scope]),h('p',null,description)),
+        h('span',{className:'hl-state'+(changed?' hl-pending':'')},changed?'待保存':h(React.Fragment,null,icon('check',12),'已生效'))),
+      h('select',{'aria-label':titles[scope]+'模型',value:selection[scope]||'default',disabled:!!busy,onChange:e=>{if(e.target.value==='__add__')startAdd(scope);else setSelection({...selection,[scope]:e.target.value})}},
+        h('option',{value:'default'},mixed?'旧项目设置存在差异，请统一选择':'沿用原配置'),
+        ...catalog.map(p=>h('option',{key:p.id,value:p.id,disabled:!p.ready},p.label+(p.ready?'':'（凭据不可用）'))),h('option',{value:'__add__'},'＋ 添加新模型…')),
+      h('div',{className:'hl-model-meta'},h('span',{title:profile?.model||data.defaults[scope]},profile?.model||data.defaults[scope]),
+        profile?button('详情',()=>{setCatalogId(profile.id);setTestResult(null)},'link'):null),
+      h('div',{className:'hl-purpose-scope'},icon(scope==='preferences'?'user':'globe',12),scope==='preferences'?'仅 Codex 跨项目共享':'全部项目统一生效'))
   }
-  if(!mounted)return null
-  return h(React.Fragment,null,button('LLM 设置',()=>setOpen(true)),open?h('div',{'data-hs-llm-settings':'',style:{position:'fixed',inset:0,zIndex:10000,background:'#101c3266',display:'flex',justifyContent:'center',alignItems:'center',padding:24}},
-    h('div',{role:'dialog','aria-modal':true,'aria-label':'LLM 设置',style:{...style,width:890,maxWidth:'95vw',maxHeight:'90vh',overflow:'auto',padding:24,borderRadius:16,background:'var(--background,#fff)',color:'var(--foreground,#172339)',boxShadow:'0 20px 80px #07172f55'}},
-      h('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'center'}},h('h2',{style:{fontSize:23,fontWeight:700}},'LLM 设置'),button('关闭',()=>{setOpen(false);setDraft({...draft,api_key:''})})),
-      h('p',null,'按用途独立选择模型。保存后用于后续调用，已有记忆不变，已发出的调用继续完成。'),
-      h('p',{style:{fontSize:12,opacity:.8}},'显式选择的模型单次输出上限为 4096 tokens，沿用原配置时保持原上限。'),
-      h('p',{role:'status','aria-live':'polite',style:{minHeight:25,color:'#2563a6'}},busy?'处理中…':message),
-      data?h(React.Fragment,null,
-        !data.runtime_ready?h('p',{role:'alert'},'项目模型切换尚未加载，需要完成本机服务安装并重启一次。个人偏好按独立模块生效。'):null,
-        isProject?h(React.Fragment,null,h('p',null,'以下三项仅影响当前项目 · '+bank),row('retain','记忆提取','用于当前项目的新事实提取，选择模型后替代该项目原有的提取主备路由。'),
-          row('mental','心智模型','用于当前项目的心智模型生成、完整刷新和增量刷新。'),row('reflect','反思','用于当前项目的反思与问答归纳。')):
-          h('p',null,'请进入具体项目页面，设置该项目的记忆提取、心智模型和反思模型。'),
-        row('preferences','Codex 个人偏好','跨 Codex 项目生效。仅更换偏好提取模型，保留学习规则、已有偏好和 DSH 配置。'),
-        h('div',{style:{display:'flex',gap:8}},button('刷新状态',()=>request({action:'summary'})),button(advanced?'收起添加模型':'添加模型',()=>setAdvanced(!advanced))),
-        advanced?h('form',{onSubmit:e=>{e.preventDefault();request({action:'add',revision:data.revision,spec:draft})},style:{marginTop:16,padding:16,border:'1px solid #cbd5e1',borderRadius:10}},
-          h('h3',{style:{fontWeight:650}},'添加 OpenAI 兼容模型'),h('p',null,'支持兼容 Chat Completions 的远程服务和本机接口。密钥存入 Windows 凭据管理器，页面不会回显。显式选择模型时单次输出上限为 4096 tokens，沿用原配置时保持原上限。'),
-          ...[['label','显示名称'],['model','模型名称'],['base_url','接口基础地址']].map(([key,label])=>h('label',{key,style:{display:'block',marginBottom:10}},label,h('input',{required:true,style:input,value:draft[key],onChange:e=>setDraft({...draft,[key]:e.target.value})}))),
-          h('label',null,'凭据来源',h('select',{'aria-label':'凭据来源',style:input,value:draft.credential,onChange:e=>setDraft({...draft,credential:e.target.value,api_key:''})},
-            ...[['silicon','复用硅基流动凭据，仅限原接口'],['zhipu','复用智谱凭据，仅限原接口'],['new','提供新 API Key'],['none','本机接口，无密钥']].map(([value,label])=>h('option',{key:value,value},label)))),
-          draft.credential==='new'?h('label',null,'API Key',h('input',{required:true,type:'password',autoComplete:'new-password',style:input,value:draft.api_key,onChange:e=>setDraft({...draft,api_key:e.target.value})})):null,
-          h('label',{style:{display:'block',margin:'12px 0'}},h('input',{type:'checkbox',checked:draft.thinking,onChange:e=>setDraft({...draft,thinking:e.target.checked})}),' 发送 thinking.type=disabled（仅在供应商支持时启用）'),
-          h('button',{type:'submit',disabled:busy,style:buttonStyle},'添加并保存模型')):null):!busy?button('重试加载',()=>request({action:'summary'})):null)):null)
+  function field(name,label,placeholder,type='text') {return h('label',{className:'hl-field',key:name},h('span',null,label),h('input',{type,required:true,value:draft[name],placeholder,autoComplete:name==='api_key'?'new-password':'off',onChange:e=>setDraft({...draft,[name]:e.target.value})}))}
+  if(!mounted||!isHome)return null
+  return h(React.Fragment,null,h('style',null,hsLlmCss),h('button',{type:'button',className:'hs-llm-trigger',ref:trigger,onClick:()=>setOpen(true)},icon('tune',17),'LLM 设置'),
+    open?h('div',{className:'hs-llm',ref:root,'data-hs-llm-settings':''},h('div',{className:'hl-shell',role:'dialog','aria-modal':true,'aria-label':'LLM 全局设置'},
+      h('header',{className:'hl-header'},h('div',{className:'hl-heading-icon'},icon('tune',24)),h('div',{className:'hl-grow'},h('div',{className:'hl-eyebrow'},'全局配置'),h('h2',null,'模型设置'),h('p',null,'统一管理每种用途的模型，覆盖所有现有项目和以后新增的项目。')),
+        h('span',{className:'hl-global'},icon('globe',15),'全部项目'),button(icon('close'),close,'icon',false,{'aria-label':'关闭模型设置','data-hl-close':''})),
+      notice?h('div',{className:'hl-notice'+(notice.ok?' hl-success':' hl-error'),role:notice.ok?'status':'alert'},notice.text):null,
+      h('div',{className:'hl-content'},h('main',{className:'hl-main'},
+        h('div',{className:'hl-section-heading'},h('div',null,h('h3',null,'按用途分配'),h('p',null,'项目模型全局生效，个人偏好独立配置。')),h('span',{className:'hl-count'},'4 项配置')),
+        data?h(React.Fragment,null,!data.runtime_ready?h('div',{className:'hl-notice hl-error',role:'alert'},'全局路由尚未加载，安装完成后重启一次记忆服务即可启用。'):null,
+          h('div',{className:'hl-purpose-grid'},useRow('retain','从新内容中提取并保存事实','hl-blue','extract'),useRow('mental','生成与刷新心智模型','hl-purple','layers'),useRow('reflect','基于记忆进行反思与问答归纳','hl-teal','chat'),
+          useRow('preferences','提取长期工作偏好，保留已有学习规则','hl-amber','user')),
+          h('div',{className:'hl-usage-note'},h('strong',null,'生效范围'),h('p',null,'项目模型覆盖全部 Codex、DSH 和其他项目，新增项目自动沿用。DSH 个人偏好保持原样。'),
+            h('p',null,'显式选择的模型单次输出上限为 4096 tokens，沿用原配置时保留原上限。'))):
+          h('div',{'aria-label':'正在加载模型配置',className:'hl-skeleton'},...scopes.map(s=>h('div',{key:s})))),
+        h('aside',{className:'hl-aside'},h('div',{className:'hl-catalog-heading'},h('h3',null,'模型库 ',h('span',null,catalog.length)),button(icon('plus',17),()=>startAdd(),'icon',!data,{'aria-label':'添加模型'})),
+          h('p',{className:'hl-aside-sub'},'添加一次，可用于多种用途'),
+          h('div',{className:'hl-catalog'},...catalog.map(p=>h('button',{type:'button',key:p.id,className:'hl-catalog-item'+(view?.id===p.id?' hl-catalog-selected':''),onClick:()=>{setCatalogId(p.id);setTestResult(null)}},
+            h('span',{className:'hl-catalog-symbol'},icon('server',17)),h('span',{className:'hl-grow'},h('strong',null,p.label),h('small',{title:p.model},p.model)),h('i',{className:p.ready?'hl-dot':'hl-dot hl-dot-off',title:p.ready?'凭据已配置':'凭据不可用'})))),
+          view?h('div',{className:'hl-model-detail'},h('div',{className:'hl-detail-label'},'模型详情'),h('strong',null,view.label),h('p',{className:'hl-detail-model'},view.model),
+            h('div',{className:'hl-detail-label'},'接口基础地址'),h('p',{className:'hl-endpoint'},view.base_url),h('div',{className:'hl-credential-status'},h('i',{className:'hl-dot'+(view.ready?'':' hl-dot-off')}),view.ready?'凭据已配置 · 不会回显':'凭据不可用'),
+            button(h(React.Fragment,null,icon('test',16),busy==='test'?'测试中…':'测试连接'),()=>request({action:'test',profile:view.id}),'secondary',!view.ready),
+            testResult?.id===view.id?h('p',{role:'status',className:'hl-test-result'+(testResult.ok?' hl-text-success':' hl-text-error')},testResult.text):null,
+            h('p',{className:'hl-test-hint'},'发送固定测试短句，可能产生少量费用。')):null)),
+      h('footer',{className:'hl-footer'},h('div',{className:'hl-footer-note'},h('strong',null,dirty.length?'有 '+dirty.length+' 项更改尚未保存':'所有更改已保存'),h('small',null,'保存后用于后续调用，已有记忆和已发出的调用保持原样。')),
+        button('重新加载',reload,'secondary',busy==='summary'),button(busy==='save_all'?'保存中…':'保存设置',()=>request({action:'save_all',selection,revision:data.revision}),'primary',!data||!dirty.length||(!data.runtime_ready&&dirty.some(s=>s!=='preferences')))),
+      adding?h('div',{className:'hl-overlay'},h('form',{className:'hl-form',role:'dialog','aria-modal':true,'aria-label':'添加模型',onSubmit:e=>{e.preventDefault();request({action:'add',revision:data.revision,spec:draft})}},
+        h('div',{className:'hl-form-heading'},h('div',null,h('h3',null,'添加模型'),h('p',null,addTarget?'添加后将选用于「'+titles[addTarget]+'」，保存全局设置后生效。':'支持 OpenAI Chat Completions 兼容接口。')),button(icon('close'),cancelAdd,'icon',false,{'aria-label':'关闭添加模型'})),
+        h('div',{className:'hl-form-body'},formError?h('div',{className:'hl-notice hl-error',role:'alert'},formError):null,
+          h('div',{className:'hl-field-grid'},field('label','显示名称','例如 千问 Flash'),field('model','模型名称','填写供应商提供的模型 ID')),
+          field('base_url','接口基础地址','https://api.example.com/v1'),h('p',{className:'hl-field-hint'},'填写基础地址，系统会自动追加 /chat/completions。'),
+          h('label',{className:'hl-field'},h('span',null,'凭据来源'),h('select',{'aria-label':'凭据来源',value:draft.credential,onChange:e=>{const value=e.target.value;setDraft({...draft,credential:value,api_key:'',base_url:value==='silicon'?'https://api.siliconflow.cn/v1':value==='zhipu'?'https://open.bigmodel.cn/api/paas/v4':draft.base_url})}},
+            ...[['new','提供新 API Key'],['silicon','复用硅基流动凭据'],['zhipu','复用智谱凭据'],['none','本机接口，无密钥']].map(([value,label])=>h('option',{key:value,value},label)))),
+          draft.credential==='new'?h('div',{className:'hl-secret'},field('api_key','API Key','粘贴密钥，仅保存在本机',showKey?'text':'password'),button(showKey?'隐藏':'显示',()=>setShowKey(!showKey),'link',false,{'aria-label':showKey?'隐藏密钥':'显示密钥'})):null,
+          h('label',{className:'hl-checkbox'},h('input',{type:'checkbox',checked:draft.thinking,onChange:e=>setDraft({...draft,thinking:e.target.checked})}),'关闭思考模式',h('small',null,'仅在供应商支持 thinking 参数时启用')),
+          h('div',{className:'hl-security-note'},icon('check',15),'密钥写入 Windows 凭据管理器，页面与配置文件不会回显。')),
+        h('div',{className:'hl-form-footer'},button('取消',cancelAdd),h('button',{type:'submit',className:'hl-btn hl-primary',disabled:!!busy},busy==='add'?'添加中…':'添加模型')))):null,
+      confirm?h('div',{className:'hl-overlay'},h('div',{className:'hl-confirm',role:'dialog','aria-modal':true,'aria-label':'确认放弃更改'},h('h3',null,confirm==='form'?'放弃填写？':'放弃未保存的更改？'),
+        h('p',null,'已生效的模型保持原样，当前未保存的内容将被丢弃。'),h('div',null,button('继续编辑',()=>setConfirm(null)),button('放弃更改',discard,'primary')))):null)):null)
 }
 if(typeof module!=='undefined'&&module.exports)module.exports={HsLlmSettings}

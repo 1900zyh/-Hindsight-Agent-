@@ -1,6 +1,8 @@
 """Integrate the local model settings runtime without replacing other adapters."""
 import argparse
 import hashlib
+import importlib.util
+import json
 from pathlib import Path
 import sys
 
@@ -9,6 +11,8 @@ SOURCE = Path(__file__).resolve().parent.parent
 
 def render_api(text):
     if 'from llm_settings import install as install_model_settings' in text:
+        return text
+    if '    from llm_settings import install\n    install(entry)' in text:
         return text
     if '    from hindsight_api.main import main' in text:
         text = text.replace('    from hindsight_api.main import main',
@@ -55,6 +59,8 @@ def plan(root):
         before = path.read_bytes()
         after = transform(before.decode('utf8').replace('\r\n','\n')).encode()
         compile(after, rel, 'exec')
+        if before.replace(b'\r\n',b'\n') == after:
+            after = before
         if before != after:
             edits[Path(rel)] = (before,after)
     rel = Path('manager/llm_settings.py')
@@ -62,6 +68,16 @@ def plan(root):
     before = (root/rel).read_bytes() if (root/rel).exists() else None
     if before != after:
         edits[rel] = (before,after)
+    rel = Path('run/llm-settings.json')
+    if (root/rel).exists():
+        before = (root/rel).read_bytes()
+        if json.loads(before).get('version') == 1:
+            spec = importlib.util.spec_from_file_location('_model_settings_upgrade',SOURCE/'manager/llm_settings.py')
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            upgraded = module.load(root)
+            upgraded['revision'] = module.uuid.uuid4().hex
+            edits[rel] = (before,(json.dumps(upgraded,ensure_ascii=False,indent=2)+'\n').encode())
     return edits
 
 

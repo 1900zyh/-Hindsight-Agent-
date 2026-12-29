@@ -36,6 +36,8 @@ def render_client(data):
     text = text.replace(anchor, 'children:[' + component + anchor[len('children:['):])
     text = text.replace(anchor2, 'children:[(0,o.jsx)("div",{className:"flex-1"}),' + component + anchor2[len('children:[(0,o.jsx)("div",{className:"flex-1"}),'):])
     helper = (ROOT / 'llm_settings.js').read_text('utf8')
+    css = (ROOT / 'llm_settings.css').read_text('utf8')
+    helper = 'const hsLlmCss = ' + json.dumps(css) + ';\n' + helper
     output = ('(()=>{\n' + MARKER + '\n' + helper + ';\n' + text + '\n})();\n').encode()
     subprocess.run(['node', '--check', '-'], input=output, capture_output=True, check=True)
     return output

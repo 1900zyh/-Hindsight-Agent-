@@ -57,7 +57,7 @@ async function handle(req,res){
   active++;let mutate=false
   try{
     const r=await body(req)
-    if(!r||!['summary','save','add','test'].includes(r.action))return deny(400,'invalid')
+    if(!r||!['summary','save','save_all','add','test'].includes(r.action))return deny(400,'invalid')
     if(r.action!=='summary'){
       const actual=h['x-llm-csrf']
       if(typeof actual!=='string'||!/^[0-9a-f]{64}$/.test(actual)||!timingSafeEqual(Buffer.from(actual),Buffer.from(token)))return deny(403,'csrf')

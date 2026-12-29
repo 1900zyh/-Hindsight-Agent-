@@ -62,12 +62,24 @@ def state_path(root=ROOT):
 def load(root=ROOT):
     path = state_path(root)
     if not path.exists():
-        return dict(version=1, revision='initial', profiles={}, banks={}, preferences='default')
+        return dict(version=2, revision='initial', profiles={}, project_models={s:'default' for s in SCOPES}, legacy_banks={}, preferences='default')
     try:
         if path.is_symlink() or path.stat().st_size > 256 * 1024:
             raise ValueError
         state = json.loads(path.read_bytes())
-        if state['version'] != 1 or not isinstance(state['profiles'], dict) or not isinstance(state['banks'], dict):
+        if not isinstance(state['profiles'], dict):
+            raise ValueError
+        if state['version'] == 1:
+            if not isinstance(state['banks'], dict):
+                raise ValueError
+            state['legacy_banks'] = state.pop('banks')
+            state['project_models'] = {}
+            for scope in SCOPES:
+                values = {row[scope] for row in state['legacy_banks'].values() if scope in row}
+                if len(values) <= 1:
+                    state['project_models'][scope] = next(iter(values), 'default')
+            state['version'] = 2
+        if state['version'] != 2 or not isinstance(state['project_models'], dict) or not isinstance(state.get('legacy_banks', {}), dict):
             raise ValueError
         return state
     except Exception:
@@ -80,7 +92,12 @@ def bank_valid(bank):
 
 def selected(bank, scope, root=ROOT):
     state = load(root)
-    identity = state['preferences'] if scope == 'preferences' else state['banks'].get(bank, {}).get(scope, 'default')
+    if scope == 'preferences':
+        identity = state['preferences']
+    else:
+        if scope not in SCOPES or not bank_valid(bank) or bank in ('personal-preferences','personal-preferences-dsh'):
+            return None
+        identity = state['project_models'].get(scope, state.get('legacy_banks', {}).get(bank, {}).get(scope, 'default'))
     if identity == 'default':
         return None
     spec = {**PRESETS, **state['profiles']}.get(identity)
@@ -205,14 +222,15 @@ def summary(bank, root=ROOT):
         handle = kernel.OpenProcess(0x1000, False, int(info['pid']))
         if handle:
             code = ctypes.c_ulong()
-            active = bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259 and info.get('version') == 1
+            active = bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259 and info.get('version') == 2
             kernel.CloseHandle(handle)
     except Exception:
         pass
     env = env_values(root)
     base = env.get('HINDSIGHT_API_LLM_MODEL', '沿用服务配置')
-    return dict(ok=True, revision=state['revision'], profiles=profiles, bank=bank, runtime_ready=active,
-                selection={**{s: 'default' for s in SCOPES}, **state['banks'].get(bank, {})},
+    return dict(ok=True, revision=state['revision'], profiles=profiles, bank=None, target='global', runtime_ready=active,
+                selection={**{s: 'default' for s in SCOPES}, **state['project_models']},
+                mixed_scopes=[s for s in SCOPES if s not in state['project_models']],
                 preferences=state['preferences'], defaults=dict(
                     retain='沿用现有项目提取配置（保留已安装的主备路由）',
                     mental=env.get('HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_MODEL', env.get('HINDSIGHT_API_REFLECT_LLM_MODEL', base)),
@@ -220,9 +238,8 @@ def summary(bank, root=ROOT):
 
 
 def save(request, root=ROOT):
-    bank = request.get('bank')
     scope, identity = request.get('scope'), request.get('profile')
-    if scope not in (*SCOPES, 'preferences') or (scope != 'preferences' and not bank_valid(bank)):
+    if request.get('target') != 'global' or request.get('bank') is not None or scope not in (*SCOPES, 'preferences'):
         raise SettingsError('invalid')
     with locked(root):
         state = load(root)
@@ -236,10 +253,32 @@ def save(request, root=ROOT):
         if scope == 'preferences':
             state['preferences'] = identity
         else:
-            state['banks'].setdefault(bank, {})[scope] = identity
+            state['project_models'][scope] = identity
         state['revision'] = uuid.uuid4().hex
         atomic(state_path(root), state)
-    return summary(bank, root)
+    return summary(None, root)
+
+
+def save_all(request, root=ROOT):
+    selection = request.get('selection')
+    if (request.get('target') != 'global' or request.get('bank') is not None or not isinstance(selection, dict)
+            or set(selection) != {*SCOPES, 'preferences'}):
+        raise SettingsError('invalid')
+    with locked(root):
+        state = load(root)
+        if request.get('revision') != state['revision']:
+            raise SettingsError('conflict')
+        profiles = {**PRESETS, **state['profiles']}
+        for identity in selection.values():
+            if not isinstance(identity, str) or (identity != 'default' and identity not in profiles):
+                raise SettingsError('invalid')
+            if identity != 'default':
+                credential(dict(profiles[identity], id=identity), root)
+        state['project_models'] = {s:selection[s] for s in SCOPES}
+        state['preferences'] = selection['preferences']
+        state['revision'] = uuid.uuid4().hex
+        atomic(state_path(root), state)
+    return summary(None, root)
 
 
 def add_profile(request, root=ROOT):
@@ -280,7 +319,9 @@ def add_profile(request, root=ROOT):
         state['profiles'][identity] = spec
         state['revision'] = uuid.uuid4().hex
         atomic(state_path(root), state)
-    return summary(request.get('bank'), root)
+    result = summary(None, root)
+    result['added_profile'] = identity
+    return result
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -354,7 +395,7 @@ def install(entry):
                             'max_tokens': spec.get('max_tokens', 4096)}))
 
         async def on_startup(self):
-            atomic(ROOT / 'run/llm-settings-runtime.json', dict(version=1, pid=os.getpid()))
+            atomic(ROOT / 'run/llm-settings-runtime.json', dict(version=2, pid=os.getpid()))
 
         async def on_shutdown(self):
             path = ROOT / 'run/llm-settings-runtime.json'
@@ -384,7 +425,7 @@ def main(root=ROOT):
     try:
         request = json.loads(sys.stdin.buffer.read(16385))
         action = request.get('action')
-        handler = {'summary': lambda r, root: summary(r.get('bank'), root), 'save': save, 'add': add_profile, 'test': test_profile}.get(action)
+        handler = {'summary': lambda r, root: summary(r.get('bank'), root), 'save': save, 'save_all': save_all, 'add': add_profile, 'test': test_profile}.get(action)
         if handler is None:
             raise SettingsError('invalid')
         result = handler(request, root)
