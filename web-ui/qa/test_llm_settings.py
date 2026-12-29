@@ -2,12 +2,15 @@
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import subprocess
 import tempfile
 import threading
 import unittest
+import uuid
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -113,15 +116,77 @@ class StoreTests(unittest.TestCase):
     def test_new_key_stored_only_in_credential_manager(self):
         fake=SimpleNamespace(CRED_TYPE_GENERIC=1,CRED_PERSIST_LOCAL_MACHINE=2,CredWrite=lambda record,flags: captured.append(record))
         captured=[]
-        with patch.dict(sys.modules,win32cred=fake):
+        with patch.dict(sys.modules,win32cred=fake),patch.object(settings,'credential',return_value='SYNTHETIC_SECRET'):
             settings.add_profile(dict(revision='initial',spec=dict(label='新模型',model='custom',base_url='https://example.invalid/v1',
                 credential='new',api_key='SYNTHETIC_SECRET',thinking=False)),self.root)
         self.assertEqual(len(captured),1)
         self.assertNotIn('SYNTHETIC_SECRET',settings.state_path(self.root).read_text())
-        self.assertEqual(captured[0]['CredentialBlob'],'SYNTHETIC_SECRET'.encode('utf-16-le'))
+        self.assertEqual(captured[0]['CredentialBlob'],'SYNTHETIC_SECRET')
+
+    def test_failed_credential_write_reports_safe_specific_error(self):
+        fake=SimpleNamespace(CRED_TYPE_GENERIC=1,CRED_PERSIST_LOCAL_MACHINE=2,
+            CredWrite=lambda *args: (_ for _ in ()).throw(TypeError('synthetic-internal-error')))
+        with patch.dict(sys.modules,win32cred=fake):
+            with self.assertRaisesRegex(settings.SettingsError,'^credential$'):
+                settings.add_profile(dict(revision='initial',spec=dict(label='test',model='synthetic',base_url='https://example.invalid/v1',
+                    credential='new',api_key='SYNTHETIC_SECRET',thinking=False)),self.root)
+        self.assertFalse(settings.state_path(self.root).exists())
+
+    def test_failed_credential_readback_cleans_only_created_test_key(self):
+        removed=[]
+        fake=SimpleNamespace(CRED_TYPE_GENERIC=1,CRED_PERSIST_LOCAL_MACHINE=2,CredWrite=lambda *args:None,
+            CredDelete=lambda *args:removed.append(args[0]))
+        with patch.dict(sys.modules,win32cred=fake),patch.object(settings,'credential',return_value='WRONG_SYNTHETIC_VALUE'):
+            with self.assertRaisesRegex(settings.SettingsError,'^credential$'):
+                settings.store_credential('custom-synthetic-test','SYNTHETIC_SECRET')
+        self.assertEqual(removed,['Hindsight/llm-settings/custom-synthetic-test'])
 
 
 class RoutingTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform=='win32','Requires Windows Credential Manager')
+    def test_isolated_worker_saves_new_key_with_dashboard_environment(self):
+        import win32cred
+        identity='custom-'+uuid.uuid4().hex
+        target='Hindsight/llm-settings/'+identity
+        secret='synthetic-worker-'+uuid.uuid4().hex
+        env={key:value for key,value in os.environ.items() if key in ('SystemRoot','WINDIR','SystemDrive','USERPROFILE','HOME','APPDATA','LOCALAPPDATA','TEMP','TMP')}
+        code="import importlib.util,sys;from pathlib import Path;from types import SimpleNamespace;s=importlib.util.spec_from_file_location('store',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);m.uuid.uuid4=lambda:SimpleNamespace(hex=sys.argv[3]);m.main(Path(sys.argv[2]))"
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                payload=dict(action='add',bank=None,revision='initial',spec=dict(label='合成模型',model='qwen3.8-flash',
+                    base_url='https://example.invalid/compatible-mode/v1',credential='new',api_key=secret,thinking=False))
+                result=subprocess.run([sys.executable,'-I','-B','-X','utf8','-c',code,str(ROOT/'manager/llm_settings.py'),directory,identity.removeprefix('custom-')],
+                    input=json.dumps(payload).encode(),capture_output=True,env=env,timeout=20,check=True)
+                data=json.loads(result.stdout)
+                self.assertTrue(data.get('ok'),data.get('error'))
+                self.assertNotIn(secret.encode(),result.stdout+result.stderr)
+                self.assertEqual(settings.credential(dict(id=identity,credential='new')),secret)
+        finally:
+            try:win32cred.CredDelete(target,win32cred.CRED_TYPE_GENERIC,0)
+            except Exception as exc:
+                if getattr(exc,'winerror',None)!=1168:raise
+
+    @unittest.skipUnless(sys.platform=='win32','Requires Windows Credential Manager')
+    def test_real_windows_add_profile_credential_roundtrip(self):
+        import win32cred
+        identity='custom-'+uuid.uuid4().hex
+        target='Hindsight/llm-settings/'+identity
+        synthetic='synthetic-integration-'+uuid.uuid4().hex
+        try:
+            with tempfile.TemporaryDirectory() as directory,patch.object(settings.uuid,'uuid4',return_value=SimpleNamespace(hex=identity.removeprefix('custom-'))):
+                root=Path(directory)
+                result=settings.add_profile(dict(bank=None,revision='initial',spec=dict(label='本机凭据测试',model='synthetic-model',
+                    base_url='https://example.invalid/v1',credential='new',api_key=synthetic,thinking=False)),root)
+                self.assertTrue(result['ok'])
+                self.assertTrue(next(p for p in result['profiles'] if p['id']==identity)['ready'])
+                self.assertEqual(settings.credential(dict(id=identity,credential='new')),synthetic)
+                self.assertNotIn(synthetic,settings.state_path(root).read_text())
+                self.assertNotIn(synthetic,json.dumps(result))
+                self.assertEqual(result['preferences'],'default')
+        finally:
+            try:win32cred.CredDelete(target,win32cred.CRED_TYPE_GENERIC,0)
+            except Exception as exc:
+                if getattr(exc,'winerror',None)!=1168:raise
     def test_vision_slot_bypasses_override_and_resets_context(self):
         class Provider:
             model='original-vision'

@@ -121,6 +121,26 @@ def credential(spec, root=ROOT):
         raise SettingsError('credential') from None
 
 
+def store_credential(identity, key):
+    target = 'Hindsight/llm-settings/' + identity
+    wrote = False
+    try:
+        import win32cred
+        # CredWrite accepts Unicode and performs the UTF-16 conversion itself.
+        win32cred.CredWrite(dict(Type=win32cred.CRED_TYPE_GENERIC, TargetName=target,
+            UserName='Hindsight', CredentialBlob=key, Persist=win32cred.CRED_PERSIST_LOCAL_MACHINE), 0)
+        wrote = True
+        if credential(dict(id=identity, credential='new')) != key:
+            raise ValueError('Credential verification failed')
+    except Exception:
+        if wrote:
+            try:
+                win32cred.CredDelete(target, win32cred.CRED_TYPE_GENERIC, 0)
+            except Exception:
+                pass
+        raise SettingsError('credential') from None
+
+
 def endpoint(value):
     if not isinstance(value, str) or len(value) > 500 or any(c.isspace() for c in value):
         raise SettingsError('invalid')
@@ -256,9 +276,7 @@ def add_profile(request, root=ROOT):
         if len(state['profiles']) >= 100:
             raise SettingsError('limit')
         if spec['credential'] == 'new':
-            import win32cred
-            win32cred.CredWrite(dict(Type=win32cred.CRED_TYPE_GENERIC, TargetName='Hindsight/llm-settings/' + identity,
-                UserName='Hindsight', CredentialBlob=key.encode('utf-16-le'), Persist=win32cred.CRED_PERSIST_LOCAL_MACHINE), 0)
+            store_credential(identity, key)
         state['profiles'][identity] = spec
         state['revision'] = uuid.uuid4().hex
         atomic(state_path(root), state)
