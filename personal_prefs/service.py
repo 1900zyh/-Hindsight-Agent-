@@ -66,6 +66,8 @@ def run(*, once=False, scan_only=False):
             _heartbeat()
             if learning.enabled():
                 try:
+                    if facts.mode():
+                        facts.repair_paused_once()
                     requested=manual.tick() if facts.mode() else False
                     if requested:
                         scanned=time.monotonic()

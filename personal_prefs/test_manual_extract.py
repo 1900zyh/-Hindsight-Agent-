@@ -130,6 +130,16 @@ class ManualExtractionTests(unittest.TestCase):
         self.assertFalse(prefs.enabled())
         self.wake.assert_not_called()
 
+    def test_pause_retains_manual_pending_count_and_request_identity(self):
+        self.ready();manual.request();self.scan()
+        before=manual.status()
+        prefs.set_enabled(False)
+        paused=manual.status()
+        self.assertEqual((paused['state'],paused['pending'],paused['processed']),('paused',1,0))
+        prefs.set_enabled(True)
+        resumed=manual.request()
+        self.assertEqual((resumed['requestedAt'],resumed['pending']),(before['requestedAt'],1))
+
     def test_failure_is_visible_and_retryable(self):
         manual.request();self.scan(result=dict(banks=0,facts=0,queued=0,errors=1))
         self.assertEqual((manual.status()['state'],manual.status()['error']),('error','scan_failed'))

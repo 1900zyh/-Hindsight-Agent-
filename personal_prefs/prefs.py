@@ -100,6 +100,8 @@ def set_enabled(value):
             db.execute('DELETE FROM staged')
             db.execute("UPDATE turns SET state='skip' WHERE state='open'")
             _learning_module().pause(db)
+        else:
+            _learning_module().resume(db)
 
 
 def _learning_module():

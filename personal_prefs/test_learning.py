@@ -58,6 +58,35 @@ class LearningTests(unittest.TestCase):
         learning.finish_turn('main', 'one')
         self.assertEqual(self.process(), 1)
 
+    def test_targeted_recovery_processes_only_selected_ready_job(self):
+        first=self.add()
+        second=self.add('two',age=1)
+        self.assertEqual(learning.drain_once(job_id=second,extractor=answer),1)
+        with prefs._db() as db:
+            self.assertEqual(db.execute('SELECT status FROM learning_jobs WHERE id=?',(first,)).fetchone()[0],'ready')
+            self.assertEqual(db.execute('SELECT status FROM learning_jobs WHERE id=?',(second,)).fetchone()[0],'done')
+
+    def test_targeted_recovery_cannot_bypass_turn_cancellation_or_retry_wait(self):
+        jid=self.add(complete=False)
+        model=Mock(side_effect=AssertionError('not ready'))
+        self.assertEqual(learning.drain_once(job_id=jid,extractor=model),0)
+        learning.finish_turn('main','one')
+        with prefs._db(True) as db:
+            db.execute('UPDATE learning_jobs SET next_attempt=? WHERE id=?',(time.time()+120,jid))
+        self.assertEqual(learning.drain_once(job_id=jid,extractor=model),0)
+        learning.finish_turn('main','one',completed=False)
+        self.assertEqual(learning.drain_once(job_id=jid,extractor=model),0)
+        self.assertEqual(learning.drain_once(job_id='missing',extractor=model),0)
+        model.assert_not_called()
+
+    def test_targeted_recovery_respects_provider_wide_cooldown(self):
+        jid=self.add()
+        with prefs._db(True) as db:
+            db.execute("INSERT INTO learning_meta VALUES ('api_not_before',?)",(str(time.time()+120),))
+        model=Mock(side_effect=AssertionError('cooldown active'))
+        self.assertEqual(learning.drain_once(job_id=jid,extractor=model),0)
+        model.assert_not_called()
+
     def test_hook_and_scan_are_idempotent(self):
         first = self.add()
         again = learning.enqueue('main', 'one', A, TEXT, self.at, source='scan')
@@ -104,12 +133,91 @@ class LearningTests(unittest.TestCase):
         learning.drain_once(extractor=cancel)
         self.assertEqual(prefs.list_items(), [])
 
-    def test_pause_discards_pending_and_resuming_does_not_relearn_it(self):
+    def test_pause_preserves_encrypted_pending_and_resume_processes_it(self):
+        job=self.add()
+        prefs.set_enabled(False)
+        with prefs._db() as db:
+            row=db.execute('SELECT * FROM learning_jobs WHERE id=?',(job,)).fetchone()
+            self.assertEqual(row['status'],'paused')
+            self.assertEqual(learning._unseal(row['payload']),TEXT)
+        self.assertEqual(self.process(),0)
+        prefs.set_enabled(True)
+        self.assertEqual(self.process(), 1)
+        self.assertEqual(prefs.list_items()[0]['status'],'active')
+
+    def test_pause_preserves_retry_deadline_and_provider_cooldown(self):
         self.add()
+        learning.drain_once(extractor=Mock(side_effect=llm.ModelError('rate_limited',120)))
+        before=learning.status()['meta']['api_not_before']
         prefs.set_enabled(False)
         prefs.set_enabled(True)
-        self.assertEqual(self.process(), 0)
+        self.assertEqual(self.process(),0)
+        self.assertEqual(learning.status()['meta']['api_not_before'],before)
+        with prefs._db() as db:
+            row=db.execute('SELECT status,next_attempt,reason FROM learning_jobs').fetchone()
+            self.assertEqual((row['status'],row['reason']),('retry','rate_limited'))
+            self.assertGreater(row['next_attempt'],time.time()+100)
+
+    def test_completed_while_paused_becomes_ready_on_resume(self):
+        self.add(complete=False)
+        learning.configure(False)
+        learning.finish_turn('main','one')
+        learning.configure(True)
+        self.assertEqual(self.process(),1)
+
+    def test_unfinished_turn_remains_waiting_after_repeated_pause(self):
+        self.add(complete=False)
+        prefs.set_enabled(False)
+        learning.configure(False)
+        prefs.set_enabled(True)
+        self.assertEqual(self.process(),0)
+        learning.configure(True)
+        self.assertEqual(self.process(),0)
+        learning.finish_turn('main','one')
+        self.assertEqual(self.process(),1)
+
+    def test_cancellation_while_paused_is_never_resumed(self):
+        self.add()
+        prefs.set_enabled(False)
+        learning.finish_turn('main','one',completed=False)
+        prefs.set_enabled(True)
+        learning.finish_turn('main','one')
+        self.assertEqual(self.process(),0)
         self.assertEqual(prefs.list_items(), [])
+        with prefs._db() as db:
+            self.assertIsNone(db.execute('SELECT payload FROM learning_jobs').fetchone()[0])
+            self.assertEqual(db.execute('SELECT count(*) FROM learning_suspensions').fetchone()[0],0)
+
+    def test_stale_model_result_cannot_apply_after_pause_resume(self):
+        self.add()
+        def suspended(messages):
+            prefs.set_enabled(False)
+            prefs.set_enabled(True)
+            return answer(messages)
+        self.assertEqual(learning.drain_once(extractor=suspended),0)
+        self.assertEqual(prefs.list_items(),[])
+        self.assertEqual(learning.status()['counts'],{'retry':1})
+        self.assertEqual(self.process(),1)
+
+    def test_new_lease_prevents_pre_pause_result_overwriting_new_result(self):
+        self.add()
+        def suspended(messages):
+            prefs.set_enabled(False)
+            prefs.set_enabled(True)
+            self.assertEqual(self.process(text='交付时附上完整复现步骤。'),1)
+            return answer(messages)
+        self.assertEqual(learning.drain_once(extractor=suspended),0)
+        self.assertEqual(prefs.list_items()[0]['text'],'交付时附上完整复现步骤。')
+
+    def test_pause_keeps_existing_manual_deletion_protection(self):
+        self.add()
+        self.process()
+        self.add('history',age=1)
+        prefs.set_enabled(False)
+        prefs.remove(prefs.list_items()[0]['id'])
+        prefs.set_enabled(True)
+        self.process()
+        self.assertEqual(prefs.list_items(),[])
 
     def test_history_cannot_overwrite_newer_preference(self):
         self.add(age=10)

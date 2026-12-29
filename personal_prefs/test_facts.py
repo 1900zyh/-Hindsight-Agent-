@@ -292,6 +292,139 @@ class FactsTests(unittest.TestCase):
         self.assertEqual(self.scan()['queued'],1)
 
 
+    def legacy_paused(self):
+        self.rows['codex-demo']=[self.row()]
+        self.scan()
+        jid=self.job()['id']
+        with prefs._db(True) as db:
+            db.execute("UPDATE learning_jobs SET status='cancelled',reason='paused',payload=NULL WHERE id=?",(jid,))
+        return jid
+
+    def test_legacy_paused_job_rehydrated_from_fresh_valid_fact(self):
+        jid=self.legacy_paused()
+        facts.repair_paused_once()
+        self.assertEqual(self.scan()['queued'],1)
+        row=self.job()
+        self.assertEqual((row['id'],row['status'],row['reason'],row['attempts']),
+                         (jid,'ready','recovered_after_pause',0))
+        self.assertIn('复现步骤',learning._unseal(row['payload']))
+        self.assertEqual(self.scan(force=True)['queued'],0)
+
+    def test_repair_only_resets_scan_once_and_preserves_cooldown(self):
+        self.legacy_paused()
+        with prefs._db(True) as db:
+            db.execute("INSERT INTO learning_meta VALUES ('api_not_before',?)",(str(time.time()+300),))
+        facts.repair_paused_once()
+        self.scan()
+        with prefs._db() as db:
+            before=tuple(db.execute('SELECT * FROM fact_windows').fetchone())
+        facts.repair_paused_once()
+        with prefs._db() as db:
+            self.assertEqual(tuple(db.execute('SELECT * FROM fact_windows').fetchone()),before)
+            self.assertGreater(float(db.execute("SELECT value FROM learning_meta WHERE key='api_not_before'").fetchone()[0]),time.time())
+
+    def test_repair_does_nothing_until_learning_resumes(self):
+        self.legacy_paused()
+        learning.configure(False)
+        facts.repair_paused_once()
+        with prefs._db() as db:
+            self.assertIsNone(db.execute("SELECT value FROM learning_meta WHERE key='pause_repair_v1'").fetchone())
+        learning.configure(True)
+        facts.repair_paused_once()
+        self.assertEqual(self.scan()['queued'],1)
+
+    def test_repair_never_revives_other_cancellation_reasons_or_done(self):
+        jid=self.legacy_paused()
+        for status,reason in [('cancelled','cancelled'),('cancelled','source_invalid'),
+                              ('cancelled','replaced_by_facts'),('done','no_match'),('done','active')]:
+            with self.subTest(status=status,reason=reason):
+                with prefs._db(True) as db:
+                    db.execute('UPDATE learning_jobs SET status=?,reason=? WHERE id=?',(status,reason,jid))
+                self.assertEqual(self.scan(force=True)['queued'],0)
+                self.assertIsNone(self.job()['payload'])
+
+    def test_legacy_paused_source_must_still_be_valid_registered_and_public(self):
+        for mode in ('invalid','deleted','unregistered','private'):
+            with self.subTest(mode=mode):
+                jid=self.legacy_paused()
+                if mode=='invalid':self.rows['codex-demo'][0]['state']='invalid'
+                elif mode=='deleted':self.rows['codex-demo']=[]
+                elif mode=='unregistered':self.registry=[]
+                else:
+                    with prefs._db(True) as db:
+                        db.execute('INSERT OR REPLACE INTO fact_controls VALUES (?,?,?,?,1)',
+                                   (prefs._key('s1'),prefs._key('private'),self.at-20,self.at+20))
+                self.scan(force=True)
+                with prefs._db() as db:
+                    row=db.execute('SELECT status,payload FROM learning_jobs WHERE id=?',(jid,)).fetchone()
+                    self.assertEqual((row['status'],row['payload']),('cancelled',None))
+                self.registry=[dict(id='s1',cwd='project-a')]
+
+    def test_mode_change_cancels_suspended_legacy_queue(self):
+        learning.enqueue('s1','t1',A,'以后交付附步骤。',self.at)
+        learning.finish_turn('s1','t1')
+        learning.configure(False)
+        facts.activate()
+        learning.configure(True)
+        self.assertEqual(learning.status()['counts'],{'cancelled':1})
+
+    def test_pause_during_fetch_does_not_advance_past_unqueued_facts(self):
+        self.rows['codex-demo']=[self.row()]
+        def pause(url):
+            result=self.fetch(url)
+            if '/memories/' in url:prefs.set_enabled(False)
+            return result
+        facts.scan_once(fetch=pause,registry=self.registry)
+        with prefs._db() as db:
+            self.assertEqual(db.execute('SELECT offset FROM fact_windows').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT count(*) FROM learning_jobs').fetchone()[0],0)
+        prefs.set_enabled(True)
+        self.assertEqual(self.scan()['queued'],1)
+
+    def test_cancelled_inflight_discovery_cannot_recreate_candidate_cache(self):
+        self.rows['codex-demo']=[self.row()];self.scan();jid=self.job()['id']
+        def invalidate(messages):
+            with prefs._db(True) as db:facts.invalidate(db,jid)
+            return [self.model_row(m['id']) for m in messages]
+        self.assertEqual(learning.drain_once(extractor=invalidate),0)
+        with prefs._db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM fact_candidates').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT count(*) FROM fact_diagnostics').fetchone()[0],0)
+        self.assertEqual(prefs.list_items(),[])
+
+    def test_diagnostics_distinguish_discovery_empty_and_original_rejection(self):
+        for mid,stage in [('empty','discovery_empty'),('rejected','verification_rejected')]:
+            self.rows['codex-demo']=[self.row(mid)];self.scan(force=True)
+            original=dict(id='d'*64,text='这次附步骤即可。',at=self.at)
+            with patch.object(facts,'originals',return_value=[original]),patch.object(facts.llm,'extract',return_value=[]):
+                learning.drain_once(extractor=(lambda _:[]) if mid=='empty' else
+                                    lambda msgs:[self.model_row(m['id']) for m in msgs])
+            self.assertEqual(self.job()['reason'],stage)
+            self.assertEqual(learning.status()['diagnostics'][-1]['stage'],stage)
+
+    def test_diagnostics_keep_missing_original_reason_after_candidate_is_saved(self):
+        self.rows['codex-demo']=[self.row()];self.scan()
+        with patch.object(facts,'originals',return_value=[]):
+            learning.drain_once(extractor=lambda msgs:[self.model_row(m['id']) for m in msgs])
+        diagnostic,=learning.status()['diagnostics']
+        self.assertEqual((diagnostic['stage'],diagnostic['outcome']),('origin_missing','candidate'))
+        self.assertIn('未找到',prefs.activity.describe(prefs.activity.recent(1)[0]))
+
+    def test_screenshot_workflow_phrases_follow_verified_fact_pipeline(self):
+        for index,text in enumerate(('以后先给出方案，再行动','所有项目以后先给出方案，再行动','以后先给我方案，不要直接行动')):
+            mid='workflow-'+str(index)
+            self.rows['codex-demo']=[self.row(mid,text='用户要求'+text)]
+            self.scan(force=True)
+            original=dict(id='d'*64,text=text,at=self.at)
+            result=self.model_row(original['id'],topic='proposal_before_action',
+                                  text='行动前先给出方案。',evidence=text)
+            with patch.object(facts,'originals',return_value=[original]),patch.object(facts.llm,'extract',return_value=[result]):
+                learning.drain_once(extractor=lambda msgs:[dict(result,source_id=m['id'],evidence=m['text']) for m in msgs])
+            item,=prefs.list_items()
+            self.assertEqual(item['status'],'active')
+            self.assertIn(text,learning.evidence(item['id'])[0]['text'])
+
+
 class OriginalLookupTests(unittest.TestCase):
     def setUp(self):
         self.home=Path(self.enterContext(tempfile.TemporaryDirectory()))

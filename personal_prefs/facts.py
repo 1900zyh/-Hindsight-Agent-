@@ -46,6 +46,7 @@ def ensure(db):
     db.execute('''CREATE TABLE IF NOT EXISTS fact_verification (
         job TEXT, topic TEXT, scope TEXT, evidence BLOB, occurred REAL, PRIMARY KEY(job,topic,scope))''')
     db.execute('CREATE TABLE IF NOT EXISTS fact_candidates (job TEXT PRIMARY KEY,payload BLOB)')
+    db.execute('CREATE TABLE IF NOT EXISTS fact_diagnostics (job TEXT PRIMARY KEY,stage TEXT,outcome TEXT,updated REAL)')
     db.execute('''CREATE TABLE IF NOT EXISTS fact_controls (
         session TEXT,turn TEXT,start REAL,end REAL,private INTEGER,PRIMARY KEY(session,turn))''')
 
@@ -65,7 +66,7 @@ def activate():
             return 0
         db.execute("INSERT OR REPLACE INTO learning_meta VALUES ('input_source','project_facts')")
         db.execute("UPDATE learning_jobs SET status='cancelled',payload=NULL,reason='replaced_by_facts' "
-                   "WHERE source IN ('scan','hook') AND status IN ('waiting','ready','retry','running')")
+                   "WHERE source IN ('scan','hook') AND status IN ('waiting','ready','retry','running','paused')")
         db.execute('DELETE FROM learning_context')
 
 
@@ -115,6 +116,8 @@ def invalidate(db, job):
     db.execute('DELETE FROM learning_proofs WHERE source_id=?', (job,))
     db.execute('DELETE FROM fact_verification WHERE job=?',(job,))
     db.execute('DELETE FROM fact_candidates WHERE job=?',(job,))
+    db.execute('DELETE FROM learning_suspensions WHERE id=?',(job,))
+    db.execute('DELETE FROM fact_diagnostics WHERE job=?',(job,))
     # Only retract a value created solely by these fact sources. Baseline and
     # manually edited preferences are never removed as a side effect.
     items = db.execute('SELECT i.* FROM items i JOIN fact_support s ON s.item=i.id WHERE s.job=?', (job,)).fetchall()
@@ -145,13 +148,15 @@ def _ingest(bank, name, row, registry, generation):
                         row.get('metadata'), row.get('occurred_start'), row.get('mentioned_at'))
     with prefs._db(True) as db:
         ensure(db)
-        if not prefs._enabled(db):
+        if not learning.enabled_value(db):
             return 0
         old = db.execute('SELECT * FROM fact_sources WHERE bank=? AND memory=?', (bank,mid)).fetchone()
         if old and old['revision'] == digest:
             db.execute('UPDATE fact_sources SET checked=? WHERE bank=? AND memory=?', (generation,bank,mid))
-            return 0
-        if old and old['job']:
+            previous=db.execute('SELECT status,reason FROM learning_jobs WHERE id=?',(old['job'],)).fetchone()
+            if not (previous and previous['status']=='cancelled' and previous['reason']=='paused'):
+                return 0
+        if old and old['job'] and old['revision']!=digest:
             invalidate(db, old['job'])
         metadata = row.get('metadata') or {}
         session = document.removeprefix('conversation:') if isinstance(document,str) else ''
@@ -183,9 +188,36 @@ def _ingest(bank, name, row, registry, generation):
                 VALUES (?,?,?,?,?,?,'ready',?,?,'fact',?)''',
                 (job,prefs._key('fact-batch',bank),prefs._key(document),owner,name[:80],
                  learning._seal(clean),occurred,time.time(),int(not event)))
+            db.execute("UPDATE learning_jobs SET status='ready',payload=?,lease=0,reason='recovered_after_pause' "
+                       "WHERE id=? AND status='cancelled' AND reason='paused'",(learning._seal(clean),job))
         db.execute('INSERT OR REPLACE INTO fact_sources VALUES (?,?,?,?,?,?,?,?,?,?)',
                    (bank,mid,digest,document or '',session,job,occurred,generation,int(valid),_time(row.get('mentioned_at'))))
         return int(valid)
+
+
+def repair_paused_once():
+    with prefs._db(True) as db:
+        ensure(db)
+        if not prefs._enabled(db) or not learning.enabled_value(db):return
+        if db.execute("SELECT 1 FROM learning_meta WHERE key='pause_repair_v1'").fetchone():return
+        db.execute('UPDATE fact_windows SET watermark=0,start=0,end=0,offset=0,audit=0,last_poll=0')
+        db.execute("INSERT INTO learning_meta VALUES ('pause_repair_v1',?)",(str(time.time()),))
+
+
+def diagnostic(job,stage,*,lease=None):
+    allowed={'discovery_empty','candidate_found','origin_missing','verification_rejected','verification_ambiguous',
+             'verified','active','candidate','unchanged','older_evidence','removed','manual_protected','retracted','ambiguous_retraction'}
+    if stage not in allowed:raise ValueError('Unknown diagnostic stage')
+    with prefs._db(True) as db:
+        ensure(db)
+        if lease is not None and not _owned(db,dict(id=job,lease=lease)):
+            return
+        db.execute('INSERT OR REPLACE INTO fact_diagnostics VALUES (?,?,?,?)',(job,stage,'',time.time()))
+
+
+def _owned(db,job):
+    current=db.execute('SELECT status,lease FROM learning_jobs WHERE id=?',(job['id'],)).fetchone()
+    return bool(current and current['status']=='running' and current['lease']==job.get('lease'))
 
 
 def scan_once(*, fetch=None, registry=None, pages_per_bank=2, force=False, poll=False):
@@ -205,6 +237,8 @@ def scan_once(*, fetch=None, registry=None, pages_per_bank=2, force=False, poll=
             now = time.time()
             with prefs._db(True) as db:
                 ensure(db)
+                if not learning.enabled_value(db):
+                    return counts
                 window = db.execute('SELECT * FROM fact_windows WHERE bank=?',(bid,)).fetchone()
                 if window and not window['end'] and not force and not poll and now-window['last_poll'] < 60:
                     continue
@@ -230,6 +264,8 @@ def scan_once(*, fetch=None, registry=None, pages_per_bank=2, force=False, poll=
                     counts['queued'] += _ingest(bid,bank.get('name',bid),row,registry,window['end'])
                 window['offset'] += len(rows)
                 with prefs._db(True) as db:
+                    if not learning.enabled_value(db):
+                        return counts
                     if window['offset'] >= total:
                         if window['full']:
                             missing = db.execute('SELECT job FROM fact_sources WHERE bank=? AND checked<? AND valid=1',
@@ -343,7 +379,13 @@ def verify(rows, jobs, *, extractor=None, resolve=None):
     resolve = resolve or originals
     result=[]
     cache={}
+    leases={job['id']:job.get('lease') for job in jobs}
     for row in rows:
+        lease=leases.get(row['source_id'])
+        if lease is not None:
+            with prefs._db() as db:
+                if not _owned(db,dict(id=row['source_id'],lease=lease)):
+                    continue
         info=source(row['source_id'])
         if not info:
             continue
@@ -353,6 +395,7 @@ def verify(rows, jobs, *, extractor=None, resolve=None):
         except (OSError,ValueError,KeyError,TypeError):
             messages=[]
         if not messages:
+            diagnostic(row['source_id'],'origin_missing',lease=lease)
             result.append(provisional)
             continue
         key=tuple(m['id'] for m in messages)
@@ -367,12 +410,14 @@ def verify(rows, jobs, *, extractor=None, resolve=None):
             if same:
                 matched.append(candidate)
         if len(matched)==1:
+            diagnostic(row['source_id'],'verified',lease=lease)
             match=matched[0]
             origin=next(m for m in messages if m['id']==match['source_id'])
             # Use the source-backed wording, preserving any conditions absent in facts.
             result.append(dict(match,source_id=row['source_id'],evidence=row['evidence'],verified=True,
                                original_evidence=match['evidence'],event_time=origin['at']))
         else:
+            diagnostic(row['source_id'],'verification_ambiguous' if origin_rows else 'verification_rejected',lease=lease)
             # A readable source that yields no corresponding user preference
             # contradicts the summary. Do not retain the disproved candidate.
             if origin_rows:
@@ -394,10 +439,17 @@ def analyze(messages, jobs, *, extractor=None):
                 pending.append(message)
     if pending:
         found=extractor(pending) if extractor else llm.extract(pending,facts=True)
+        owned=set()
+        indexed={job['id']:job for job in jobs}
         with prefs._db(True) as db:
             for message in pending:
+                if not _owned(db,indexed[message['id']]):
+                    continue
+                owned.add(message['id'])
                 subset=[row for row in found if row['source_id']==message['id']]
                 db.execute('INSERT OR REPLACE INTO fact_candidates VALUES (?,?)',
                            (message['id'],learning._seal(json.dumps(subset,ensure_ascii=False))))
-        rows.extend(found)
+                db.execute('INSERT OR REPLACE INTO fact_diagnostics VALUES (?,?,?,?)',
+                           (message['id'],'candidate_found' if subset else 'discovery_empty','',time.time()))
+        rows.extend(row for row in found if row['source_id'] in owned)
     return verify(rows,jobs)
