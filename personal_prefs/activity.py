@@ -14,6 +14,15 @@ else:
 # Labels are constants. Neither exceptions nor strings from the prompt/manager
 # are accepted as event details, including when reading a damaged local log.
 _LABELS = {
+    'discovery_empty': '事实识别完成，模型未发现长期偏好',
+    'origin_missing': '已发现候选，未找到可核验的用户原话',
+    'verification_rejected': '已发现候选，原话核验未识别到对应偏好',
+    'verification_ambiguous': '已发现候选，原话核验结果不唯一或不匹配',
+    'older_evidence': '历史证据早于现有决定，保留现有偏好',
+    'removed': '偏好已删除或已忽略，未自动恢复',
+    'manual_protected': '保留人工确认的偏好',
+    'ambiguous_retraction': '撤回依据不足，未更改偏好',
+    'retracted': '已核验撤回要求，偏好已撤下',
     'llm_queued': '已进入大模型识别队列', 'llm_done': '大模型处理完成，未新增偏好',
     'llm_retry': '大模型识别暂未完成，保留队列并重试', 'worker_error': '后台学习服务暂不可用',
     'loaded': '插件已加载', 'checked': '本地读取正常，暂无适用偏好',

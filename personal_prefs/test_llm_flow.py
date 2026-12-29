@@ -62,6 +62,28 @@ class PrimaryFlowTests(unittest.TestCase):
         self.stop(stop_reason='cancelled')
         self.assertEqual(learning.status()['counts'], {'cancelled': 1})
 
+    def test_paused_prompt_still_honors_privacy_optout(self):
+        self.send('以后交付附上步骤。')
+        prefs.set_enabled(False)
+        self.send('本轮不要记录。')
+        prefs.set_enabled(True)
+        self.stop()
+        self.assertEqual(learning.status()['counts'],{'cancelled':1})
+
+    def test_paused_stop_still_honors_cancellation(self):
+        self.send('以后交付附上步骤。')
+        prefs.set_enabled(False)
+        self.stop(stop_reason='cancelled')
+        prefs.set_enabled(True)
+        self.assertEqual(learning.status()['counts'],{'cancelled':1})
+
+    def test_mode_disabled_stop_still_honors_cancellation(self):
+        self.send('以后交付附上步骤。')
+        learning.configure(False)
+        self.stop(stop_reason='cancelled')
+        learning.configure(True)
+        self.assertEqual(learning.status()['counts'],{'cancelled':1})
+
     def test_worker_uses_fixed_model_and_preserves_exception_through_db(self):
         source = '今后交付附上复现步骤，除非我明确要求省略。'
         self.send(source)

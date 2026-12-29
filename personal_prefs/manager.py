@@ -195,7 +195,7 @@ class Manager:
                 import service
             data = service.status()
             labels = {'waiting': '等待回合结束', 'ready': '等待识别', 'running': '正在识别',
-                      'retry': '等待重试', 'done': '处理完成', 'cancelled': '已跳过'}
+                      'retry': '等待重试', 'paused': '已暂停，保留任务', 'done': '处理完成', 'cancelled': '已跳过'}
             lines = ['识别模型  ' + data['model'],
                      '主要来源  ' + ('项目事实记忆' if data.get('input_source')=='project_facts' else '用户会话'),
                      '学习方式  ' + ('大模型为主' if data['enabled'] else '本机兼容模式'),
@@ -215,6 +215,12 @@ class Manager:
             if data.get('input_source')=='project_facts':
                 lines.extend(['', '事实采集错误数  '+errors.get('fact_scan_errors','尚未采集'),
                               '仅在发现偏好候选时核验对应用户原话。'])
+                stage_labels={'discovery_empty':'模型未发现长期偏好','candidate_found':'已发现候选，等待原话核验',
+                              'origin_missing':'未找到可核验的用户原话','verification_rejected':'原话未识别到对应偏好',
+                              'verification_ambiguous':'原话核验结果不唯一或不匹配','verified':'已通过原话核验'}
+                lines.extend(stage_labels.get(row['stage'],'其他核验结果')+'  '+str(row['total'])+
+                             ' 条，处理结果 '+(labels.get(row['outcome']) or _activity_source().describe({'reason':row['outcome']}))
+                             for row in data.get('diagnostics',[]))
             lines.extend(['', '仅发送必要的脱敏事实及核验片段。候选及证据留在本机。',
                           '此窗口不显示聊天原文、密钥或完整项目路径。'])
             window = tk.Toplevel(self.root, bg=BG)

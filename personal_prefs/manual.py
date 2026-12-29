@@ -9,7 +9,7 @@ else:
     import facts, learning, prefs
 
 
-ACTIVE = ('ready','retry','running','waiting')
+ACTIVE = ('ready','retry','running','waiting','paused')
 
 
 def ensure(db):
@@ -23,7 +23,7 @@ def ensure(db):
 
 def _remaining(db):
     return db.execute("SELECT count(*) FROM manual_jobs m JOIN learning_jobs j ON j.id=m.id "
-                      "WHERE j.status IN ('ready','retry','running','waiting')").fetchone()[0]
+                      "WHERE j.status IN ('ready','retry','running','waiting','paused')").fetchone()[0]
 
 
 def request():

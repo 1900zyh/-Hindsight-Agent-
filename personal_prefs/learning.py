@@ -35,6 +35,7 @@ SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS learning_context (
         id TEXT PRIMARY KEY, session TEXT, payload BLOB, occurred REAL)''',
     'CREATE TABLE IF NOT EXISTS learning_meta (key TEXT PRIMARY KEY,value TEXT)',
+    'CREATE TABLE IF NOT EXISTS learning_suspensions (id TEXT PRIMARY KEY,state TEXT NOT NULL)',
 )
 
 
@@ -58,6 +59,8 @@ def configure(value):
         db.execute('UPDATE learning_config SET enabled=? WHERE id=1', (value,))
         if not value:
             pause(db)
+        else:
+            resume(db)
 
 
 def _seal(text):
@@ -73,10 +76,27 @@ def _unseal(blob):
 
 def pause(db):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_jobs'").fetchone():
-        db.execute("UPDATE learning_jobs SET status='cancelled',payload=NULL,reason='paused' "
+        db.execute('CREATE TABLE IF NOT EXISTS learning_suspensions (id TEXT PRIMARY KEY,state TEXT NOT NULL)')
+        db.execute("INSERT OR IGNORE INTO learning_suspensions SELECT id,status FROM learning_jobs "
                    "WHERE status IN ('waiting','ready','retry','running')")
-        db.execute("UPDATE learning_turns SET state='skip' WHERE state='open'")
+        db.execute("UPDATE learning_jobs SET status='paused',lease=0 "
+                   "WHERE status IN ('waiting','ready','retry','running')")
         db.execute('DELETE FROM learning_context')
+
+
+def resume(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_suspensions'").fetchone():
+        return
+    for row in db.execute('SELECT s.id,s.state,j.session,j.turn FROM learning_suspensions s '
+                          "JOIN learning_jobs j ON j.id=s.id WHERE j.status='paused'").fetchall():
+        turn=db.execute('SELECT state FROM learning_turns WHERE session=? AND turn=?',(row['session'],row['turn'])).fetchone()
+        if turn and turn[0]=='skip':
+            db.execute("UPDATE learning_jobs SET status='cancelled',payload=NULL,reason='cancelled' WHERE id=?",(row['id'],))
+        else:
+            state='retry' if row['state']=='running' else row['state']
+            if state=='waiting' and turn and turn[0]=='done':state='ready'
+            db.execute('UPDATE learning_jobs SET status=?,lease=0 WHERE id=?',(state,row['id']))
+    db.execute('DELETE FROM learning_suspensions')
 
 
 def edited(db, item):
@@ -150,7 +170,7 @@ def finish_turn(session, turn, *, completed=True):
             db.execute("UPDATE learning_jobs SET status='ready' WHERE session=? AND turn=? AND status='waiting'", (sh, th))
         else:
             db.execute("UPDATE learning_jobs SET status='cancelled',payload=NULL,reason='cancelled' "
-                       "WHERE session=? AND turn=? AND status IN ('waiting','ready','retry','running')", (sh, th))
+                       "WHERE session=? AND turn=? AND status IN ('waiting','ready','retry','running','paused')", (sh, th))
             db.execute('DELETE FROM learning_context WHERE session=?', (sh,))
 
 
@@ -269,7 +289,7 @@ def _apply(db, job, row):
     return 'active'
 
 
-def _take():
+def _take(*, job_id=None):
     now = time.time()
     with prefs._db(True) as db:
         _ensure(db)
@@ -281,26 +301,27 @@ def _take():
             return []
         db.execute("UPDATE learning_jobs SET status='retry',lease=0 WHERE status='running' AND lease<?", (now,))
         first = db.execute("SELECT * FROM learning_jobs WHERE status IN ('ready','retry') AND next_attempt<=? "
-                           "ORDER BY (source IN ('hook','control')) DESC,occurred,id LIMIT 1", (now,)).fetchone()
+                           "AND (? IS NULL OR id=?) "
+                           "ORDER BY (source IN ('hook','control')) DESC,occurred,id LIMIT 1", (now,job_id,job_id)).fetchone()
         if first is None:
             return []
         rows = db.execute("SELECT * FROM learning_jobs WHERE session=? AND status IN ('ready','retry') "
-                          "AND next_attempt<=? ORDER BY occurred,id LIMIT ?",
-                          (first['session'], now, 1 if first['attempts'] else 6)).fetchall()
+                          "AND next_attempt<=? AND (? IS NULL OR id=?) ORDER BY occurred,id LIMIT ?",
+                          (first['session'], now, job_id, job_id, 1 if first['attempts'] else 6)).fetchall()
         # Bound request size by encrypted payload size, allowing one long chunk.
         selected, size = [], 0
         for row in rows:
             if selected and size + len(row['payload']) > 20000:
                 break
-            selected.append(dict(row))
+            selected.append(dict(row,lease=now+100))
             size += len(row['payload'])
             db.execute("UPDATE learning_jobs SET status='running',lease=?,attempts=attempts+1 WHERE id=?",
                        (now + 100, row['id']))
         return selected
 
 
-def drain_once(*, extractor=None):
-    jobs = _take()
+def drain_once(*, extractor=None, job_id=None):
+    jobs = _take(job_id=job_id)
     if not jobs:
         return 0
     started = time.monotonic()
@@ -342,14 +363,17 @@ def drain_once(*, extractor=None):
         # Context sources explain references, their already-processed output is ignored.
         source_text = {m['id']: m['text'] for m in messages}
         outcomes = []
+        stages = []
+        processed = 0
         with prefs._db(True) as db:
             if not prefs._enabled(db) or not db.execute('SELECT enabled FROM learning_config').fetchone()[0]:
                 pause(db)
                 return 0
             for job in jobs:
-                current = db.execute('SELECT status FROM learning_jobs WHERE id=?', (job['id'],)).fetchone()
-                if not current or current[0] != 'running':
+                current = db.execute('SELECT status,lease FROM learning_jobs WHERE id=?', (job['id'],)).fetchone()
+                if not current or current[0] != 'running' or current[1]!=job['lease']:
                     continue
+                processed += 1
                 job_outcomes = []
                 for row in rows:
                     if row.get('source_id') != job['id']:
@@ -387,16 +411,30 @@ def drain_once(*, extractor=None):
                 db.execute('DELETE FROM learning_context WHERE session=? AND id NOT IN '
                            '(SELECT id FROM learning_context WHERE session=? ORDER BY occurred DESC LIMIT 2)',
                            (job['session'], job['session']))
-                db.execute("UPDATE learning_jobs SET status='done',payload=NULL,lease=0,reason=? WHERE id=?",
-                           (next((v for v in ('active','candidate','retracted','unchanged') if v in job_outcomes), 'no_match'), job['id']))
+                result=next((v for v in ('active','candidate','retracted','unchanged','older_evidence','removed',
+                                        'manual_protected','ambiguous_retraction') if v in job_outcomes),'no_match')
                 if fact_batch:
+                    detail=db.execute('SELECT stage FROM fact_diagnostics WHERE job=?',(job['id'],)).fetchone()
+                    if detail:
+                        stages.append(detail[0])
+                        if result=='no_match':
+                            result=detail[0]
+                        db.execute('UPDATE fact_diagnostics SET outcome=?,updated=? WHERE job=?',
+                                   (result,time.time(),job['id']))
                     db.execute('DELETE FROM fact_candidates WHERE job=?',(job['id'],))
+                db.execute("UPDATE learning_jobs SET status='done',payload=NULL,lease=0,reason=? WHERE id=?",
+                           (result,job['id']))
+            if not processed:
+                return 0
             db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)', ('last_success', str(time.time())))
             db.execute("DELETE FROM learning_meta WHERE key IN ('last_error','provider_code','api_not_before')")
             db.execute('DELETE FROM learning_context WHERE occurred<?', (time.time() - 86400,))
         reason = 'active' if 'active' in outcomes else 'candidate' if 'candidate' in outcomes else 'llm_done'
+        if reason!='active':
+            reason=next((stage for stage in ('origin_missing','verification_rejected','verification_ambiguous',
+                                            'discovery_empty') if stage in stages),reason)
         prefs.activity.record('learn', reason, started)
-        return len(jobs)
+        return processed
     except Exception as exc:
         allowed = {'rate_limited','auth_error','http_error','credential_error','transport_error',
                    'invalid_reply','invalid_evidence','truncated_reply','lost_condition'}
@@ -409,7 +447,7 @@ def drain_once(*, extractor=None):
         with prefs._db(True) as db:
             for job in jobs:
                 db.execute("UPDATE learning_jobs SET status='retry',lease=0,reason=?,next_attempt=? "
-                           "WHERE id=? AND status='running'", (reason, time.time() + wait, job['id']))
+                           "WHERE id=? AND status='running' AND lease=?", (reason, time.time() + wait, job['id'],job['lease']))
             db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)', ('last_error', reason))
             db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)', ('provider_code', getattr(exc, 'provider_code', '')))
             if reason in ('rate_limited','transport_error','http_error','credential_error','auth_error'):
@@ -427,10 +465,15 @@ def status():
             return {'enabled': False, 'model': llm.MODEL, 'counts': {}, 'projects': [], 'meta': {}}
         counts = dict(db.execute('SELECT status,count(*) FROM learning_jobs GROUP BY status'))
         projects = [dict(r) for r in db.execute('SELECT project,project_name,count(*) AS total,'
-                    "sum(status IN ('ready','retry','running','waiting')) AS pending FROM learning_jobs "
+                    "sum(status IN ('ready','retry','running','waiting','paused')) AS pending FROM learning_jobs "
                     'GROUP BY project ORDER BY project_name')]
         meta = dict(db.execute('SELECT key,value FROM learning_meta'))
-        return {'enabled': enabled_value(db), 'model': llm.MODEL, 'counts': counts, 'projects': projects, 'meta': meta}
+        diagnostics=[]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='fact_diagnostics'").fetchone():
+            diagnostics=[dict(r) for r in db.execute('SELECT stage,outcome,count(*) AS total FROM fact_diagnostics '
+                                                    'GROUP BY stage,outcome ORDER BY stage,outcome')]
+        return {'enabled': enabled_value(db), 'model': llm.MODEL, 'counts': counts, 'projects': projects,
+                'meta': meta,'diagnostics':diagnostics}
 
 
 def enabled_value(db):

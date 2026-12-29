@@ -197,6 +197,8 @@ def _process(event, prefs, session, turn, name, started):
     if getattr(prefs, 'learning_enabled', lambda: False)():
         return _process_llm(event, prefs, session, turn, name, started)
     if name == "Stop":
+        _finish_suspended(prefs,session,turn,completed=event.get('stop_reason') not in
+                          ('cancelled','interrupted','error','aborted'))
         # Never read the assistant's answer, transcript contents or workspace.
         if not prefs.enabled():
             return
@@ -235,6 +237,7 @@ def _process(event, prefs, session, turn, name, started):
     archive = _ARCHIVE.search(text)
     opt_out = _OPT_OUT.search(text) or _PRIVATE_REQUEST.search(text)
     if opt_out and (not archive or opt_out.start() < archive.start()):
+        _finish_suspended(prefs,session,turn,completed=False)
         if prefs.enabled():
             prefs.stage(session, turn, "", [], skip=True)
         activity.record('prompt', 'skipped', started)
@@ -281,21 +284,35 @@ def _process(event, prefs, session, turn, name, started):
         return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": context}}
 
 
+def _finish_suspended(store,session,turn,*,completed):
+    # Mode changes must not hide cancellation events from an existing inbox.
+    if not hasattr(store,'_db'):
+        return
+    with store._db() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_jobs'").fetchone():
+            return
+    if __package__:
+        from . import facts,learning
+    else:
+        import facts,learning
+    if facts.mode():
+        facts.control_turn(session,turn,stop=True,private=not completed)
+    learning.finish_turn(session,turn,completed=completed)
+
+
 def _process_llm(event, store, session, turn, name, started):
     if __package__:
         from . import facts, learning, llm, service
     else:
         import facts, learning, llm, service
-    if not store.enabled():
-        activity.record('prompt' if name != 'Stop' else 'stop', 'paused', started)
-        return
     if name == 'Stop':
         completed = event.get('stop_reason') not in ('cancelled', 'interrupted', 'error', 'aborted')
         if facts.mode():
             facts.control_turn(session,turn,stop=True,private=not completed)
         learning.finish_turn(session, turn, completed=completed)
-        service.start()
-        activity.record('stop', 'llm_queued' if completed else 'interrupted', started)
+        if store.enabled():
+            service.start()
+        activity.record('stop', ('llm_queued' if store.enabled() else 'paused') if completed else 'interrupted', started)
         return
     prompt = event.get('prompt')
     if not isinstance(prompt, str) or not prompt:
@@ -316,6 +333,9 @@ def _process_llm(event, store, session, turn, name, started):
             facts.control_turn(session,turn,private=True)
         learning.finish_turn(session, turn, completed=False)
         activity.record('prompt', 'skipped', started)
+        return
+    if not store.enabled():
+        activity.record('prompt','paused',started)
         return
     clean = llm.prepare(prompt)
     queued = False

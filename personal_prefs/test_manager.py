@@ -75,7 +75,8 @@ class EditorTests(unittest.TestCase):
     def test_learning_status_uses_local_counts_and_project_progress(self):
         service = ModuleType('codex_prefs.service')
         service.status = Mock(return_value=dict(enabled=True, model='glm-4.7-flash',
-            counts={'ready': 4, 'done': 8}, projects=[dict(project_name='模拟项目', total=12, pending=4)],
+            counts={'ready': 4, 'done': 8,'paused':2}, projects=[dict(project_name='模拟项目', total=12, pending=4)],
+            input_source='project_facts',diagnostics=[dict(stage='origin_missing',outcome='candidate',total=2)],
             meta={'last_error': 'rate_limited'}, worker={'recent': True}))
         package = self.modules['codex_prefs']
         package.service = service
@@ -92,6 +93,8 @@ class EditorTests(unittest.TestCase):
         self.assertIn('模拟项目', text)
         self.assertIn('等待识别  4', text)
         self.assertIn('rate_limited', text)
+        self.assertIn('已暂停，保留任务  2',text)
+        self.assertIn('未找到可核验的用户原话',text)
         window.destroy()
 
     def test_reason_dialog_includes_local_redacted_evidence(self):
