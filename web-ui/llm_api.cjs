@@ -57,7 +57,7 @@ async function handle(req,res){
   active++;let mutate=false
   try{
     const r=await body(req)
-    if(!r||!['summary','save','save_all','add','test'].includes(r.action))return deny(400,'invalid')
+    if(!r||!['summary','save','save_all','add','test','models'].includes(r.action))return deny(400,'invalid')
     if(r.action!=='summary'){
       const actual=h['x-llm-csrf']
       if(typeof actual!=='string'||!/^[0-9a-f]{64}$/.test(actual)||!timingSafeEqual(Buffer.from(actual),Buffer.from(token)))return deny(403,'csrf')
@@ -65,7 +65,7 @@ async function handle(req,res){
       mutate=writing=true
     }
     const data=await invoke(r)
-    const errors=new Set(['invalid','storage','credential','busy','conflict','limit','auth','rate_limit','model_error','timeout','unavailable'])
+    const errors=new Set(['invalid','storage','credential','busy','conflict','limit','auth','rate_limit','model_error','timeout','unavailable','models_unsupported','models_response'])
     if(!data.ok&&!errors.has(data.error))return deny(503,'unavailable')
     respond(res,data.ok?200:data.error==='conflict'?409:400,{...data,csrf:token})
   }catch{return deny(503,'unavailable')}finally{active--;if(mutate)writing=false}

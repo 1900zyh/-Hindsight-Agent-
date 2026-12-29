@@ -281,6 +281,28 @@ def save_all(request, root=ROOT):
     return summary(None, root)
 
 
+def connection(raw, root=ROOT):
+    if not isinstance(raw, dict) or set(raw) != {'base_url', 'credential', 'api_key'}:
+        raise SettingsError('invalid')
+    ref = raw['credential']
+    if ref not in ('zhipu', 'silicon', 'new', 'none'):
+        raise SettingsError('invalid')
+    spec = dict(base_url=endpoint(raw['base_url']), credential=ref)
+    key = raw['api_key']
+    if not isinstance(key, str) or len(key) > 2000 or any(c.isspace() for c in key):
+        raise SettingsError('invalid')
+    if ref in ('zhipu', 'silicon'):
+        if spec['base_url'] != (ZHIPU if ref == 'zhipu' else SILICON) or key:
+            raise SettingsError('invalid')
+        key = credential(spec, root)
+    elif ref == 'none':
+        if key or urllib.parse.urlsplit(spec['base_url']).hostname not in ('localhost', '127.0.0.1', '::1'):
+            raise SettingsError('invalid')
+    elif not key:
+        raise SettingsError('credential')
+    return spec, key
+
+
 def add_profile(request, root=ROOT):
     raw = request.get('spec', {})
     if not isinstance(raw, dict) or set(raw) != {'label', 'model', 'base_url', 'credential', 'api_key', 'thinking'}:
@@ -292,22 +314,9 @@ def add_profile(request, root=ROOT):
     if raw['credential'] not in ('zhipu', 'silicon', 'new', 'none') or type(raw['thinking']) is not bool:
         raise SettingsError('invalid')
     identity = 'custom-' + uuid.uuid4().hex
-    spec = {k: raw[k].strip() for k in ('label', 'model')}
-    spec.update(base_url=endpoint(raw['base_url']), credential=raw['credential'], thinking=raw['thinking'])
+    spec, key = connection({k: raw[k] for k in ('base_url', 'credential', 'api_key')}, root)
+    spec.update({k: raw[k].strip() for k in ('label', 'model')}, thinking=raw['thinking'])
     spec['max_tokens'] = 4096
-    key = raw['api_key']
-    if not isinstance(key, str) or len(key) > 2000 or any(c.isspace() for c in key):
-        raise SettingsError('invalid')
-    if spec['credential'] in ('zhipu', 'silicon'):
-        expected = ZHIPU if spec['credential'] == 'zhipu' else SILICON
-        if spec['base_url'] != expected or key:
-            raise SettingsError('invalid')
-        credential(dict(spec, id=identity), root)
-    elif spec['credential'] == 'none':
-        if key or urllib.parse.urlsplit(spec['base_url']).hostname not in ('localhost', '127.0.0.1', '::1'):
-            raise SettingsError('invalid')
-    elif not key:
-        raise SettingsError('credential')
     with locked(root):
         state = load(root)
         if request.get('revision') != state['revision']:
@@ -327,6 +336,48 @@ def add_profile(request, root=ROOT):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def list_models(request, root=ROOT):
+    if request.get('target') != 'global' or request.get('bank') is not None:
+        raise SettingsError('invalid')
+    spec, key = connection(request.get('connection'), root)
+    url = spec['base_url'] + '/models'
+    headers = {'Accept': 'application/json', **({'Authorization': 'Bearer ' + key} if key else {})}
+    req = urllib.request.Request(url, headers=headers, method='GET')
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            raise SettingsError('models_response')
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get('data'), list):
+            raise SettingsError('models_response')
+        models = set()
+        for row in data['data']:
+            identity = row.get('id') if isinstance(row, dict) else None
+            if (isinstance(identity, str) and 1 <= len(identity) <= 160 and identity == identity.strip()
+                    and not any(ord(c) < 32 or ord(c) == 127 for c in identity)
+                    and not (key and key in identity)):
+                models.add(identity)
+        if not models and data['data']:
+            raise SettingsError('models_response')
+        visible, size = [], 0
+        for identity in sorted(models, key=lambda item:(item.casefold(), item)):
+            size += len(json.dumps(identity, ensure_ascii=False).encode('utf8')) + 2
+            if size > 160 * 1024:
+                break
+            visible.append(identity)
+        return dict(ok=True, models=visible, has_more=data.get('has_more') is True or len(visible) < len(models))
+    except urllib.error.HTTPError as exc:
+        code = 'auth' if exc.code in (401, 403) else 'rate_limit' if exc.code == 429 else 'models_unsupported' if exc.code in (404, 405, 501) else 'model_error'
+        raise SettingsError(code) from None
+    except (TimeoutError, urllib.error.URLError) as exc:
+        raise SettingsError('timeout' if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError) else 'model_error') from None
+    except SettingsError:
+        raise
+    except Exception:
+        raise SettingsError('models_response') from None
 
 
 def post(spec, payload, root=ROOT):
@@ -425,7 +476,7 @@ def main(root=ROOT):
     try:
         request = json.loads(sys.stdin.buffer.read(16385))
         action = request.get('action')
-        handler = {'summary': lambda r, root: summary(r.get('bank'), root), 'save': save, 'save_all': save_all, 'add': add_profile, 'test': test_profile}.get(action)
+        handler = {'summary': lambda r, root: summary(r.get('bank'), root), 'save': save, 'save_all': save_all, 'add': add_profile, 'test': test_profile, 'models': list_models}.get(action)
         if handler is None:
             raise SettingsError('invalid')
         result = handler(request, root)
