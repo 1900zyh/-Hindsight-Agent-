@@ -79,3 +79,20 @@ py -3.11 -I -B -X utf8 .\web-ui\qa\test_repair_dsh_status.py
 ~~~
 
 补丁同时兼容 Codex 与 DSH 的既有事件，并继续拒绝未知事件。重新构建控制台或重新应用其他前端补丁后，请再次运行该兼容补丁。校验通过后刷新浏览器页面即可读取新资源。
+
+## 手动开始提取个人偏好
+
+为 Codex 首页个人偏好卡片和详情页添加“开始提取”，同时显示本次任务的检查、提取、限流等待和完成状态，以及待处理、已处理、新增候选和生效数量。DSH 不显示该按钮，也不能调用该操作。
+
+使用更新后的 personal_prefs 模块，在其余网页补丁之后应用以下补丁。首次调用仅写入本机任务请求并唤醒原有后台，模型处理在后台执行。连续点击合并为同一任务，限流冷却保持不变，未变化事实不会重复入队。暂停状态需要先恢复学习。
+
+~~~powershell
+.\.venv\Scripts\python.exe -I -B -X utf8 web-ui/manual_extract.py --dry-run
+.\.venv\Scripts\python.exe -I -B -X utf8 web-ui/manual_extract.py
+.\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s web-ui/qa -p test_manual_extract.py
+node web-ui/qa/manual_extract_test.cjs
+~~~
+
+随后仅重启网页进程和个人偏好后台，不需要重启项目记忆 API 或数据库。补丁校验前端和私有接口文件摘要，更新内容哈希资源名、引用和安装清单，保留原资源。重建或重新应用其他前端补丁后，再应用此补丁。
+
+按钮每三秒刷新安全的汇总状态，不返回来源会话、路径或凭据。真实接口沿用本机回环、同源和 CSRF 校验。任务完成后的统计会保留至下次手动开始，新增数量仅统计本次任务关联的偏好变化，不包括无关的人工编辑。

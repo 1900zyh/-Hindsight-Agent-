@@ -10,9 +10,9 @@ import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import activity, collector, facts, learning, prefs, syncer
+    import activity, collector, facts, learning, manual, prefs, syncer
 else:
-    from . import activity, collector, facts, learning, prefs, syncer
+    from . import activity, collector, facts, learning, manual, prefs, syncer
 
 
 def start():
@@ -66,7 +66,10 @@ def run(*, once=False, scan_only=False):
             _heartbeat()
             if learning.enabled():
                 try:
-                    if time.monotonic() - scanned >= 5 or once or scan_only:
+                    requested=manual.tick() if facts.mode() else False
+                    if requested:
+                        scanned=time.monotonic()
+                    elif time.monotonic() - scanned >= 5 or once or scan_only:
                         if facts.mode():
                             facts.scan_once()
                         else:
@@ -78,6 +81,8 @@ def run(*, once=False, scan_only=False):
                             prefs.sync()
                     else:
                         done = 0
+                    if facts.mode():
+                        manual.finish()
                 except Exception:
                     activity.record('learn', 'worker_error', time.monotonic())
                     done = 0
@@ -91,6 +96,7 @@ def run(*, once=False, scan_only=False):
 
 def status():
     result = learning.status()
+    result['extraction']=manual.status()
     result['input_source']='project_facts' if facts.mode() else 'sessions'
     try:
         path = prefs.DB.parent / 'learning-heartbeat.json'

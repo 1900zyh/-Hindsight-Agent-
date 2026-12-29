@@ -188,7 +188,7 @@ def _ingest(bank, name, row, registry, generation):
         return int(valid)
 
 
-def scan_once(*, fetch=None, registry=None, pages_per_bank=2, force=False):
+def scan_once(*, fetch=None, registry=None, pages_per_bank=2, force=False, poll=False):
     fetch = fetch or request
     counts = dict(banks=0, facts=0, queued=0, errors=0)
     if not learning.enabled() or not prefs.enabled():
@@ -206,7 +206,7 @@ def scan_once(*, fetch=None, registry=None, pages_per_bank=2, force=False):
             with prefs._db(True) as db:
                 ensure(db)
                 window = db.execute('SELECT * FROM fact_windows WHERE bank=?',(bid,)).fetchone()
-                if window and not window['end'] and not force and now-window['last_poll'] < 60:
+                if window and not window['end'] and not force and not poll and now-window['last_poll'] < 60:
                     continue
                 if not window or not window['end']:
                     watermark = window['watermark'] if window else 0
