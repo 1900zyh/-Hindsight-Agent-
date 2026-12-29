@@ -42,6 +42,32 @@ SCHEMA = (
 def _ensure(db):
     for statement in SCHEMA:
         db.execute(statement)
+    if not db.execute("SELECT 1 FROM learning_meta WHERE key='retry_policy_v2'").fetchone():
+        old = db.execute("SELECT value FROM learning_meta WHERE key='last_error'").fetchone()
+        # Remove only a positively identified legacy transport-wide lock.
+        # Unknown, authentication and real provider rate limits stay intact.
+        if old and old[0] in ('transport_error','http_error','timeout'):
+            db.execute("DELETE FROM learning_meta WHERE key='api_not_before'")
+        db.execute("INSERT INTO learning_meta VALUES ('retry_policy_v2','1')")
+
+
+RETRY_REASONS = frozenset(('rate_limited','auth_error','credential_error','timeout','transport_error',
+                          'http_error','configuration_error','invalid_reply','invalid_evidence','truncated_reply',
+                          'lost_condition','invalid_comparison','comparison_stale','processing_error'))
+GLOBAL_REASONS = frozenset(('rate_limited','auth_error','credential_error'))
+
+
+def retry_failure(db, exc, reason, wait, stage):
+    """Persist enum-only diagnostics. Only genuine shared failures stop the provider."""
+    for key, value in (('last_error',reason),('provider_code',getattr(exc,'provider_code','')),
+                       ('last_error_stage',stage),('last_error_phase',getattr(exc,'phase','')),
+                       ('last_http_status',str(getattr(exc,'http_status',0)))):
+        db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)',(key,value))
+    if reason in GLOBAL_REASONS:
+        old=db.execute("SELECT value FROM learning_meta WHERE key='api_not_before'").fetchone()
+        deadline=max(time.time()+wait,float(old[0]) if old else 0)
+        db.execute("INSERT OR REPLACE INTO learning_meta VALUES ('api_not_before',?)",(str(deadline),))
+        db.execute("INSERT OR REPLACE INTO learning_meta VALUES ('api_cooldown_reason',?)",(reason,))
 
 
 def enabled():
@@ -317,21 +343,21 @@ def _take(*, job_id=None):
         db.execute("UPDATE learning_jobs SET status='retry',lease=0 WHERE status='running' AND lease<?", (now,))
         first = db.execute("SELECT * FROM learning_jobs WHERE status IN ('ready','retry') AND next_attempt<=? "
                            "AND (? IS NULL OR id=?) "
-                           "ORDER BY (source IN ('hook','control')) DESC,occurred,id LIMIT 1", (now,job_id,job_id)).fetchone()
+                           "ORDER BY (attempts>0),(source IN ('hook','control')) DESC,occurred,id LIMIT 1", (now,job_id,job_id)).fetchone()
         if first is None:
             return []
         rows = db.execute("SELECT * FROM learning_jobs WHERE session=? AND status IN ('ready','retry') "
-                          "AND next_attempt<=? AND (? IS NULL OR id=?) ORDER BY occurred,id LIMIT ?",
-                          (first['session'], now, job_id, job_id, 1 if first['attempts'] else 6)).fetchall()
+                          "AND next_attempt<=? AND (? IS NULL OR id=?) AND (attempts>0)=? ORDER BY occurred,id LIMIT ?",
+                          (first['session'], now, job_id, job_id, int(first['attempts']>0), 1 if first['attempts'] else 6)).fetchall()
         # Bound request size by encrypted payload size, allowing one long chunk.
         selected, size = [], 0
         for row in rows:
             if selected and size + len(row['payload']) > 20000:
                 break
-            selected.append(dict(row,lease=now+100))
+            selected.append(dict(row,lease=now+600))
             size += len(row['payload'])
             db.execute("UPDATE learning_jobs SET status='running',lease=?,attempts=attempts+1 WHERE id=?",
-                       (now + 100, row['id']))
+                       (now + 600, row['id']))
         return selected
 
 
@@ -340,6 +366,7 @@ def drain_once(*, extractor=None, job_id=None, comparer=None):
     if not jobs:
         return 0
     started = time.monotonic()
+    stage = 'extraction'
     try:
         messages = [{'id': job['id'], 'text': _unseal(job['payload'])} for job in jobs]
         fact_batch = jobs[0]['source']=='fact'
@@ -386,7 +413,9 @@ def drain_once(*, extractor=None, job_id=None, comparer=None):
         for row in rows:
             if not isinstance(row.get('evidence'),str) or row['evidence'] not in source_text[row['source_id']]:
                 raise llm.ModelError('invalid_evidence')
+        stage = 'comparison'
         rows,expected=comparison.plan(rows,jobs,comparer=comparer)
+        stage = 'commit'
         outcomes = []
         stages = []
         processed = 0
@@ -459,7 +488,10 @@ def drain_once(*, extractor=None, job_id=None, comparer=None):
             if not processed:
                 return 0
             db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)', ('last_success', str(time.time())))
-            db.execute("DELETE FROM learning_meta WHERE key IN ('last_error','provider_code','api_not_before')")
+            db.execute("DELETE FROM learning_meta WHERE key IN ('last_error','provider_code','last_error_stage','last_error_phase','last_http_status')")
+            # A different operation may have installed a shared cooldown while
+            # this request was running. Never erase an unexpired protection.
+            db.execute("DELETE FROM learning_meta WHERE key='api_not_before' AND CAST(value AS REAL)<=?",(time.time(),))
             db.execute('DELETE FROM learning_context WHERE occurred<?', (time.time() - 86400,))
         reason = 'active' if 'active' in outcomes else 'candidate' if 'candidate' in outcomes else 'llm_done'
         if 'duplicate' in outcomes and reason=='llm_done':reason='duplicate'
@@ -469,25 +501,19 @@ def drain_once(*, extractor=None, job_id=None, comparer=None):
         prefs.activity.record('learn', reason, started)
         return processed
     except Exception as exc:
-        allowed = {'rate_limited','auth_error','http_error','credential_error','transport_error',
-                   'invalid_reply','invalid_evidence','truncated_reply','lost_condition','invalid_comparison','comparison_stale'}
-        reason = exc.reason if isinstance(exc, llm.ModelError) and exc.reason in allowed else 'processing_error'
+        reason = exc.reason if isinstance(exc, llm.ModelError) and exc.reason in RETRY_REASONS else 'processing_error'
         wait = max(getattr(exc, 'retry_after', 0), min(3600, 15 * 2 ** min(8, max(j['attempts'] for j in jobs))))
         if reason == 'rate_limited':
             wait = max(60, wait)
         elif reason in ('credential_error', 'auth_error'):
             wait = max(3600, wait)
         with prefs._db(True) as db:
+            owned = 0
             for job in jobs:
-                db.execute("UPDATE learning_jobs SET status='retry',lease=0,reason=?,next_attempt=? "
-                           "WHERE id=? AND status='running' AND lease=?", (reason, time.time() + wait, job['id'],job['lease']))
-            db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)', ('last_error', reason))
-            db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)', ('provider_code', getattr(exc, 'provider_code', '')))
-            if reason in ('rate_limited','transport_error','http_error','credential_error','auth_error'):
-                # A provider-wide outage cannot be solved by immediately
-                # sending a different queued message to the same provider.
-                db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)',
-                           ('api_not_before', str(time.time() + wait)))
+                owned += db.execute("UPDATE learning_jobs SET status='retry',lease=0,reason=?,next_attempt=? "
+                           "WHERE id=? AND status='running' AND lease=?", (reason, time.time() + wait, job['id'],job['lease'])).rowcount
+            if owned:
+                retry_failure(db,exc,reason,wait,stage)
         prefs.activity.record('learn', 'llm_retry', started)
         return 0
 

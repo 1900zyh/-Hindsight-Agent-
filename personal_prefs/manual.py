@@ -90,7 +90,7 @@ def status():
     with prefs._db() as db:
         exists=db.execute("SELECT 1 FROM sqlite_master WHERE name='manual_extraction'").fetchone()
         result=dict(version=1,state='idle',requestedAt=0,retryAt=0,total=0,pending=0,processed=0,
-                    newCandidates=0,newActive=0,error='')
+                    newCandidates=0,newActive=0,error='',retryReason='')
         configured=db.execute("SELECT 1 FROM sqlite_master WHERE name='learning_config'").fetchone()
         enabled=bool(prefs._enabled(db) and configured and db.execute('SELECT enabled FROM learning_config').fetchone()[0])
         if not enabled:
@@ -118,7 +118,20 @@ def status():
             " AND NOT EXISTS(SELECT 1 FROM manual_items b WHERE b.id=i.id AND b.status='active')").fetchone()[0]
         cooldown=db.execute("SELECT value FROM learning_meta WHERE key='api_not_before'").fetchone()
         retry=float(cooldown[0]) if cooldown else 0
+        reason_row=db.execute("SELECT value FROM learning_meta WHERE key='api_cooldown_reason'").fetchone()
+        if not reason_row:
+            reason_row=db.execute("SELECT value FROM learning_meta WHERE key='last_error'").fetchone()
+        retry_reason=reason_row[0] if reason_row and reason_row[0] in learning.RETRY_REASONS else ''
         running=db.execute("SELECT 1 FROM manual_jobs m JOIN learning_jobs j ON j.id=m.id WHERE j.status='running' LIMIT 1").fetchone()
+        if retry<=now:
+            retry,retry_reason=0,''
+            due=db.execute("SELECT 1 FROM manual_jobs m JOIN learning_jobs j ON j.id=m.id "
+                           "WHERE j.status IN ('ready','retry') AND j.next_attempt<=? LIMIT 1",(now,)).fetchone()
+            if not due and not running:
+                future=db.execute("SELECT j.next_attempt,j.reason FROM manual_jobs m JOIN learning_jobs j ON j.id=m.id "
+                                  "WHERE j.status IN ('ready','retry') AND j.next_attempt>? ORDER BY j.next_attempt LIMIT 1",(now,)).fetchone()
+                if future:
+                    retry,retry_reason=future[0],future[1] if future[1] in learning.RETRY_REASONS else ''
         if not enabled:
             state='paused'
         elif run['error']:
@@ -140,7 +153,8 @@ def status():
             if not service._worker_locked():
                 state,error='error','worker_unavailable'
         result.update(state=state,requestedAt=round(run['requested']*1000),retryAt=round(retry*1000) if state=='waiting' else 0,
-                      total=total,pending=remaining,processed=processed,newCandidates=new_candidates,newActive=new_active,error=error)
+                      total=total,pending=remaining,processed=processed,newCandidates=new_candidates,newActive=new_active,error=error,
+                      retryReason=retry_reason if state=='waiting' else '')
         return result
 
 

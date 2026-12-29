@@ -9,7 +9,7 @@ import urllib.request
 MODEL = 'glm-4.7-flash'
 ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/chat/completions'
 CREDENTIAL = 'Hindsight/retain/zhipu-glm-4.7-flash'
-TIMEOUT = 40
+TIMEOUT = 60
 
 _OPT_OUT = re.compile(
     r'(?:不要|别|不许|禁止|无需).{0,12}(?:记住|记录|保存|学习|提取|收集)|'
@@ -66,10 +66,12 @@ frontend_framework、mention_style。其中delivery_format只指Markdown、PDF�
 
 
 class ModelError(Exception):
-    def __init__(self, reason='model_error', retry_after=0, provider_code=''):
+    def __init__(self, reason='model_error', retry_after=0, provider_code='', *, http_status=0, phase=''):
         self.reason = reason
         self.retry_after = max(0, min(3600, int(retry_after or 0)))
         self.provider_code = provider_code if isinstance(provider_code, str) and re.fullmatch('[0-9]{1,12}', provider_code) else ''
+        self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else 0
+        self.phase = phase if phase in ('response_headers','response_body','decode') else ''
         super().__init__(reason)
 
 
@@ -128,17 +130,23 @@ def _post(payload):
             module_spec.loader.exec_module(settings)
             chosen = settings.selected(None, 'preferences')
             if chosen is not None:
-                return settings.post(chosen, payload)
+                return settings.post(chosen, payload, timeout=TIMEOUT, disable_thinking=True)
     except Exception as exc:
         reason = str(exc) if type(exc).__name__ == 'SettingsError' else 'model_error'
-        raise ModelError('rate_limited' if reason == 'rate_limit' else 'credential_error'
-                         if reason == 'credential' else 'auth_error' if reason == 'auth' else 'transport_error') from None
+        mapped = {'rate_limit':'rate_limited','credential':'credential_error','auth':'auth_error',
+                  'timeout':'timeout','transport_error':'transport_error','http_error':'http_error',
+                  'invalid_reply':'invalid_reply'}.get(reason, 'configuration_error')
+        raise ModelError(mapped, getattr(exc, 'retry_after', 0), http_status=getattr(exc, 'http_status', 0),
+                         phase=getattr(exc, 'phase', '')) from None
     request = urllib.request.Request(ENDPOINT, data=json.dumps(payload, ensure_ascii=False).encode('utf8'),
         headers={'Authorization': 'Bearer ' + _key(), 'Content-Type': 'application/json'}, method='POST')
+    phase = 'response_headers'
     try:
         # An authenticated request is never redirected to another endpoint.
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=TIMEOUT) as reply:
+            phase = 'response_body'
             data = reply.read(2 * 1024 * 1024 + 1)
+        phase = 'decode'
         if len(data) > 2 * 1024 * 1024:
             raise ModelError('invalid_reply')
         return json.loads(data)
@@ -149,11 +157,17 @@ def _post(payload):
         except Exception:
             code = ''
         raise ModelError('rate_limited' if exc.code == 429 else 'auth_error' if exc.code in (401, 403)
-                         else 'http_error', int(retry) if retry.isdigit() else 0, code) from None
+                         else 'http_error', int(retry) if retry.isdigit() else 0, code,
+                         http_status=exc.code, phase=phase) from None
     except ModelError:
         raise
+    except (TimeoutError, urllib.error.URLError) as exc:
+        reason = 'timeout' if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError) else 'transport_error'
+        raise ModelError(reason, phase=phase) from None
+    except (ValueError, UnicodeError):
+        raise ModelError('invalid_reply', phase=phase) from None
     except Exception:
-        raise ModelError('transport_error') from None
+        raise ModelError('transport_error', phase=phase) from None
 
 
 def _safe_output(text):

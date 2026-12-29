@@ -321,6 +321,16 @@ class ComparisonLifecycleTests(unittest.TestCase):
         self.assertEqual(prefs.list_items(),before)
         self.assertGreater(float(learning.status()['meta']['api_not_before']),time.time()+100)
 
+    def test_historical_timeout_does_not_block_learning_queue(self):
+        self.old();item=self.candidate();before=prefs.list_items()
+        self.assertEqual(comparison.sweep_once(comparer=Mock(side_effect=llm.ModelError('timeout',phase='response_headers'))),0)
+        self.assertEqual(prefs.list_items(),before)
+        with prefs._db() as db:
+            self.assertGreater(db.execute('SELECT next_attempt FROM comparison_sweeps WHERE id=?',(item,)).fetchone()[0],time.time()+50)
+            self.assertFalse(db.execute("SELECT 1 FROM learning_meta WHERE key='api_not_before'").fetchone())
+        self.add()
+        self.assertEqual(learning.drain_once(extractor=lambda _:[]),1)
+
     def test_historical_sweep_rejects_concurrent_manual_confirmation(self):
         self.old();item=self.candidate()
         def compare(proposals,existing):

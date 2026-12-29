@@ -1,5 +1,7 @@
 """Local model selection, credential references and Hindsight request routing."""
 import contextlib
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from contextvars import ContextVar
 import json
 import os
@@ -26,7 +28,21 @@ PRESETS = {
 
 
 class SettingsError(Exception):
-    pass
+    def __init__(self, reason, *, retry_after=0, http_status=0, phase=''):
+        self.retry_after = max(0, min(3600, int(retry_after or 0)))
+        self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else 0
+        self.phase = phase if phase in ('response_headers','response_body','decode') else ''
+        super().__init__(reason)
+
+
+def retry_seconds(value):
+    try:
+        return max(0, min(3600, int(value)))
+    except (ValueError, TypeError):
+        try:
+            return max(0, min(3600, int((parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()) + 1))
+        except (ValueError, TypeError, OverflowError):
+            return 0
 
 
 class OriginalModel:
@@ -380,28 +396,41 @@ def list_models(request, root=ROOT):
         raise SettingsError('models_response') from None
 
 
-def post(spec, payload, root=ROOT):
+def post(spec, payload, root=ROOT, *, timeout=40, disable_thinking=False):
     data = dict(payload, model=spec['model'])
     data['max_tokens'] = min(data.get('max_tokens', 4096), spec.get('max_tokens', 4096))
     data.pop('thinking', None)
     if spec.get('thinking'):
         data['thinking'] = {'type': 'disabled'}
+    if disable_thinking and re.search(r'(^|/)qwen', spec['model'], re.I):
+        data.pop('thinking', None)
+        data['enable_thinking'] = False
     key = credential(spec, root)
     request = urllib.request.Request(spec['base_url'] + '/chat/completions',
         data=json.dumps(data, ensure_ascii=False).encode('utf8'),
         headers={'Content-Type': 'application/json', **({'Authorization': 'Bearer ' + key} if key else {})}, method='POST')
+    phase = 'response_headers'
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=40) as response:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
+            phase = 'response_body'
             raw = response.read(2 * 1024 * 1024 + 1)
+        phase = 'decode'
         if len(raw) > 2 * 1024 * 1024:
-            raise SettingsError('model_error')
+            raise SettingsError('invalid_reply', phase=phase)
         return json.loads(raw)
     except urllib.error.HTTPError as exc:
-        raise SettingsError('auth' if exc.code in (401, 403) else 'rate_limit' if exc.code == 429 else 'model_error') from None
+        raise SettingsError('auth' if exc.code in (401, 403) else 'rate_limit' if exc.code == 429 else 'http_error',
+                            retry_after=retry_seconds(exc.headers.get('Retry-After') if exc.headers else None),
+                            http_status=exc.code, phase=phase) from None
     except SettingsError:
         raise
+    except (TimeoutError, urllib.error.URLError) as exc:
+        reason = 'timeout' if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError) else 'transport_error'
+        raise SettingsError(reason, phase=phase) from None
+    except (ValueError, UnicodeError):
+        raise SettingsError('invalid_reply', phase=phase) from None
     except Exception:
-        raise SettingsError('model_error') from None
+        raise SettingsError('transport_error', phase=phase) from None
 
 
 def test_profile(request, root=ROOT):

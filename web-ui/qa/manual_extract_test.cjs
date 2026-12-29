@@ -30,6 +30,9 @@ async function flush(){await new Promise(resolve=>setImmediate(resolve));}
  assert.equal(context.hsExtractionValid({...idle,total:0,pending:1}),false);
  assert.equal(context.hsExtractionValid({...idle,error:'raw secret'}),false);
  assert.match(context.hsExtractionText({...idle,state:'waiting',retryAt:Date.now()+60000}),/预计.*重试/);
+ assert.match(context.hsExtractionText({...idle,state:'waiting',retryReason:'timeout'}),/请求超时/);
+ assert.match(context.hsExtractionText({...idle,state:'waiting',retryReason:'rate_limited'}),/上游限流/);
+ assert.doesNotMatch(context.hsExtractionText({...idle,state:'waiting'}),/限流/);
  let tree=render();effects.splice(0).forEach(effect=>effect());await flush();tree=render();
  assert.equal(tree.children[0].props.disabled,false);
  assert.match(text(tree),/开始提取/);

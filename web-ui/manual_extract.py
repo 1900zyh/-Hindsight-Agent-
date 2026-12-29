@@ -9,6 +9,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from refresh_all import CHUNKS, PACKAGE, STATE, local
 import preference_events
+from llm_settings import cached_references
 
 ROOT=Path(__file__).resolve().parent
 PRIVATE=PACKAGE/'standalone/local-preferences'
@@ -66,7 +67,14 @@ def render_worker(data):
 
 def render_client(data,key):
     text=data.decode('utf8')
-    if MARKER in text:return data
+    if MARKER in text:
+        start=text.index('const hsExtractLabels =')
+        end=text.index('function HsManualExtract(',start)
+        helper=(ROOT/'manual_extract.js').read_text('utf8')
+        prefix=helper[helper.index('const hsExtractLabels ='):helper.index('function HsManualExtract(')]
+        output=(text[:start]+prefix+text[end:]).encode()
+        subprocess.run(['node','--check','-'],input=output,capture_output=True,check=True,timeout=20)
+        return output
     text=preference_events.render(data).decode('utf8')
     helper=(ROOT/'manual_extract.js').read_text('utf8')
     text=replace(text,"const hsEventNames =",MARKER+'\n'+helper+'\nconst hsEventNames =')
@@ -105,6 +113,7 @@ def plan(root):
         links[old.name.encode()]=new.name.encode()
         info.update(file=new.name,sha256=digest)
         outputs[new.as_posix()]=digest
+        changes.update(cached_references(root,{old.name},new.name))
     hits={old:0 for old in links}
     for filename,digest in list(outputs.items()):
         rel=Path(filename)

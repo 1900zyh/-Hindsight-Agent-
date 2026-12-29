@@ -210,9 +210,7 @@ def sweep_once(*, comparer=None, item_id=None):
         wait=max(60,exc.retry_after,3600 if exc.reason in ('credential_error','auth_error') else 0)
         with prefs._db(True) as db:
             db.execute('INSERT OR REPLACE INTO comparison_sweeps VALUES (?,?,?)',(item['id'],'',time.time()+wait))
-            if exc.reason in ('rate_limited','transport_error','http_error','credential_error','auth_error'):
-                old=db.execute("SELECT value FROM learning_meta WHERE key='api_not_before'").fetchone()
-                deadline=max(time.time()+wait,float(old[0]) if old else 0)
-                db.execute("INSERT OR REPLACE INTO learning_meta VALUES ('api_not_before',?)",(str(deadline),))
+            reason=exc.reason if exc.reason in learning.RETRY_REASONS else 'processing_error'
+            learning.retry_failure(db,exc,reason,wait,'comparison_sweep')
         prefs.activity.record('learn','llm_retry',started)
         return 0

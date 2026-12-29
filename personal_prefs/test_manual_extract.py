@@ -94,6 +94,24 @@ class ManualExtractionTests(unittest.TestCase):
         with prefs._db() as db:
             self.assertGreater(float(db.execute("SELECT value FROM learning_meta WHERE key='api_not_before'").fetchone()[0]),time.time()+100)
 
+    def test_only_future_retry_shows_its_reason_and_deadline(self):
+        jid=self.ready();manual.request();self.scan()
+        with prefs._db(True) as db:
+            db.execute("UPDATE learning_jobs SET status='retry',reason='timeout',next_attempt=? WHERE id=?",(time.time()+90,jid))
+        result=manual.status()
+        self.assertEqual((result['state'],result['retryReason']),('waiting','timeout'))
+        self.assertGreater(result['retryAt'],time.time()*1000+80000)
+
+    def test_other_ready_work_keeps_extracting_after_one_timeout(self):
+        jid=self.ready();manual.request();self.scan()
+        other=learning.enqueue('other','other','a'*64,'以后给出复现步骤。',time.time(),source='control')
+        learning.finish_turn('other','other')
+        with prefs._db(True) as db:
+            db.execute('INSERT INTO manual_jobs VALUES (?)',(other,))
+            db.execute("UPDATE learning_jobs SET status='retry',reason='timeout',next_attempt=? WHERE id=?",(time.time()+90,jid))
+        result=manual.status()
+        self.assertEqual((result['state'],result['retryReason'],result['retryAt']),('extracting','',0))
+
     def test_running_request_and_processed_counts(self):
         jid=self.ready();manual.request();self.scan()
         self.assertEqual(manual.status()['state'],'extracting')

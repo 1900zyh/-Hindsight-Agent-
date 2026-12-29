@@ -1,6 +1,6 @@
 // A Codex-only control for the existing authenticated local preference API.
 const hsExtractLabels = Object.freeze({idle:'尚未手动提取',checking:'正在检查',extracting:'正在提取',
-  waiting:'等待限流解除',completed:'本次处理完成',paused:'学习已暂停',error:'暂时无法开始提取'});
+  waiting:'等待任务重试',completed:'本次处理完成',paused:'学习已暂停',error:'暂时无法开始提取'});
 function hsExtractionValid(raw) {
   const count = value => Number.isSafeInteger(value) && value >= 0;
   return raw && raw.version === 1 && Object.hasOwn(hsExtractLabels,raw.state) &&
@@ -11,6 +11,9 @@ function hsExtractionValid(raw) {
 function hsExtractionText(raw) {
   if (!hsExtractionValid(raw)) return '暂时无法读取提取进度';
   let label=hsExtractLabels[raw.state];
+  if (raw.state==='waiting') label=({rate_limited:'等待上游限流解除',auth_error:'认证失败，等待重试',
+    credential_error:'凭据不可用，等待重试',timeout:'请求超时，等待任务重试',
+    transport_error:'网络连接异常，等待任务重试',http_error:'上游响应异常，等待任务重试'})[raw.retryReason]||label;
   if (raw.state==='waiting' && raw.retryAt) label+='，预计 '+new Date(raw.retryAt).toLocaleTimeString('zh-CN',{hour12:false})+' 重试';
   return label+' · 待处理 '+raw.pending+' · 已处理 '+raw.processed+' · 新增候选 '+raw.newCandidates+' · 生效 '+raw.newActive;
 }

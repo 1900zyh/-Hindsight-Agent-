@@ -48,6 +48,29 @@ node --test qa/memory_dates_test.cjs
 
 表格、详情和按发生时间排列的时间线优先展示独立的事件时间。缺少起止时间时，页面只采纳正文中唯一、完整且有效的 `| When: YYYY-MM-DD` 或中文年月日字段，并标示「正文日期」。日期不含时刻时只显示到日。没有明确日期的条目标为「未注明」，仍能按提及时间查看。带时区的时间戳按浏览器本地时区显示。补丁不改写记忆或检索索引，也不会用提及时间代替发生时间。
 
+## 个人偏好模型与重试
+
+个人偏好提取和语义比对沿用主页中选定的偏好模型。Qwen 调用显式传递
+enable_thinking=false，保持偏好链路原有的关闭思考意图。偏好调用的 socket 超时为 60 秒，
+其他用途的模型选择和调用参数保持不变。
+
+普通超时、网络错误、HTTP 错误和输出校验失败仅推迟当前任务，保留加密任务与尝试次数。
+未尝试任务优先处理，到期的失败任务单独重试。真实限流、认证失败和凭据缺失继续应用服务级等待，
+并保留上游提供的重试时间。升级时仅解除已明确记录为旧传输错误的全局等待，未知等待与限流保护保持原样。
+
+错误诊断记录固定的错误类别、请求阶段和 HTTP 状态码，不保存原始异常、请求正文或密钥。
+网页区分任务超时重试和上游限流，所有剩余任务都在等待时显示最早重试时间。
+修改网页脚本后可运行 web-ui/manual_extract.py 更新两处偏好视图及 Next 页面缓存中的资源引用。
+
+相关隔离测试可在仓库根目录运行。
+
+~~~powershell
+.\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s personal_prefs
+.\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s web-ui/qa -p test_preference_transport.py
+.\.venv\Scripts\python.exe -I -B -X utf8 -m unittest discover -s web-ui/qa -p test_manual_extract.py
+node web-ui/qa/manual_extract_test.cjs
+~~~
+
 ## 数据与隐私
 
 此仓库只包含自定义源码、必要资源和测试样例。请将模型密钥、本机配置、记忆数据库、日志和备份留在仓库之外。运行本地服务时，所选模型提供商仍可能接收检索文本和摘要。启用自动记忆前请检查数据处理设置。

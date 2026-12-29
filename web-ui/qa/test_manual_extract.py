@@ -141,5 +141,27 @@ class ManualInstallTests(unittest.TestCase):
         with self.assertRaises(ValueError):fix.install(self.root,changes)
         self.assertEqual((self.root/rel).read_bytes(),b'concurrent user changes')
 
+    def test_updated_helper_replaces_existing_copy_and_cached_references(self):
+        fix.install(self.root,fix.plan(self.root))
+        state=json.loads((self.root/fix.STATE).read_bytes())
+        old=state['scripts'][fix.ASSETS[0]]['file']
+        rel=fix.PACKAGE/'standalone/.next/server/route-cache/home.html'
+        self.put(rel,old.encode())
+        # Simulate the installed v1 helper and retain its otherwise customized bundle.
+        helper=(fix.ROOT/'manual_extract.js').read_text('utf8')
+        from unittest.mock import patch
+        original=Path.read_text
+        def updated(path,*args,**kwargs):
+            if path==fix.ROOT/'manual_extract.js':return helper.replace('等待任务重试','等待测试任务重试')
+            return original(path,*args,**kwargs)
+        with patch.object(Path,'read_text',updated):
+            changes=fix.plan(self.root)
+            self.assertIn(rel,changes)
+            fix.install(self.root,changes)
+            self.assertEqual(fix.plan(self.root),{})
+        new=json.loads((self.root/fix.STATE).read_bytes())['scripts'][fix.ASSETS[0]]['file']
+        self.assertNotEqual(old,new)
+        self.assertEqual((self.root/rel).read_bytes(),new.encode())
+
 
 if __name__=='__main__':unittest.main()
