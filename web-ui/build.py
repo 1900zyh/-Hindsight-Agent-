@@ -165,6 +165,10 @@ def build(dry_run):
         from memory_dates import ASSET
         state['scripts'][ASSET] = prior['scripts'][ASSET]
         state['memory_dates'] = prior['memory_dates']
+    if 'refresh_all' in prior:
+        from refresh_all import ASSET
+        state['scripts'][ASSET] = prior['scripts'][ASSET]
+        state['refresh_all'] = prior['refresh_all']
     report = (json.dumps(state, indent=2) + "\n").encode("utf-8")
     for name, (path, _, _, _) in assets.items():
         print(f"{name} -> {path.name}, {counts[name]}")
