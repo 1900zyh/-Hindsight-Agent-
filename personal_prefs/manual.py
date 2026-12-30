@@ -4,9 +4,9 @@ import time
 import uuid
 
 if __package__:
-    from . import facts, learning, prefs
+    from . import facts, learning, prefs, queue_review
 else:
-    import facts, learning, prefs
+    import facts, learning, prefs, queue_review
 
 
 ACTIVE = ('ready','retry','running','waiting','paused')
@@ -96,17 +96,17 @@ def status():
         if not enabled:
             result['state']='paused'
         if not exists:
-            return result
+            return queue_review.decorate(db,result)
         run=db.execute('SELECT * FROM manual_extraction WHERE id=1').fetchone()
         if not run:
-            return result
+            return queue_review.decorate(db,result)
         if run['finished']:
             saved=db.execute("SELECT value FROM learning_meta WHERE key='manual_result'").fetchone()
             if saved:
                 saved=json.loads(saved[0])
                 if not enabled:
                     saved.update(state='paused',retryAt=0)
-                return saved
+                return queue_review.decorate(db,saved)
         total=db.execute('SELECT count(*) FROM manual_jobs').fetchone()[0]
         remaining=_remaining(db)
         processed=db.execute("SELECT count(*) FROM manual_jobs m JOIN learning_jobs j ON j.id=m.id WHERE j.status='done'").fetchone()[0]
@@ -155,7 +155,7 @@ def status():
         result.update(state=state,requestedAt=round(run['requested']*1000),retryAt=round(retry*1000) if state=='waiting' else 0,
                       total=total,pending=remaining,processed=processed,newCandidates=new_candidates,newActive=new_active,error=error,
                       retryReason=retry_reason if state=='waiting' else '')
-        return result
+        return queue_review.decorate(db,result)
 
 
 def finish():

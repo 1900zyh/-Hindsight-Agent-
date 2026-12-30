@@ -14,6 +14,7 @@ else:
 # Labels are constants. Neither exceptions nor strings from the prompt/manager
 # are accepted as event details, including when reading a damaged local log.
 _LABELS = {
+    'review_required': '模型结果反复未通过校验，任务已保留待检查，停止自动重试',
     'duplicate': '已识别重复或被现有偏好完整包含，保留已有条目',
     'comparison_review': '已比对偏好，补充或冲突保留原项并等待审核',
     'comparison_done': '已有候选的语义比对已完成',
@@ -43,7 +44,7 @@ _LABELS = {
     'invalid_reply': '插件返回无效结果', 'timeout': '偏好处理超时',
 }
 _ERRORS = frozenset(('model_error', 'database_error', 'sync_error', 'bridge_error', 'runtime_error',
-                    'python_error', 'invalid_reply', 'timeout', 'pending', 'llm_retry', 'worker_error'))
+                    'python_error', 'invalid_reply', 'timeout', 'pending', 'llm_retry', 'worker_error', 'review_required'))
 _SKIPS = frozenset(('paused', 'skipped', 'no_stage', 'protected', 'archive', 'not_eligible',
                     'too_large', 'interrupted'))
 _EVENTS = ('prompt', 'stop', 'sync', 'load', 'learn')

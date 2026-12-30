@@ -54,6 +54,17 @@ class ManualExtractionTests(unittest.TestCase):
         self.assertEqual(result['state'],'checking')
         self.wake.assert_called_once()
 
+    def test_exhausted_task_shows_review_without_claiming_completion(self):
+        import queue_review
+        jid=self.ready();manual.request();self.scan()
+        with prefs._db(True) as db:
+            db.execute("UPDATE learning_jobs SET status='retry' WHERE id=?",(jid,))
+            for _ in range(3):queue_review.failed(db,jid,'invalid_evidence','evidence_not_exact')
+        result=manual.status()
+        self.assertEqual((result['state'],result['pending'],result['processed'],result['reviewCount']),('review',0,0,1))
+        manual.finish()
+        with prefs._db() as db:self.assertFalse(db.execute('SELECT finished FROM manual_extraction').fetchone()[0])
+
     def test_repeated_clicks_share_request_and_baseline(self):
         manual.request()
         with prefs._db() as db:

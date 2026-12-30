@@ -66,13 +66,19 @@ frontend_framework、mention_style。其中delivery_format只指Markdown、PDF�
 
 
 class ModelError(Exception):
-    def __init__(self, reason='model_error', retry_after=0, provider_code='', *, http_status=0, phase=''):
+    def __init__(self, reason='model_error', retry_after=0, provider_code='', *, http_status=0, phase='', detail=''):
         self.reason = reason
         self.retry_after = max(0, min(3600, int(retry_after or 0)))
         self.provider_code = provider_code if isinstance(provider_code, str) and re.fullmatch('[0-9]{1,12}', provider_code) else ''
         self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else 0
         self.phase = phase if phase in ('response_headers','response_body','decode') else ''
+        self.detail = detail if detail in VALIDATION_DETAILS else ''
         super().__init__(reason)
+
+
+VALIDATION_DETAILS = frozenset(('source_mismatch','topic_invalid','scope_invalid','text_invalid',
+    'explicit_invalid','action_invalid','evidence_not_exact','evidence_invalid','retraction_invalid',
+    'correction_invalid','action_not_explicit','legacy_validation_failure'))
 
 
 def prepare(raw):
@@ -197,14 +203,18 @@ def validate(data, messages):
             scope={'写报告':'报告','报告写作':'报告','写论文':'论文','写邮件':'邮件',
                    '代码评审':'代码审查','审查代码':'代码审查','项目交付':'交付'}.get(scope,scope)
         text, evidence, action = row.get('text'), row.get('evidence'), row.get('action')
-        if (sid not in sources or not isinstance(topic, str) or not _TOPIC.fullmatch(topic)
-                or not isinstance(scope, str) or not 1 <= len(scope) <= 24
-                or not _safe_output(text) or type(row.get('explicit')) is not bool
-                or action not in ('upsert', 'correct', 'retract')
-                or not isinstance(evidence, str) or len(evidence) < 2 or evidence not in sources[sid]):
-            raise ModelError('invalid_evidence')
+        checks = ((isinstance(sid,str) and sid in sources,'source_mismatch'),
+                  (isinstance(topic,str) and bool(_TOPIC.fullmatch(topic)),'topic_invalid'),
+                  (isinstance(scope,str) and 1 <= len(scope) <= 24,'scope_invalid'),
+                  (_safe_output(text),'text_invalid'),(type(row.get('explicit')) is bool,'explicit_invalid'),
+                  (isinstance(action,str) and action in ('upsert','correct','retract'),'action_invalid'),
+                  (isinstance(evidence,str) and len(evidence)>=2,'evidence_invalid'))
+        for valid, detail in checks:
+            if not valid:raise ModelError('invalid_evidence',detail=detail)
+        if evidence not in sources[sid]:
+            raise ModelError('invalid_evidence',detail='evidence_not_exact')
         if not _safe_output(scope) or (row['scope_type'] == 'global' and scope != '通用'):
-            raise ModelError('invalid_evidence')
+            raise ModelError('invalid_evidence',detail='scope_invalid')
         original = sources[sid]
         start = original.index(evidence)
         left = max(original.rfind(c, 0, start) for c in ('。', '!', '！', '\n')) + 1
@@ -221,14 +231,14 @@ def validate(data, messages):
         if any(word in clause and word not in text for word in _QUALIFIERS):
             raise ModelError('lost_condition')
         if action == 'retract' and not _RETRACT.search(evidence):
-            raise ModelError('invalid_evidence')
+            raise ModelError('invalid_evidence',detail='retraction_invalid')
         if action == 'correct' and not re.search(r'更正|纠正|改为|改成|改用|改主意|不再|以后|今后|instead|no longer', evidence, re.I):
-            raise ModelError('invalid_evidence')
+            raise ModelError('invalid_evidence',detail='correction_invalid')
         explicit = bool(row['explicit'] and _STANDING.search(evidence))
         if any(word in evidence for word in ('可能', '或许', '也许', '考虑一下', '好像')):
             explicit = False
         if action in ('correct', 'retract') and not explicit:
-            raise ModelError('invalid_evidence')
+            raise ModelError('invalid_evidence',detail='action_not_explicit')
         identity = (sid, topic, scope, action, text)
         if identity not in seen:
             seen.add(identity)

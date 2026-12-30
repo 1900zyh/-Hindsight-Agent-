@@ -49,6 +49,11 @@ def _ensure(db):
         if old and old[0] in ('transport_error','http_error','timeout'):
             db.execute("DELETE FROM learning_meta WHERE key='api_not_before'")
         db.execute("INSERT INTO learning_meta VALUES ('retry_policy_v2','1')")
+    if __package__:
+        from . import queue_review
+    else:
+        import queue_review
+    queue_review.migrate_legacy(db)
 
 
 RETRY_REASONS = frozenset(('rate_limited','auth_error','credential_error','timeout','transport_error',
@@ -196,7 +201,7 @@ def finish_turn(session, turn, *, completed=True):
             db.execute("UPDATE learning_jobs SET status='ready' WHERE session=? AND turn=? AND status='waiting'", (sh, th))
         else:
             db.execute("UPDATE learning_jobs SET status='cancelled',payload=NULL,reason='cancelled' "
-                       "WHERE session=? AND turn=? AND status IN ('waiting','ready','retry','running','paused')", (sh, th))
+                       "WHERE session=? AND turn=? AND status IN ('waiting','ready','retry','running','paused','review')", (sh, th))
             db.execute('DELETE FROM learning_context WHERE session=?', (sh,))
 
 
@@ -485,6 +490,7 @@ def drain_once(*, extractor=None, job_id=None, comparer=None):
                     db.execute('DELETE FROM fact_candidates WHERE job=?',(job['id'],))
                 db.execute("UPDATE learning_jobs SET status='done',payload=NULL,lease=0,reason=? WHERE id=?",
                            (result,job['id']))
+                db.execute('DELETE FROM learning_failures WHERE job=?',(job['id'],))
             if not processed:
                 return 0
             db.execute('INSERT OR REPLACE INTO learning_meta VALUES (?,?)', ('last_success', str(time.time())))
@@ -509,12 +515,20 @@ def drain_once(*, extractor=None, job_id=None, comparer=None):
             wait = max(3600, wait)
         with prefs._db(True) as db:
             owned = 0
+            held = False
             for job in jobs:
-                owned += db.execute("UPDATE learning_jobs SET status='retry',lease=0,reason=?,next_attempt=? "
+                changed = db.execute("UPDATE learning_jobs SET status='retry',lease=0,reason=?,next_attempt=? "
                            "WHERE id=? AND status='running' AND lease=?", (reason, time.time() + wait, job['id'],job['lease'])).rowcount
+                owned += changed
+                if changed:
+                    if __package__:
+                        from . import queue_review
+                    else:
+                        import queue_review
+                    held = queue_review.failed(db,job['id'],reason,getattr(exc,'detail','')) or held
             if owned:
                 retry_failure(db,exc,reason,wait,stage)
-        prefs.activity.record('learn', 'llm_retry', started)
+        prefs.activity.record('learn', 'review_required' if held else 'llm_retry', started)
         return 0
 
 
