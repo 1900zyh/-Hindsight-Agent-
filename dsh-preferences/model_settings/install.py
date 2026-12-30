@@ -26,6 +26,7 @@ def render_client(data):
     text = data.decode('utf8')
     component = '(0,o.jsx)(HsLlmSettings,{React:d,jsx:o}),'
     prefix = '(()=>{\n'
+    needs_navigation = 'const hsSitePath=' in text and 'function HsWorkspaceNav(' not in text
     if MARKER in text:
         start = text.find('/* Hindsight local script: ' + ASSET + ' */')
         marker = text.find(MARKER)
@@ -36,6 +37,14 @@ def render_client(data):
         # Replace only the model helper and preserve the preceding declarations.
         prefix = text[:marker]
         text = text[start:-len('\n})();\n')].replace(component, '')
+    if needs_navigation:
+        candidate = ROOT / 'site_shell.js'
+        if not candidate.exists():
+            candidate = ROOT.parent / 'dashboard/site_shell.js'
+        navigation = candidate.read_text('utf8')
+        if 'function HsWorkspaceNav(' not in navigation:
+            raise ValueError('Missing site navigation component')
+        prefix += '// Hindsight site navigation v1\n' + navigation + '\n// End Hindsight site navigation v1\n'
     anchor = 'children:[(0,o.jsxs)("a",{href:"https://github.com/1900zyh/-Hindsight-Agent-"'
     anchor2 = 'children:[(0,o.jsx)("div",{className:"flex-1"}),(0,o.jsxs)("a",{href:"https://github.com/1900zyh/-Hindsight-Agent-"'
     if text.count(anchor) != 1 or text.count(anchor2) != 1:
@@ -171,6 +180,7 @@ def plan(root, app_root, python):
         previous = local(root, rel).read_bytes() if local(root, rel).exists() else None
         if previous != content:
             changes[rel] = (previous, content)
+    if isinstance(state.get('site_design'),dict):state['site_design']['shell']=new.name
     state['llm_settings'] = {'version': 1}
     report = (json.dumps(state, ensure_ascii=False, indent=2)+'\n').encode()
     if report != before:

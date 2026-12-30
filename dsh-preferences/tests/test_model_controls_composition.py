@@ -52,6 +52,16 @@ class ModelControlsCompositionTests(unittest.TestCase):
         self.assertEqual(site.render_shell(updated),updated)
         self.assert_navigation_runs(updated)
 
+    def test_previously_lost_navigation_is_recovered_once(self):
+        original=site.render_shell(models.render_client(RAW)).decode()
+        start=original.index(site.JS_START)
+        end=original.index(site.JS_END,start)+len(site.JS_END)
+        broken=(original[:start]+original[end:]).encode()
+        fixed=models.render_client(broken)
+        self.assertEqual(fixed.count(b"function HsWorkspaceNav"),1)
+        self.assertEqual(models.render_client(fixed),fixed)
+        self.assert_navigation_runs(fixed)
+
     def test_corrupt_model_wrapper_is_rejected(self):
         original=site.render_shell(models.render_client(RAW))
         for corrupted in (original.removesuffix(b"\n})();\n"),b"prefix"+original):

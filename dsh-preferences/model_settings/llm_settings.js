@@ -5,13 +5,16 @@ function HsLlmSettings({React}) {
   const [mounted,setMounted]=React.useState(false),[open,setOpen]=React.useState(false),[data,setData]=React.useState(null)
   const [selection,setSelection]=React.useState({}),[busy,setBusy]=React.useState(''),[notice,setNotice]=React.useState(null)
   const [catalogId,setCatalogId]=React.useState(''),[testResult,setTestResult]=React.useState(null)
+  const [cacheDraft,setCacheDraft]=React.useState({})
+  const cacheNames={auto:'自动（已验证后启用显式）',implicit:'隐式缓存',explicit:'显式缓存（cache_control 兼容）',disabled:'不发送缓存参数'}
+  const cacheDirty=Object.keys(cacheDraft).filter(id=>cacheDraft[id]!==((data?.profiles||[]).find(p=>p.id===id)?.cache_mode||'auto'))
   const [adding,setAdding]=React.useState(false),[addTarget,setAddTarget]=React.useState(null),[confirm,setConfirm]=React.useState(null)
   const empty=()=>({label:'',model:'',base_url:'',credential:'new',api_key:'',thinking:false})
   const [draft,setDraft]=React.useState(empty),[showKey,setShowKey]=React.useState(false),[formError,setFormError]=React.useState('')
   const [models,setModels]=React.useState(null),[modelsError,setModelsError]=React.useState(''),[modelMenu,setModelMenu]=React.useState(false),[modelIndex,setModelIndex]=React.useState(-1)
   const [modelFilter,setModelFilter]=React.useState('')
   const modelInput=React.useRef(null),listId=React.useId()
-  const root=React.useRef(null),trigger=React.useRef(null)
+  const root=React.useRef(null),trigger=React.useRef(null),inFlight=React.useRef(false)
   const path=typeof window==='undefined'?'':window.location.pathname
   const isHome=/^\/(?:[a-z]{2}(?:-[A-Za-z]+)?\/)?(?:dashboard)?\/?$/.test(path)
   const saved=d=>({...d.selection,preferences:d.preferences,dsh_preferences:d.dsh_preferences||'default'})
@@ -36,7 +39,8 @@ function HsLlmSettings({React}) {
   }
   const button=(text,fn,kind='secondary',disabled=false,extra={})=>h('button',{type:'button',className:'hl-btn hl-'+kind,onClick:fn,disabled:!!busy||disabled,...extra},text)
   async function request(body) {
-    if(busy)return
+    if(busy||inFlight.current)return
+    inFlight.current=true
     setBusy(body.action);setNotice(null);setFormError('')
     if(body.action==='test')setTestResult(null)
     try {
@@ -47,9 +51,20 @@ function HsLlmSettings({React}) {
       if(body.action==='models'){
         setModels({items:result.models,hasMore:result.has_more});setModelsError('');setModelFilter('');setModelMenu(true);setModelIndex(-1)
       }
+      else if(body.action==='test'&&body.kind==='cache'){
+        setData(result)
+        const test=result.cache_test
+        const label={verified:'已验证显式缓存，自动模式可启用',unsupported:'显式缓存测试被接口拒绝，自动模式保留隐式缓存',unconfirmed:'尚未观察到完整的缓存创建与读取，自动模式保留隐式缓存'}[test.result]||'未确认缓存能力'
+        setTestResult({id:body.profile,ok:test.result==='verified',text:label+' · 读取 '+test.cached_tokens+' · 创建 '+test.cache_created_tokens+' Token'})
+      }
       else if(body.action==='test')setTestResult({id:body.profile,ok:true,text:'连接成功 · '+result.elapsed_ms+' ms'})
       else {
         setData(result)
+        if(body.action==='summary')setCacheDraft({})
+        if(body.action==='save'&&body.scope==='cache'){
+          setCacheDraft(current=>{const next={...current};delete next[body.profile];return next})
+          setNotice({ok:true,text:'该模型的缓存策略已保存，Codex 和 DSH 后续选用此模型时自动跟随。仅影响个人偏好比对。'})
+        }
         if(body.action==='summary'||body.action==='save_all')setSelection(saved(result))
         if(!catalogId)setCatalogId(result.profiles[0]?.id||'')
         if(body.action==='save_all')setNotice({ok:true,text:'全局设置已保存，所有项目的后续调用均会使用新选择。'})
@@ -66,12 +81,12 @@ function HsLlmSettings({React}) {
       else if(body.action==='add')setFormError(text)
       else if(body.action==='test')setTestResult({id:body.profile,ok:false,text})
       else setNotice({ok:false,text})
-    } finally {setBusy('')}
+    } finally {inFlight.current=false;setBusy('')}
   }
-  function close() {if(busy)return;if(adding){cancelAdd();return}if(dirty.length)setConfirm('close');else setOpen(false)}
+  function close() {if(busy)return;if(adding){cancelAdd();return}if(dirty.length||cacheDirty.length)setConfirm('close');else setOpen(false)}
   function cancelAdd() {if(busy)return;if(Object.values(draft).some(v=>typeof v==='string'&&v&&v!=='new'))setConfirm('form');else setAdding(false)}
   function startAdd(scope=null) {setAddTarget(scope);setAdding(true);setFormError('');setDraft(empty());setShowKey(false)}
-  function reload() {if(dirty.length)setConfirm('reload');else request({action:'summary'})}
+  function reload() {if(dirty.length||cacheDirty.length)setConfirm('reload');else request({action:'summary'})}
   function discard() {const action=confirm;setConfirm(null);if(action==='form'){setDraft(empty());setAdding(false)}else if(action==='close')setOpen(false);else request({action:'summary'})}
   React.useEffect(()=>setMounted(true),[])
   React.useEffect(()=>{setModels(null);setModelsError('');setModelMenu(false);setModelIndex(-1)},[draft.base_url,draft.credential,draft.api_key])
@@ -98,7 +113,7 @@ function HsLlmSettings({React}) {
     }
     document.addEventListener('keydown',key)
     return()=>{document.body.style.overflow=previous;document.removeEventListener('keydown',key)}
-  },[open,dirty.length,busy,adding,confirm,modelMenu])
+  },[open,dirty.length,cacheDirty.length,busy,adding,confirm,modelMenu])
   const matchingModels=(models?.items||[]).filter(id=>id.toLowerCase().includes(modelFilter.toLowerCase())),visibleModels=matchingModels.slice(0,80)
   function pickModel(id){modelInput.current?.focus();setDraft(current=>({...current,model:id,label:current.label||id.slice(0,80)}));setModelFilter('');setModelMenu(false);setModelIndex(-1)}
   function modelKey(e){
@@ -143,10 +158,20 @@ function HsLlmSettings({React}) {
             h('span',{className:'hl-catalog-symbol'},icon('server',17)),h('span',{className:'hl-grow'},h('strong',null,p.label),h('small',{title:p.model},p.model)),h('i',{className:p.ready?'hl-dot':'hl-dot hl-dot-off',title:p.ready?'凭据已配置':'凭据不可用'})))),
           view?h('div',{className:'hl-model-detail'},h('div',{className:'hl-detail-label'},'模型详情'),h('strong',null,view.label),h('p',{className:'hl-detail-model'},view.model),
             h('div',{className:'hl-detail-label'},'接口基础地址'),h('p',{className:'hl-endpoint'},view.base_url),h('div',{className:'hl-credential-status'},h('i',{className:'hl-dot'+(view.ready?'':' hl-dot-off')}),view.ready?'凭据已配置 · 不会回显':'凭据不可用'),
+            h('label',{className:'hl-detail-label',htmlFor:'hl-cache-'+listId},'缓存策略（个人偏好比对）'),
+            h('select',{id:'hl-cache-'+listId,'aria-label':'当前模型缓存策略',value:cacheDraft[view.id]||view.cache_mode||'auto',disabled:!!busy,
+              onChange:event=>setCacheDraft(current=>({...current,[view.id]:event.target.value})),
+              style:{width:'100%',padding:'7px 8px',marginBottom:8,border:'1px solid currentColor',borderRadius:6,background:'var(--background,Canvas)',color:'inherit'}},
+              ...Object.entries(cacheNames).map(([value,label])=>h('option',{key:value,value},label))),
+            h('p',{className:'hl-test-hint'},'当前生效 '+(cacheNames[view.cache_effective]||'隐式缓存')+'。能力 '+({verified:'已验证',unsupported:'测试被拒绝',unconfirmed:'未确认',untested:'未测试'}[view.cache_capability]||'未测试')+'。'),
+            button('保存缓存策略',()=>request({action:'save',scope:'cache',profile:view.id,cache_mode:cacheDraft[view.id]||view.cache_mode||'auto',revision:data.revision}),
+              'secondary',!cacheDirty.includes(view.id)),
+            button('测试缓存能力',()=>request({action:'test',kind:'cache',profile:view.id,revision:data.revision}),'secondary',!view.ready),
+            h('p',{className:'hl-test-hint'},'此处测试 cache_control 兼容显式协议，隐式缓存无需通过测试。最多发送两次合成请求，可能产生费用。不读取真实偏好，也不启动提取。不发送参数无法强制关闭上游隐式缓存。'),
             button(h(React.Fragment,null,icon('test',16),busy==='test'?'测试中…':'测试连接'),()=>request({action:'test',profile:view.id}),'secondary',!view.ready),
             testResult?.id===view.id?h('p',{role:'status',className:'hl-test-result'+(testResult.ok?' hl-text-success':' hl-text-error')},testResult.text):null,
             h('p',{className:'hl-test-hint'},'发送固定测试短句，可能产生少量费用。')):null)),
-      h('footer',{className:'hl-footer'},h('div',{className:'hl-footer-note'},h('strong',null,dirty.length?'有 '+dirty.length+' 项更改尚未保存':'所有更改已保存'),h('small',null,'保存后用于后续调用，已有记忆和已发出的调用保持原样。')),
+      h('footer',{className:'hl-footer'},h('div',{className:'hl-footer-note'},h('strong',null,dirty.length||cacheDirty.length?'有 '+(dirty.length+cacheDirty.length)+' 项更改尚未保存':'所有更改已保存'),h('small',null,'保存后用于后续调用，已有记忆和已发出的调用保持原样。')),
         button('重新加载',reload,'secondary',busy==='summary'),button(busy==='save_all'?'保存中…':'保存设置',()=>request({action:'save_all',selection,revision:data.revision}),'primary',!data||!dirty.length||(!data.runtime_ready&&dirty.some(s=>!['preferences','dsh_preferences'].includes(s))))),
       adding?h('div',{className:'hl-overlay'},h('form',{className:'hl-form',role:'dialog','aria-modal':true,'aria-label':'添加模型',onSubmit:e=>{e.preventDefault();request({action:'add',revision:data.revision,spec:draft})}},
         h('div',{className:'hl-form-heading'},h('div',null,h('h3',null,'添加模型'),h('p',null,addTarget?'添加后将选用于「'+titles[addTarget]+'」，保存全局设置后生效。':'支持 OpenAI Chat Completions 兼容接口。')),button(icon('close'),cancelAdd,'icon',false,{'aria-label':'关闭添加模型'})),
