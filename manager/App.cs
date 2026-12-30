@@ -25,6 +25,8 @@ namespace HindsightDesktop
     internal sealed class App
     {
         private readonly Window window;
+        private readonly DesktopWindow desktop;
+        private bool disposing;
         private readonly DispatcherTimer timer = new DispatcherTimer();
         private Process launcher;
         private bool checking, stopping, confirming, busy, closed, ready, apiOnline, webOnline;
@@ -79,11 +81,12 @@ namespace HindsightDesktop
                     }
                     using (var wake = new EventWaitHandle(false, EventResetMode.AutoReset, name + ".Activate"))
                     {
-                        var application = new Application();
+                        var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
                         var ui = new App();
                         var registration = ThreadPool.RegisterWaitForSingleObject(wake,
                             delegate { ui.window.Dispatcher.BeginInvoke(new Action(ui.Activate)); }, null, Timeout.Infinite, false);
-                        try { application.Run(ui.window); }
+                        application.MainWindow = ui.desktop.Window;
+                        try { application.Run(ui.desktop.Window); }
                         finally { registration.Unregister(null); single.ReleaseMutex(); }
                     }
                 }
@@ -100,9 +103,16 @@ namespace HindsightDesktop
         private void Activate()
         {
             if (closed) return;
+            desktop.Activate();
+            SetForegroundWindow(new WindowInteropHelper(desktop.Window).Handle);
+        }
+
+        private void ShowServiceManager()
+        {
+            window.Owner = desktop.Window;
+            window.Show();
             if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
             window.Activate();
-            SetForegroundWindow(new WindowInteropHelper(window).Handle);
         }
 
         private App()
@@ -125,18 +135,29 @@ namespace HindsightDesktop
             primary = Get<Button>("Primary");
             stop = Get<Button>("StopExit");
             close = Get<Button>("CloseOnly");
+            string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Hindsight", "Desktop", "WebView2");
+            desktop = new DesktopWindow(new Uri(LocalServices.Dashboard), profile, ShowServiceManager,
+                delegate { if (ready) desktop.Retry(); else Refresh(true); }, Log);
             primary.Click += delegate {
-                if (ready) Open(LocalServices.Dashboard);
+                if (ready) { Activate(); window.Hide(); }
                 else Refresh(true);
             };
             Get<Button>("OpenLogs").Click += delegate { Open(LocalServices.FileAt("logs")); };
             close.Click += delegate { window.Close(); };
             stop.Click += StopClicked;
-            window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) { e.Cancel = stopping; };
-            window.Closed += delegate { closed = true; timer.Stop(); if (launcher != null) launcher.Dispose(); };
+            window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
+                if (!disposing) { e.Cancel = true; if (!stopping) window.Hide(); }
+            };
+            desktop.Window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) { e.Cancel = stopping; };
+            desktop.Window.Closed += delegate {
+                closed = true; disposing = true; timer.Stop();
+                if (launcher != null) launcher.Dispose();
+                window.Close(); Application.Current.Shutdown();
+            };
             timer.Interval = TimeSpan.FromSeconds(5);
             timer.Tick += delegate { Refresh(false); };
-            window.Loaded += delegate { timer.Start(); Refresh(true); };
+            desktop.Window.Loaded += delegate { timer.Start(); Refresh(true); };
         }
 
         private static void Log(Exception ex)
@@ -183,6 +204,7 @@ namespace HindsightDesktop
             primary.IsEnabled = stop.IsEnabled = !busy && !stopping;
             close.IsEnabled = !stopping;
             timer.Interval = TimeSpan.FromSeconds(busy ? 1 : ready ? 20 : 5);
+            desktop.SetServices(ready, busy);
         }
 
         // Only start on launch or an explicit retry. Refreshing status never restarts a stopped service.
@@ -236,7 +258,7 @@ namespace HindsightDesktop
         {
             if (busy || stopping || confirming) return;
             confirming = true;
-            var result = MessageBox.Show(window, "停止本机记忆 API、管理后台和数据库并退出？\n\n正在使用的记忆读写可能中断。下次打开 Hindsight 会重新启动服务。",
+            var result = MessageBox.Show(window, "停止本机记忆接口、管理后台和数据库并退出？\n\n正在使用的记忆读写可能中断。下次打开 Hindsight 会重新启动服务。",
                 "停止 Hindsight", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
             confirming = false;
             if (result != MessageBoxResult.OK) return;
@@ -244,7 +266,7 @@ namespace HindsightDesktop
             try
             {
                 await Task.Run(() => LocalServices.Stop(false));
-                stopping=false; window.Close();
+                stopping=false; desktop.Window.Close();
             }
             catch (Exception ex)
             {

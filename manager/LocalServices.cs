@@ -176,7 +176,7 @@ namespace HindsightDesktop
 
         private static ServiceError Unverified(bool web)
         {
-            return new ServiceError("无法核实" + (web ? "管理后台" : "记忆 API ") + "的进程归属，已取消停止。");
+            return new ServiceError("无法核实" + (web ? "管理后台" : "记忆接口") + "的进程归属，已取消停止。");
         }
 
         private static Identity Verify(bool web)

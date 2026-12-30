@@ -36,6 +36,7 @@ __pycache__/
 /web-ui/build.json
 /web-ui/qa/*.png
 /manager/preview.png
+/WebView2-LICENSE.txt
 
 # Backups and editor files
 /manager/original/

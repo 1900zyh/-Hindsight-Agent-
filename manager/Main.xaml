@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Hindsight" Width="472" SizeToContent="Height" WindowStartupLocation="CenterScreen"
+        Title="Hindsight - 服务管理" Width="472" SizeToContent="Height" WindowStartupLocation="CenterOwner"
         ShowInTaskbar="True" ResizeMode="CanMinimize" Background="#F7F8FC" Foreground="#19213A"
         FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="14" UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Display" Language="zh-CN">
@@ -69,7 +69,7 @@
             <Border Background="#EEF0FE" Width="38" Height="38" CornerRadius="9">
               <Path Style="{StaticResource Glyph}" Data="M1,4 C1,0 19,0 19,4 C19,8 1,8 1,4 M1,4 V16 C1,20 19,20 19,16 V4 M1,10 C1,14 19,14 19,10"/>
             </Border>
-            <StackPanel Margin="12,0,0,0"><TextBlock Text="记忆 API" FontWeight="Medium"/><TextBlock Name="ApiEndpoint" Style="{StaticResource Endpoint}"/></StackPanel>
+            <StackPanel Margin="12,0,0,0"><TextBlock Text="记忆接口" FontWeight="Medium"/><TextBlock Name="ApiEndpoint" Style="{StaticResource Endpoint}"/></StackPanel>
           </StackPanel>
           <TextBlock Name="ApiState" Style="{StaticResource Status}"/>
         </Grid>

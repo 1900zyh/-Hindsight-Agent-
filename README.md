@@ -13,7 +13,7 @@ Hindsight Agent 为 Windows 用户提供启动脚本、桌面管理器、网页�
 | [codex](codex/使用说明.md) | 按项目召回记忆、生成回合摘要、恢复中断和补交未送达的摘要。包含 MCP 接口及离线测试。 |
 | [personal_prefs](personal_prefs/) | 可选的 Codex 跨项目偏好管理器。识别交付习惯，在本机保存候选并将生效项同步至专用库。 |
 | [dsh-preferences](dsh-preferences/README.md) | DSH 独立偏好插件、安装器、网页接口与测试。数据和模型绑定与 Codex 隔离。 |
-| [manager](manager/) | Windows x64 桌面管理器的 C#、WPF 界面、图标和构建脚本。 |
+| [manager](manager/README.md) | Windows x64 独立桌面工作空间、WebView2 宿主、服务管理与构建测试。 |
 | [web-ui](web-ui/) | 项目分组、导航、主题样式和界面测试。 |
 | 根目录 | 负责启动和停止本地 API 与网页控制台的 Python 和 PowerShell 脚本。 |
 
@@ -30,6 +30,10 @@ py -3.11 -m venv .venv
 这些测试使用模拟服务和临时目录，无需启动 Hindsight 或提供模型密钥。
 
 ## 在本机运行
+
+现有安装可使用独立桌面窗口。双击 Hindsight.exe 即可打开管理页面，无需打开外部浏览器。
+该窗口使用 WebView2 Evergreen 运行时并继续复用本机后台，关闭窗口保留服务。
+构建、依赖、部署文件清单与只读验收见 [桌面窗口说明](manager/README.md)。
 
 DSH 的独立插件源码集中保存在本仓库的 dsh-preferences 目录。
 安装与测试请先进入该目录，再按目录内 README 执行。
