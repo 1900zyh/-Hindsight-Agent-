@@ -28,7 +28,7 @@ from dsh_prefs import activity, bank, prefs, semantic, settings, workspace
 RELEASES = Path.home() / '.hindsight' / 'dsh-preferences' / 'releases'
 FILES = ('plugin.mjs',) + tuple('dsh_prefs/' + name + '.py' for name in (
     '__init__', 'activity', 'bank', 'detect', 'history', 'hook', 'manager', 'matching', 'prefs', 'semantic',
-    'settings', 'syncer', 'workspace', 'adaptive', 'collector', 'project', 'learning', 'facts', 'llm', 'manual', 'service', 'comparison', 'queue_review'))
+    'settings', 'syncer', 'workspace', 'adaptive', 'collector', 'project', 'learning', 'facts', 'llm', 'manual', 'service', 'comparison', 'queue_review', 'comparison_cache'))
 
 
 class SetupError(RuntimeError):

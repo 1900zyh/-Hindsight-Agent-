@@ -136,6 +136,15 @@ def _post(payload):
             module_spec.loader.exec_module(settings)
             chosen = settings.selected(None, 'preferences')
             if chosen is not None:
+                messages=payload.get('messages',[])
+                if (len(messages)==3 and isinstance(messages[0].get('content'),str)
+                        and messages[0]['content'].startswith(COMPARISON_SYSTEM)):
+                    if __package__:
+                        from . import comparison_cache
+                    else:
+                        import comparison_cache
+                    return comparison_cache.send(chosen,payload,
+                        lambda data:settings.post(chosen,data,timeout=TIMEOUT,disable_thinking=True))
                 return settings.post(chosen, payload, timeout=TIMEOUT, disable_thinking=True)
     except Exception as exc:
         reason = str(exc) if type(exc).__name__ == 'SettingsError' else 'model_error'
@@ -322,9 +331,11 @@ def compare(proposals, existing, *, transport=None):
     indexed={r['id']:r for r in all_rows}
     if len(indexed)!=len(all_rows):
         raise ModelError('invalid_comparison')
-    payload=dict(model=MODEL,messages=[{'role':'system','content':COMPARISON_SYSTEM},
-        {'role':'user','content':json.dumps(dict(proposals=proposals,existing=existing),ensure_ascii=False)}],
-        response_format={'type':'json_object'},thinking={'type':'disabled'},temperature=0,max_tokens=2048,stream=False)
+    if __package__:
+        from . import comparison_cache
+    else:
+        import comparison_cache
+    payload=comparison_cache.payload(COMPARISON_SYSTEM,proposals,existing,MODEL)
     try:
         reply=(transport or _post)(payload)
         choice=reply['choices'][0]

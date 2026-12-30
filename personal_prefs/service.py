@@ -99,6 +99,11 @@ def run(*, once=False, scan_only=False):
 
 def status():
     result = learning.status()
+    if __package__:
+        from . import comparison_cache
+    else:
+        import comparison_cache
+    result['comparison_cache']=comparison_cache.status()
     result['extraction']=manual.status()
     result['input_source']='project_facts' if facts.mode() else 'sessions'
     try:
