@@ -38,7 +38,8 @@ class ComparisonContractTests(unittest.TestCase):
         payload=self.transport.call_args.args[0]
         self.assertIn('existing 仅供比对，不能作为用户原话',payload['messages'][0]['content'])
         self.assertIn('不生成或改写偏好正文',payload['messages'][0]['content'])
-        self.assertEqual(set(json.loads(payload['messages'][1]['content'])),{'proposals','existing'})
+        self.assertEqual(set(json.loads(payload['messages'][1]['content'])),{'existing'})
+        self.assertEqual(set(json.loads(payload['messages'][2]['content'])),{'proposals'})
         self.assertEqual(payload['model'],'glm-4.7-flash')
 
     def test_all_relations_are_validated(self):
