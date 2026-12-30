@@ -8,6 +8,7 @@ import sys
 import unittest
 from urllib.parse import quote,urlsplit
 from urllib.request import urlopen
+from site_geometry import assert_workspace_layout
 
 PORT=os.environ.get("DSH_SITE_LIVE_PORT")
 WEB_ROOT=os.environ.get("DSH_SITE_LIVE_ROOT")
@@ -62,6 +63,7 @@ class LiveSiteTests(unittest.TestCase):
                 self.assertEqual(response.status,200)
                 self.assertNotEqual(page.locator("html").get_attribute("id"),"__next_error__")
                 self.assertEqual(errors,[]);self.assertEqual(failures,[]);self.assertEqual(blocked,[])
+                if path in ('/dashboard','/knowledge-banks'):assert_workspace_layout(self,page)
         if replacements:self.assertEqual(used,set(replacements))
 
     def test_real_pages_open_without_errors_or_writes(self):

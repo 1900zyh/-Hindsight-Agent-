@@ -9,6 +9,7 @@ import unittest
 from urllib.parse import urlsplit,unquote
 
 import test_dashboard as host
+from site_geometry import assert_workspace_layout
 
 PORT=os.environ.get('DSH_SITE_TEST_PORT')
 if PORT:
@@ -133,13 +134,38 @@ class SiteDesignTests(unittest.TestCase):
         for theme in ('light','dark'):
             with self.subTest(theme=theme),self.workspace(theme=theme) as (page,fixture):
                 self.goto(page,'/dashboard')
+                assert_workspace_layout(self,page)
                 expect(page.locator('.hs-workspace-nav')).to_be_visible()
                 expect(page.locator('.hs-workspace-nav [aria-current=page]')).to_have_text('记忆库')
                 expect(page.locator('.hs-folders')).to_be_visible();self.no_overflow(page);self.capture(page,'home-'+theme)
                 page.locator('.hs-workspace-nav a[href="/knowledge-banks"]').click()
                 expect(page.locator('h1')).to_have_text('文档库')
                 expect(page.locator('.hs-workspace-nav [aria-current=page]')).to_have_text('文档库')
+                assert_workspace_layout(self,page)
                 self.no_overflow(page);self.capture(page,'knowledge-'+theme)
+
+    def test_directory_layout_after_direct_load_navigation_resize_and_scroll(self):
+        for theme in ('light','dark'):
+            with self.subTest(theme=theme),self.workspace(theme=theme) as (page,fixture):
+                self.goto(page,'/knowledge-banks')
+                for width in (960,1100,1280,1440,1920):
+                    with self.subTest(width=width):
+                        page.set_viewport_size(dict(width=width,height=800))
+                        assert_workspace_layout(self,page);self.no_overflow(page)
+                page.locator('.hs-workspace-nav a[href="/dashboard"]').click()
+                expect(page.locator('h1')).to_have_text('记忆库')
+                assert_workspace_layout(self,page)
+                page.evaluate('window.scrollTo(0,document.body.scrollHeight)')
+                assert_workspace_layout(self,page,at_top=False)
+                page.locator('.hs-workspace-nav a[href="/knowledge-banks"]').click()
+                expect(page.locator('h1')).to_have_text('文档库')
+                page.evaluate('window.scrollTo(0,0)')
+                assert_workspace_layout(self,page)
+                self.goto(page,'/banks/codex-orbit?view=home')
+                expect(page.locator('.hs-workspace-nav')).to_have_count(0)
+                expect(page.locator('html')).to_have_attribute('data-hs-site-surface','project')
+                self.no_overflow(page)
+                self.goto(page,'/dashboard');assert_workspace_layout(self,page)
 
     def test_every_project_view_uses_the_new_shell(self):
         with self.workspace() as (page,fixture):
