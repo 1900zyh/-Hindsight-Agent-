@@ -15,7 +15,6 @@ else:
 
 OWNER='dsh'
 TEMPLATE='comparison-v2'
-HOST='cn-beijing.maas.qianwenaiapi.com'
 
 
 def payload(system, proposals, existing, model):
@@ -29,17 +28,19 @@ def payload(system, proposals, existing, model):
 
 
 def supported(spec):
+    mode=spec.get('cache_mode','auto')
+    if mode not in ('auto','implicit','explicit','disabled'):return False
     try:
         url=urlsplit(spec['base_url'])
-        return (spec['model'].lower()=='qwen3.8-flash' and url.scheme=='https' and url.hostname==HOST
-                and url.path.rstrip('/')=='/compatible-mode/v1' and url.port in (None,443))
+        secure=url.scheme=='https' or (url.scheme=='http' and url.hostname in ('localhost','127.0.0.1','::1'))
+        return bool(secure and (mode=='explicit' or (mode=='auto' and spec.get('cache_capability')=='verified')))
     except (KeyError,TypeError,ValueError):return False
 
 
 def identity(spec):
     # Only an opaque fingerprint is persisted. No URLs, keys or preference text.
     return hashlib.sha256(json.dumps([OWNER,TEMPLATE,spec.get('id'),spec.get('model'),spec.get('base_url'),
-        spec.get('credential')],ensure_ascii=True,sort_keys=True).encode()).hexdigest()
+        spec.get('credential'),spec.get('cache_mode','auto'),spec.get('cache_capability','untested'),spec.get('cache_checked_at',0)],ensure_ascii=True,sort_keys=True).encode()).hexdigest()
 
 
 @contextmanager
@@ -83,11 +84,16 @@ def usage(response):
     if not isinstance(raw,dict):return (0,0,0,0,1)
     details=raw.get('prompt_tokens_details') or raw.get('input_tokens_details') or {}
     if not isinstance(details,dict):details={}
-    total=_count(raw.get('prompt_tokens',raw.get('input_tokens')))
-    output=_count(raw.get('completion_tokens',raw.get('output_tokens')))
-    read=_count(details.get('cached_tokens',raw.get('cache_read_input_tokens')))
+    read=_count(details.get('cached_tokens',raw.get('prompt_cache_hit_tokens',raw.get('cache_read_input_tokens'))))
     written=_count(details.get('cache_creation_input_tokens',details.get('cache_write_tokens',raw.get('cache_creation_input_tokens',0))))
-    # Missing cache accounting is unknown, never silently reported as a known zero.
+    total=_count(raw.get('prompt_tokens'))
+    if total is None:
+        base=_count(raw.get('input_tokens'))
+        total=(base+(read or 0)+(written or 0) if 'cache_read_input_tokens' in raw or 'cache_creation_input_tokens' in raw else base) if base is not None else None
+    if total is None:
+        miss=_count(raw.get('prompt_cache_miss_tokens'))
+        if read is not None and miss is not None:total=read+miss
+    output=_count(raw.get('completion_tokens',raw.get('output_tokens')))
     missing=int(total is None or output is None or read is None or written is None)
     if total is not None and (read or 0)+(written or 0)>total:missing=1;read=written=0
     return total or 0,read or 0,written or 0,output or 0,missing
@@ -105,7 +111,7 @@ def record(key,mode,response,started,error=False):
                 elapsed_ms=elapsed_ms+excluded.elapsed_ms''',
                 (today.isoformat(),key,mode,1,total,read,written,output,missing,int(error),
                  min(3_600_000,max(0,round((time.monotonic()-started)*1000)))))
-            db.execute('DELETE FROM usage_daily WHERE day<?',((today-timedelta(days=30)).isoformat(),))
+            db.execute('DELETE FROM usage_daily WHERE day<?',((today-timedelta(days=29)).isoformat(),))
     except (OSError,sqlite3.Error):pass
 
 
@@ -118,7 +124,7 @@ def send(spec, request, call):
         data=dict(request,messages=[dict(row) for row in request['messages']])
         fixed=request['messages'][1]['content']
         data['messages'][1]['content']=[dict(type='text',text=fixed,cache_control={'type':'ephemeral'})]
-    mode='explicit' if explicit else 'implicit'
+    mode='explicit' if explicit else 'disabled' if spec.get('cache_mode')=='disabled' else 'implicit'
     started=time.monotonic()
     try:
         response=call(data)
@@ -148,7 +154,8 @@ def status():
         if path.resolve()!=path.absolute() or path.stat().st_nlink!=1:raise OSError
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.25)) as db:
             for row in db.execute('SELECT mode,sum(requests),sum(input),sum(read),sum(written),sum(output),'
-                'sum(missing_usage),sum(errors) FROM usage_daily GROUP BY mode'):
+                'sum(missing_usage),sum(errors) FROM usage_daily WHERE day>=? GROUP BY mode',
+                ((datetime.now(timezone.utc).date()-timedelta(days=29)).isoformat(),)):
                 mode,requests,total,read,written,output,missing,errors=row
                 result['byMode'].append(dict(mode=mode,requests=requests,inputTokens=total,cachedTokens=read,
                     cacheCreatedTokens=written,outputTokens=output,missingUsageRequests=missing,errors=errors))

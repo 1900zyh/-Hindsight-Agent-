@@ -25,7 +25,7 @@ class ComparisonCacheTests(unittest.TestCase):
         self.enterContext(patch.object(prefs,'DB',self.folder/'preferences.sqlite3'))
         self.enterContext(patch('socket.socket',side_effect=AssertionError('network disabled')))
         self.spec=dict(id='synthetic-profile',model='qwen3.8-flash',
-            base_url='https://'+cache.HOST+'/compatible-mode/v1',credential='synthetic')
+            base_url='https://example.invalid/v1',credential='synthetic',cache_mode='explicit')
         self.existing=[dict(id='reference-b',text='交付时附复现步骤。',scope='通用'),
                        dict(id='reference-a',text='报告使用纯文本。',scope='通用')]
         self.proposals=[dict(id='proposal-0',text='交付时附复现步骤。',scope='通用')]
@@ -42,6 +42,11 @@ class ComparisonCacheTests(unittest.TestCase):
         self.assertIn(cache.OWNER,self.request['messages'][0]['content'])
         self.assertEqual(json.loads(self.request['messages'][1]['content'])['existing'][0]['id'],'reference-a')
 
+    def test_status_excludes_expired_days_even_without_new_writes(self):
+        cache.record(cache.identity(self.spec),'implicit',self.reply(read=1400),time.monotonic())
+        with cache._db() as db:db.execute("UPDATE usage_daily SET day='2000-01-01'")
+        self.assertEqual(cache.status()['requests'],0)
+
     def test_explicit_marker_is_at_end_of_stable_message_only(self):
         saved=copy.deepcopy(self.request);call=Mock(return_value=self.reply(written=1400))
         cache.send(self.spec,self.request,call)
@@ -52,12 +57,25 @@ class ComparisonCacheTests(unittest.TestCase):
         status=cache.status()
         self.assertEqual((status['inputTokens'],status['cacheCreatedTokens'],status['cachedTokens'],status['uncachedTokens']),(1500,1400,0,100))
 
-    def test_unknown_model_host_and_default_credential_do_not_get_markers(self):
-        for changes in (dict(model='other-model'),dict(base_url='https://unknown.invalid/compatible-mode/v1'),
-                        dict(base_url='http://'+cache.HOST+'/compatible-mode/v1'),dict(base_url='https://'+cache.HOST+'/v1')):
+    def test_unknown_auto_implicit_and_disabled_do_not_get_markers(self):
+        for changes in (dict(model='other-model',cache_mode='auto'),dict(cache_mode='implicit'),
+                        dict(cache_mode='disabled'),dict(base_url='http://example.invalid/v1')):
             with self.subTest(changes=changes):
                 call=Mock(return_value=self.reply(read=1024));cache.send(dict(self.spec,**changes),self.request,call)
                 self.assertEqual(call.call_args.args[0],self.request)
+
+    def test_verified_auto_and_explicit_support_other_models_and_interfaces(self):
+        for spec in (dict(self.spec,model='another-model'),dict(self.spec,cache_mode='auto',cache_capability='verified')):
+            call=Mock(return_value=self.reply(read=1400));cache.send(spec,self.request,call)
+            self.assertIsInstance(call.call_args.args[0]['messages'][1]['content'],list)
+
+    def test_deepseek_and_anthropic_usage_are_normalized(self):
+        deepseek=dict(usage=dict(prompt_tokens=1500,prompt_cache_hit_tokens=1400,prompt_cache_miss_tokens=100,completion_tokens=21))
+        self.assertEqual(cache.usage(deepseek),(1500,1400,0,21,0))
+        native=dict(usage=dict(input_tokens=100,cache_read_input_tokens=1400,cache_creation_input_tokens=300,output_tokens=21))
+        self.assertEqual(cache.usage(native),(1800,1400,300,21,0))
+        details=dict(usage=dict(input_tokens=1500,input_tokens_details=dict(cached_tokens=1400),output_tokens=21))
+        self.assertEqual(cache.usage(details),(1500,1400,0,21,0))
 
     def test_empty_reference_list_has_no_explicit_cache(self):
         call=Mock(return_value=self.reply())

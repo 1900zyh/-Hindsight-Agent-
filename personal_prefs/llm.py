@@ -153,6 +153,19 @@ def _post(payload):
                   'invalid_reply':'invalid_reply'}.get(reason, 'configuration_error')
         raise ModelError(mapped, getattr(exc, 'retry_after', 0), http_status=getattr(exc, 'http_status', 0),
                          phase=getattr(exc, 'phase', '')) from None
+    messages=payload.get('messages',[])
+    if (len(messages)==3 and isinstance(messages[0].get('content'),str)
+            and messages[0]['content'].startswith(COMPARISON_SYSTEM)):
+        if __package__:
+            from . import comparison_cache
+        else:
+            import comparison_cache
+        spec=dict(id='default',model=MODEL,base_url=ENDPOINT.rsplit('/',1)[0],credential=CREDENTIAL,cache_mode='implicit')
+        return comparison_cache.send(spec,payload,_post_default)
+    return _post_default(payload)
+
+
+def _post_default(payload):
     request = urllib.request.Request(ENDPOINT, data=json.dumps(payload, ensure_ascii=False).encode('utf8'),
         headers={'Authorization': 'Bearer ' + _key(), 'Content-Type': 'application/json'}, method='POST')
     phase = 'response_headers'
