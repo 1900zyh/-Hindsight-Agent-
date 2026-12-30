@@ -63,7 +63,17 @@ class LiveSiteTests(unittest.TestCase):
                 self.assertEqual(response.status,200)
                 self.assertNotEqual(page.locator("html").get_attribute("id"),"__next_error__")
                 self.assertEqual(errors,[]);self.assertEqual(failures,[]);self.assertEqual(blocked,[])
-                if path in ('/dashboard','/knowledge-banks'):assert_workspace_layout(self,page)
+                if path in ('/dashboard','/knowledge-banks'):
+                    assert_workspace_layout(self,page)
+                    expect(page.locator('.hs-workspace-nav a[aria-current=page]')).to_have_css('background-color','rgb(38, 63, 99)')
+                if path=='/dashboard' or path in ('/banks/personal-preferences','/banks/personal-preferences-dsh'):
+                    boards=page.locator('.hs-extraction')
+                    expect(boards.first).to_be_visible()
+                    for board in boards.all():
+                        expect(board.get_by_role('radio',name='全量提取',exact=True)).to_have_count(1)
+                        expect(board.get_by_role('radio',name='增量提取',exact=True)).to_have_count(1)
+                        expect(board.locator('select')).to_have_count(0)
+                        expect(board.locator('[data-start-extraction]')).to_have_css('background-color','rgb(37, 99, 235)')
         if replacements:self.assertEqual(used,set(replacements))
 
     def test_real_pages_open_without_errors_or_writes(self):

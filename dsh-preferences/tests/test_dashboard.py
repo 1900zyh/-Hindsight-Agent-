@@ -6,7 +6,10 @@ The catalog and every API response live in memory.
 """
 
 import os
+import json
 import re
+from pathlib import Path
+import sys
 import unittest
 from contextlib import contextmanager
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -195,7 +198,7 @@ class PreferencesFixture:
         return route.fulfill(json=result)
 
 
-def guard(origin, banks, errors, fixture):
+def guard(origin, banks, errors, fixture, replacements=None):
     shells = {'/dashboard', *('/banks/' + bank['bank_id'] for bank in banks)}
 
     def handle(route):
@@ -210,6 +213,9 @@ def guard(origin, banks, errors, fixture):
         if request.method != 'GET':
             errors.append('Blocked ' + request.method)
             return route.abort()
+        name=url.path.rsplit('/',1)[-1]
+        if replacements and name in replacements:
+            return route.fulfill(body=replacements[name],content_type='application/javascript')
         if path.startswith('/_next/static/dsh-preferences/'):
             errors.append('Obsolete static preferences request')
             return route.abort()
@@ -242,6 +248,18 @@ class DashboardTests(unittest.TestCase):
         cls.addClassCleanup(playwright.stop)
         cls.browser = playwright.chromium.launch(channel='chrome', headless=True)
         cls.addClassCleanup(cls.browser.close)
+        cls.preview={}
+        if os.environ.get('DSH_EXTRACTION_PREVIEW_ROOT'):
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'dashboard'))
+            import ui_layout
+            root=Path(os.environ['DSH_EXTRACTION_PREVIEW_ROOT'])
+            state=json.loads((root/'build.json').read_bytes())
+            for key in ui_layout.ASSETS:
+                name=state['scripts'][key]['file']
+                data=ui_layout.render((root/ui_layout.CHUNKS/name).read_bytes(),key)
+                cls.preview[name]=data
+                alias=state.get('preferences_ui',{}).get('runtimeAliases',{}).get(key)
+                if alias:cls.preview[alias]=data
 
     @contextmanager
     def dashboard(self, banks, width=1440, fixture=None, theme=None):
@@ -250,7 +268,7 @@ class DashboardTests(unittest.TestCase):
                                            color_scheme=theme or ('dark' if width < 960 else 'light'),
                                            service_workers='block', reduced_motion='reduce')
         try:
-            context.route('**/*', guard(self.origin, banks, errors, fixture or PreferencesFixture()))
+            context.route('**/*', guard(self.origin, banks, errors, fixture or PreferencesFixture(),self.preview))
             context.route_web_socket('**/*', lambda socket: socket.close())
             page = context.new_page()
             page.on('pageerror', lambda exc: errors.append(str(exc)[:200]))

@@ -12,6 +12,7 @@ function fixture(owner='dsh') {
   const slots=[],effects=[],calls=[]
   let cursor=0,interval
   const React={
+    useId:()=>':synthetic-mode:',
     useState(initial){const i=cursor++;if(!(i in slots))slots[i]=initial;return [slots[i],v=>{slots[i]=v}]},
     useRef(initial){const i=cursor++;if(!(i in slots))slots[i]={current:initial};return slots[i]},
     useEffect(fn){const i=cursor++;if(!(i in slots)){slots[i]=true;effects.push(fn)}},
@@ -34,7 +35,8 @@ function fixture(owner='dsh') {
   const walk=node=>node&&typeof node==='object'?[node,...(node.children||[]).flatMap(walk)]:[]
   const text=node=>node==null?'':typeof node==='object'?(node.children||[]).map(text).join(' '):String(node)
   return {api,calls,render,settle,poll:()=>interval(),button:()=>walk(render()).find(n=>Object.hasOwn(n.props||{},'data-start-extraction')),
-    select:()=>walk(render()).find(n=>n.type==='select'),status:()=>text(render())}
+    options:()=>walk(render()).filter(n=>n.type==='input'&&n.props.type==='radio'),
+    option:value=>walk(render()).find(n=>n.type==='input'&&n.props.value===value),status:()=>text(render())}
 }
 
 test('empty completion includes explicit feedback and request time',()=>{
@@ -68,7 +70,7 @@ test('double clicking sends only one extraction request',async()=>{
 test('both owners can explicitly choose incremental mode',async()=>{
   for(const owner of ['codex','dsh']) {
     const f=fixture(owner);await f.settle(0)
-    f.select().props.onChange({target:{value:'incremental'}})
+    f.option('incremental').props.onChange({target:{checked:true}})
     f.button().props.onClick()
     assert.equal(f.calls[1].owner,owner)
     assert.equal(f.calls[1].body.mode,'incremental')
@@ -76,19 +78,19 @@ test('both owners can explicitly choose incremental mode',async()=>{
 })
 test('completed first full run defaults to incremental',async()=>{
   const f=fixture();await f.settle(0,state({mode:'full',defaultMode:'incremental'}))
-  assert.equal(f.select().props.value,'incremental')
+  assert.equal(f.option('incremental').props.checked,true)
 })
 test('pending mode is displayed and prevents a conflicting request',async()=>{
   const f=fixture();await f.settle(0,state({mode:'full',state:'waiting',total:3,pending:3}))
-  assert.equal(f.select().props.value,'full')
-  assert.equal(f.select().props.disabled,true)
+  assert.equal(f.option('full').props.checked,true)
+  assert.ok(f.options().every(option=>option.props.disabled))
   assert.equal(f.button().props.disabled,true)
 })
 test('a chosen mode survives ordinary background status updates',async()=>{
   const f=fixture();await f.settle(0)
-  f.select().props.onChange({target:{value:'incremental'}})
+  f.option('incremental').props.onChange({target:{checked:true}})
   f.poll();await f.settle(1)
-  assert.equal(f.select().props.value,'incremental')
+  assert.equal(f.option('incremental').props.checked,true)
 })
 test('mode conflict has a visible message and restores the button',async()=>{
   const f=fixture();await f.settle(0)
@@ -97,4 +99,33 @@ test('mode conflict has a visible message and restores the button',async()=>{
   await new Promise(resolve=>setImmediate(resolve))
   assert.match(f.status(),/已有另一种模式/)
   assert.equal(f.button().props.disabled,false)
+})
+
+test('changing a mode never submits extraction for either owner',async()=>{
+  for(const owner of ['codex','dsh']) {
+    const f=fixture(owner);await f.settle(0)
+    assert.equal(f.options().length,2)
+    f.option('incremental').props.onChange({target:{checked:true}})
+    assert.equal(f.option('incremental').props.checked,true)
+    assert.equal(f.option('full').props.checked,false)
+    f.option('full').props.onChange({target:{checked:true}})
+    assert.equal(f.option('full').props.checked,true)
+    assert.equal(f.calls.length,1)
+    assert.equal(f.calls[0].body.action,'summary')
+  }
+})
+
+test('submission locks both modes and marks the action busy',async()=>{
+  const f=fixture();await f.settle(0);f.button().props.onClick()
+  assert.ok(f.options().every(option=>option.props.disabled))
+  assert.equal(f.button().props['aria-busy'],true)
+  await f.settle(1)
+  assert.ok(f.options().every(option=>!option.props.disabled))
+  assert.equal(f.button().props['aria-busy'],false)
+})
+
+test('paused learning retains the existing mode selection behavior',async()=>{
+  const f=fixture();await f.settle(0,state({state:'paused'}))
+  assert.ok(f.options().every(option=>!option.props.disabled))
+  assert.equal(f.button().props.disabled,true)
 })

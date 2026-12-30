@@ -5,6 +5,8 @@
 ## 界面结构
 
 - 顶部操作栏保留提取范围、开始提取、刷新状态和运行记录。
+- 提取范围使用两个原生单选项组成的分段选择器，直接展示全量提取与增量提取。当前默认模式、请求参数和任务禁用规则保持不变，切换选项只更新本地选择。
+- 此组控件使用蓝色，选中项采用浅蓝底，主按钮保留白字。按钮与选择器统一为 32 像素高，支持浅深色、方向键切换与键盘焦点，提交时显示旋转图标，减少动态效果的系统设置下停用旋转。
 - 当前状态单独展示。等待原因只使用接口返回的枚举，缺失时保留中性说明。
 - 任务进度使用已处理任务数与任务总数。事实检查数量单独显示，检查阶段不显示推算百分比。
 - 本轮新增候选和生效数量与个人偏好的累计数量分开。
@@ -18,6 +20,7 @@
 
 - [shadcn/ui Card](https://ui.shadcn.com/docs/components/card)
 - [shadcn/ui Alert](https://ui.shadcn.com/docs/components/alert)
+- [shadcn/ui Toggle Group](https://ui.shadcn.com/docs/components/toggle-group)
 - [shadcn/ui 许可证](https://github.com/shadcn-ui/ui/blob/main/LICENSE.md)
 - [Lucide 许可证](https://github.com/lucide-icons/lucide/blob/main/LICENSE)
 
@@ -34,3 +37,5 @@ ui_layout.py 只发布两个前端块、对应静态引用和构建清单，不�
 已有浏览器页面可能需要刷新以获取新资源。应用后须通过实际 HTTP 响应确认新资源引用，文件写入本身不构成线上验证。
 
 服务会在启动时登记静态路径。为兼容持续运行的服务，发布工具可将同一前端内容写入已经登记的两个资源路径，同时保留新版内容哈希文件，并在构建清单中记录实际哈希。该方式无需重启共享服务。浏览器如缓存了旧版脚本，需要强制刷新。
+
+发布前应核对首页与个人偏好详情页实际请求的脚本名，将这两个资源路径作为 ui_layout.plan 的 runtime_aliases。构建清单中的上一组别名可能来自更早的服务进程，单凭清单更新成功不足以确认当前页面已加载新版。test_site_live.py 会直接检查两个单选项及蓝色按钮，结合实际 HTTP 字节校验验证加载结果。

@@ -97,6 +97,7 @@ function HsReviewTasks({React,owner,data,onChange}) {
 }
 function HsManualExtract({React,owner,onRefresh,onToggleHistory,historyExpanded=false}) {
   const h=React.createElement;
+  const modeId=React.useId();
   const [data,setData]=React.useState(null),[busy,setBusy]=React.useState(false),[error,setError]=React.useState('');
   const [mode,setMode]=React.useState('full'),[receivedAt,setReceivedAt]=React.useState(0);
   const reference=React.useRef(null),requestRef=React.useRef(null),mounted=React.useRef(false),selected=React.useRef(false);
@@ -140,14 +141,19 @@ function HsManualExtract({React,owner,onRefresh,onToggleHistory,historyExpanded=
     'aria-label':(owner==='codex'?'Codex':'DSH')+' 偏好提取进度'},
     h('style',{},typeof hsExtractionCSS==='string'?hsExtractionCSS:''),
     h('div',{className:'hx-toolbar'},
-      h('div',{className:'hx-actions'},h('label',{className:'hx-label',htmlFor:'hx-mode-'+owner},'提取范围'),
-        h('select',{id:'hx-mode-'+owner,className:'hx-select','aria-label':(owner==='dsh'?'DSH':'Codex')+' 提取模式',
-          value:mode,disabled:busy||!!pending,onChange:event=>{selected.current=true;setMode(event.target.value);},
-          title:'全量检查历史项目事实，成功处理且未变化的记录复用结果。'},
-          ...Object.entries(hsExtractModes).map(([value,label])=>h('option',{key:value,value},label))),
+      h('div',{className:'hx-actions'},
+        h('div',{className:'hx-mode-control'},h('span',{className:'hx-label',id:modeId+'-label'},'提取范围'),
+          h('div',{className:'hx-modes',role:'radiogroup',
+            'aria-labelledby':modeId+'-label','aria-disabled':busy||!!pending},
+            ...Object.entries(hsExtractModes).map(([value,label])=>h('label',{key:value,className:'hx-mode-option',
+              title:value==='full'?'全量检查历史项目事实，成功处理且未变化的记录复用结果。':undefined},
+              h('input',{type:'radio',className:'hx-mode-input',name:'hx-mode-'+modeId,value,
+                checked:mode===value,disabled:busy||!!pending,
+                onChange:event=>{if(event.target.checked){selected.current=true;setMode(value);}}}),
+              h('span',{className:'hx-mode-name'},label))))),
         h('button',{type:'button',className:'hx-button hx-primary','data-start-extraction':'',
-          disabled:busy||!!pending||!reference.current?.csrf||data?.state==='paused',onClick:()=>load('extract')},
-          hsExtractionIcon(h,'play'),busy?'正在提交…':'开始提取')),
+          'aria-busy':busy,disabled:busy||!!pending||!reference.current?.csrf||data?.state==='paused',onClick:()=>load('extract')},
+          hsExtractionIcon(h,busy?'refresh':'play'),busy?'正在提交…':'开始提取')),
       h('div',{className:'hx-actions'},
         h('button',{type:'button',className:'hx-button hx-quiet','data-hx-refresh':'','data-action':'refresh',onClick:()=>{load();onRefresh?.();}},hsExtractionIcon(h,'refresh'),'刷新状态'),
         onToggleHistory?h('button',{type:'button',className:'hx-button hx-quiet','aria-expanded':historyExpanded,

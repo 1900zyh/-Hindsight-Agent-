@@ -87,6 +87,17 @@ class SiteDesignTests(unittest.TestCase):
             root=Path(os.environ['DSH_SITE_PREVIEW_ROOT'])
             for rel,(_,after) in site_redesign.plan(root).items():
                 if rel.parent==site_redesign.CHUNKS:cls.preview[rel.name]=after
+        if os.environ.get('DSH_EXTRACTION_PREVIEW_ROOT'):
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'dashboard'))
+            import ui_layout
+            root=Path(os.environ['DSH_EXTRACTION_PREVIEW_ROOT'])
+            state=json.loads((root/'build.json').read_bytes())
+            for key in ui_layout.ASSETS:
+                name=state['scripts'][key]['file']
+                data=ui_layout.render((root/ui_layout.CHUNKS/name).read_bytes(),key)
+                cls.preview[name]=data
+                alias=state.get('preferences_ui',{}).get('runtimeAliases',{}).get(key)
+                if alias:cls.preview[alias]=data
 
     @contextmanager
     def workspace(self,width=1440,theme='light',fixture=None,locale='zh-CN'):
@@ -184,6 +195,67 @@ class SiteDesignTests(unittest.TestCase):
                 expect(page.locator('.hs-preferences[data-owner="'+owner+'"]')).to_be_visible()
                 expect(page.locator('.hs-preferences h1')).to_have_text(('Codex' if owner=='codex' else 'DSH')+' 个人偏好')
                 self.no_overflow(page);self.capture(page,'preferences-'+owner)
+
+    def test_blue_extraction_controls_keep_mouse_and_keyboard_selection_local(self):
+        for theme in ('light','dark'):
+            with self.subTest(theme=theme),self.workspace(theme=theme) as (page,fixture):
+                for owner,uid in (('codex','personal-preferences'),('dsh','personal-preferences-dsh')):
+                    for detail in (False,True):
+                        with self.subTest(owner=owner,detail=detail):
+                            self.goto(page,'/banks/'+uid if detail else '/dashboard')
+                            if not detail:page.locator('[data-hs-folder="'+owner+'"]').click()
+                            board=page.locator('.hs-extraction[data-owner="'+owner+'"]')
+                            full=board.get_by_role('radio',name='全量提取',exact=True)
+                            incremental=board.get_by_role('radio',name='增量提取',exact=True)
+                            expect(full).to_be_checked();expect(full).to_be_enabled()
+                            expect(board.locator('select')).to_have_count(0)
+                            incremental.check();expect(incremental).to_be_checked()
+                            incremental.focus();page.keyboard.press('ArrowLeft')
+                            expect(full).to_be_checked();expect(full).to_be_focused()
+                            page.keyboard.press('ArrowRight');expect(incremental).to_be_checked()
+                            page.keyboard.press('Tab')
+                            expect(board.locator('[data-start-extraction]')).to_be_focused()
+                            expect(board.locator('[data-start-extraction]')).to_have_css('background-color','rgb(37, 99, 235)')
+                            dimensions=board.evaluate('''element=>{
+                              const group=element.querySelector('.hx-modes').getBoundingClientRect();
+                              const button=element.querySelector('[data-start-extraction]').getBoundingClientRect();
+                              return {group:group.height,button:button.height};
+                            }''')
+                            self.assertEqual(dimensions['group'],dimensions['button'])
+                            self.no_overflow(page);self.capture(page,owner+'-blue-controls-'+('detail' if detail else 'card')+'-'+theme)
+                self.assertTrue(all(action in ('summary','list') for _,action in fixture.preferences.calls))
+
+    def test_blue_sidebar_preserves_navigation_geometry_and_focus(self):
+        for theme in ('light','dark'):
+            with self.subTest(theme=theme),self.workspace(theme=theme) as (page,fixture):
+                for path in ('/dashboard','/knowledge-banks'):
+                    self.goto(page,path);assert_workspace_layout(self,page)
+                    nav=page.locator('.hs-workspace-nav')
+                    active=nav.locator('a[aria-current=page]')
+                    expect(active).to_have_css('background-color','rgb(38, 63, 99)')
+                    active.focus();expect(active).to_be_focused()
+                    self.assertEqual(nav.bounding_box()['width'],216)
+                    self.capture(page,('home' if path=='/dashboard' else 'knowledge')+'-blue-sidebar-'+theme)
+
+    def test_extraction_modes_keep_pending_and_paused_rules_at_compact_width(self):
+        for state in ('checking','extracting','waiting','paused'):
+            fixture=SiteFixture()
+            for owner in ('codex','dsh'):
+                fixture.preferences.summaries[owner]['extraction'].update(state=state,mode='incremental')
+            with self.subTest(state=state),self.workspace(width=1024,fixture=fixture) as (page,_):
+                self.goto(page,'/dashboard')
+                for owner in ('codex','dsh'):
+                    page.locator('[data-hs-folder="'+owner+'"]').click()
+                    board=page.locator('.hs-extraction[data-owner="'+owner+'"]')
+                    expect(board.locator('[data-start-extraction]')).to_be_disabled()
+                    for mode in ('全量提取','增量提取'):
+                        radio=board.get_by_role('radio',name=mode,exact=True)
+                        if state=='paused':expect(radio).to_be_enabled()
+                        else:expect(radio).to_be_disabled()
+                    if state!='paused':expect(board.get_by_role('radio',name='增量提取',exact=True)).to_be_checked()
+                    self.assertTrue(board.evaluate('element=>element.scrollWidth<=element.clientWidth+1'))
+                    self.no_overflow(page)
+                self.assertTrue(all(action=='summary' for _,action in fixture.preferences.calls))
 
     def test_global_model_settings_and_add_model_form(self):
         with self.workspace() as (page,fixture):
