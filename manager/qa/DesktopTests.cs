@@ -101,16 +101,40 @@ namespace HindsightDesktop
                         desktop.SetServices(true,false);
                         await Until(delegate { return desktop.ViewState == "ready"; },"initial navigation");
                         Check(true,"native WebView2 initialized and local page rendered");
-                        Check(!desktop.Core.Settings.AreHostObjectsAllowed && !desktop.Core.Settings.IsWebMessageEnabled,"native host bridge stays disabled");
+                        Check(!desktop.Core.Settings.AreHostObjectsAllowed,"native host objects stay disabled");
+                        Check(DesktopPolicy.Command(home,home.AbsoluteUri,home.AbsoluteUri,"hs-desktop:stop")==null,"web messages cannot request service termination");
+                        Check(DesktopPolicy.Command(home,"https://example.com/",home.AbsoluteUri,"hs-desktop:services")==null,"external message source refused");
+                        Check(DesktopPolicy.Command(home,home.AbsoluteUri,"https://example.com/","hs-desktop:services")==null,"nonlocal top document refuses message");
+                        Check(DesktopPolicy.Command(home,home.AbsoluteUri,home.AbsoluteUri,"hs-desktop:services")=="services","local message may only open service manager");
                         if (live)
                         {
                             await ScriptUntil(desktop,"document.documentElement.dataset.hsSiteUi==='1' && document.querySelectorAll('.hs-extraction input[type=radio]').length===2","live home loads blue extraction controls");
                             await ScriptUntil(desktop,"getComputedStyle(document.querySelector('.hs-workspace-nav a[aria-current=page]')).backgroundColor==='rgb(38, 63, 99)'","live sidebar uses blue selection");
+                            await Until(delegate{return desktop.HeaderMerged;},"desktop header merge");
+                            Check(((RowDefinition)desktop.Window.FindName("ToolbarRow")).Height.Value==0,"duplicate native toolbar is collapsed");
+                            await ScriptUntil(desktop,"document.querySelectorAll('[data-hs-desktop-header]').length===1&&document.querySelectorAll('.hs-desktop-navigation').length===1&&document.querySelectorAll('.hs-desktop-service').length===1","desktop actions merge into one page header");
+                            await desktop.Core.ExecuteScriptAsync("chrome.webview.postMessage('hs-desktop:services')");
+                            await Until(delegate{return services==2;},"merged service action");Check(true,"merged service action opens native service manager");
+                            await desktop.Core.ExecuteScriptAsync("chrome.webview.postMessage('hs-desktop:stop');chrome.webview.postMessage({action:'services'})");
+                            await Task.Delay(100);Check(services==2,"unknown and object messages have no native effect");
+                            foreach(int width in new[]{1000,1100,1360})
+                            {
+                                desktop.Window.Width=width;await Task.Delay(160);
+                                await ScriptUntil(desktop,"document.documentElement.scrollWidth<=innerWidth+1&&document.querySelector('[data-hs-desktop-header]').scrollWidth<=innerWidth+1","merged header fits desktop width "+width);
+                            }
+                            await desktop.Core.ExecuteScriptAsync("document.querySelector('.hs-workspace-nav a[href=\"/knowledge-banks\"]').click()");
+                            await ScriptUntil(desktop,"document.querySelector('h1')?.textContent==='文档库'&&document.querySelectorAll('.hs-desktop-navigation').length===1","client-side navigation keeps one merged toolbar");
+                            await desktop.Core.ExecuteScriptAsync("document.querySelector('.hs-workspace-nav a[href=\"/dashboard\"]').click()");
+                            await ScriptUntil(desktop,"document.querySelector('h1')?.textContent==='记忆库'&&document.querySelectorAll('.hs-desktop-service').length===1","client-side return does not duplicate desktop controls");
+                            await desktop.Core.ExecuteScriptAsync("document.documentElement.classList.add('dark')");
+                            await ScriptUntil(desktop,"getComputedStyle(document.querySelector('.hs-desktop-service')).color!=='rgb(0, 0, 0)'&&document.querySelectorAll('.hs-desktop-navigation').length===1","merged toolbar supports dark theme");
+                            await desktop.Core.ExecuteScriptAsync("document.documentElement.classList.remove('dark')");
                             foreach (string path in new [] { "/knowledge-banks","/banks/personal-preferences","/banks/personal-preferences-dsh" })
                             {
                                 desktop.Core.Navigate(home.GetLeftPart(UriPartial.Authority) + path);
                                 await Until(delegate { return desktop.ViewState == "ready" && new Uri(desktop.Core.Source).AbsolutePath == path; },"live navigation");
                                 await ScriptUntil(desktop,"document.documentElement.dataset.hsSiteUi==='1'","live route rendered " + path);
+                                await Until(delegate{return desktop.HeaderMerged;},"merged header on route");Check(true,"merged toolbar follows route "+path);
                                 if (path.StartsWith("/banks/"))
                                     await ScriptUntil(desktop,"document.querySelectorAll('.hs-extraction input[type=radio]').length===2 && getComputedStyle(document.querySelector('.hs-extraction [data-start-extraction]')).backgroundColor==='rgb(37, 99, 235)'","live preference controls rendered " + path);
                                 else await ScriptUntil(desktop,"document.querySelector('h1').getBoundingClientRect().left>=document.querySelector('.hs-workspace-nav').getBoundingClientRect().right","live document library avoids sidebar overlap");
@@ -119,6 +143,8 @@ namespace HindsightDesktop
                         }
                         else
                         {
+                            Check(!desktop.HeaderMerged,"unrecognized page retains fallback native toolbar");
+                            await CloseFlowTests.Run(desktop.Window,Check);
                             await ScriptUntil(desktop,"document.querySelector('h1').textContent==='合成工作空间'","synthetic Chinese document rendered");
                             await desktop.Core.ExecuteScriptAsync("document.querySelector('a').click()");
                             await Until(delegate { return desktop.Core.Source.EndsWith("/knowledge-banks") && desktop.ViewState == "ready"; },"internal link");

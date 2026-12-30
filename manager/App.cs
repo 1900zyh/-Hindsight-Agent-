@@ -26,6 +26,7 @@ namespace HindsightDesktop
     {
         private readonly Window window;
         private readonly DesktopWindow desktop;
+        private readonly DesktopCloseFlow closeFlow;
         private bool disposing;
         private readonly DispatcherTimer timer = new DispatcherTimer();
         private Process launcher;
@@ -139,6 +140,12 @@ namespace HindsightDesktop
                 "Hindsight", "Desktop", "WebView2");
             desktop = new DesktopWindow(new Uri(LocalServices.Dashboard), profile, ShowServiceManager,
                 delegate { if (ready) desktop.Retry(); else Refresh(true); }, Log);
+            closeFlow=new DesktopCloseFlow(delegate {
+                confirming=true;
+                try {return DesktopCloseDialog.Show(desktop.Window,!busy&&!stopping);}
+                finally {confirming=false;}
+            },delegate {return !busy&&!stopping;},StopServicesAsync,
+                delegate {desktop.Window.Close();},CloseFailed);
             primary.Click += delegate {
                 if (ready) { Activate(); window.Hide(); }
                 else Refresh(true);
@@ -149,7 +156,11 @@ namespace HindsightDesktop
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (!disposing) { e.Cancel = true; if (!stopping) window.Hide(); }
             };
-            desktop.Window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) { e.Cancel = stopping; };
+            desktop.Window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
+                if (closeFlow.AllowClose) return;
+                e.Cancel=true;
+                if (!closeFlow.InProgress) desktop.Window.Dispatcher.BeginInvoke(new Action(async delegate {await closeFlow.RequestAsync();}));
+            };
             desktop.Window.Closed += delegate {
                 closed = true; disposing = true; timer.Stop();
                 if (launcher != null) launcher.Dispose();
@@ -257,23 +268,24 @@ namespace HindsightDesktop
         private async void StopClicked(object sender, RoutedEventArgs e)
         {
             if (busy || stopping || confirming) return;
-            confirming = true;
-            var result = MessageBox.Show(window, "停止本机记忆接口、管理后台和数据库并退出？\n\n正在使用的记忆读写可能中断。下次打开 Hindsight 会重新启动服务。",
-                "停止 Hindsight", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
-            confirming = false;
-            if (result != MessageBoxResult.OK) return;
+            await closeFlow.RequestAsync();
+        }
+
+        private async Task StopServicesAsync()
+        {
             stopping=true; timer.Stop(); Notify(""); ShowState(apiOnline,webOnline);
             try
             {
                 await Task.Run(() => LocalServices.Stop(false));
-                stopping=false; desktop.Window.Close();
             }
-            catch (Exception ex)
-            {
-                Log(ex); stopping=false;
-                string message = ex is ServiceError ? ex.Message : "停止未完成，请检查 logs\\manager.log。";
-                ShowState(apiOnline,webOnline); Notify(message); timer.Start(); Refresh(false);
-            }
+            finally {stopping=false;}
+        }
+
+        private void CloseFailed(Exception ex)
+        {
+            Log(ex);stopping=false;
+            string message=ex is ServiceError?ex.Message:"停止未完成，请检查 logs\\manager.log。";
+            ShowState(apiOnline,webOnline);Notify(message);timer.Start();ShowServiceManager();Refresh(false);
         }
     }
 }

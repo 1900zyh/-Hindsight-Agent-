@@ -10,6 +10,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using System.Web.Script.Serialization;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 
@@ -29,6 +30,7 @@ namespace HindsightDesktop
         internal event Action<CoreWebView2> BrowserInitialized;
         internal CoreWebView2 Core { get { return browser == null ? null : browser.CoreWebView2; } }
         internal string ViewState { get; private set; }
+        internal bool HeaderMerged { get; private set; }
         private T Get<T>(string name) where T : class { return (T)Window.FindName(name); }
 
         internal DesktopWindow(Uri home, string profile, Action services, Action retry, Action<Exception> log)
@@ -116,12 +118,34 @@ namespace HindsightDesktop
                 var core = Core;
                 core.Settings.AreHostObjectsAllowed = false; core.Settings.IsWebMessageEnabled = false;
                 core.Settings.IsStatusBarEnabled = false;
+                using (var stream=assemblyResource("DesktopHeader.js"))
+                using (var reader=new StreamReader(stream))
+                {
+                    string origin=new JavaScriptSerializer().Serialize(home.GetLeftPart(UriPartial.Authority));
+                    await core.AddScriptToExecuteOnDocumentCreatedAsync(reader.ReadToEnd().Replace("__HS_DESKTOP_ORIGIN__",origin));
+                }
+                if (closed) return;
+                core.Settings.IsWebMessageEnabled=true;
+                core.WebMessageReceived+=delegate(object sender,CoreWebView2WebMessageReceivedEventArgs e) {
+                    string message;
+                    try {message=e.TryGetWebMessageAsString();} catch (ArgumentException) {return;}
+                    switch (DesktopPolicy.Command(home,e.Source,core.Source,message))
+                    {
+                        case "back": if (core.CanGoBack) core.GoBack(); break;
+                        case "forward": if (core.CanGoForward) core.GoForward(); break;
+                        case "reload": Retry(); break;
+                        case "services": requestServices(); break;
+                        case "header-ready": SetHeaderMerged(true); UpdateHistory(); break;
+                        case "header-missing": SetHeaderMerged(false); break;
+                    }
+                };
                 core.NavigationStarting += delegate(object sender, CoreWebView2NavigationStartingEventArgs e) {
                     if (!DesktopPolicy.IsLocal(home,e.Uri))
                     {
                         e.Cancel = true; if (e.IsUserInitiated) OpenExternal(e.Uri); return;
                     }
                     navigationId = e.NavigationId; navigating = true;
+                    SetHeaderMerged(false);
                     Message("loading", "正在加载工作空间", "正在读取本机页面。", false);
                     navigationTimer.Stop(); navigationTimer.Start();
                 };
@@ -167,10 +191,19 @@ namespace HindsightDesktop
             if (closed) return;
             Get<Button>("Back").IsEnabled = Core != null && Core.CanGoBack;
             Get<Button>("Forward").IsEnabled = Core != null && Core.CanGoForward;
+            if (Core!=null && HeaderMerged) Core.PostWebMessageAsJson("{\"type\":\"hs-desktop-history\",\"back\":"+(Core.CanGoBack?"true":"false")+",\"forward\":"+(Core.CanGoForward?"true":"false")+"}");
+        }
+        private static Stream assemblyResource(string name) { return Assembly.GetExecutingAssembly().GetManifestResourceStream(name); }
+        private void SetHeaderMerged(bool value)
+        {
+            if (closed) return; HeaderMerged=value;
+            Get<RowDefinition>("ToolbarRow").Height=new GridLength(value?0:46);
+            Get<Border>("FallbackToolbar").Visibility=value?Visibility.Collapsed:Visibility.Visible;
         }
         private void Message(string state, string title, string message, bool runtimeHelp)
         {
             if (closed) return; ViewState = state;
+            SetHeaderMerged(false);
             Get<Grid>("BrowserHost").Visibility = Visibility.Collapsed; Get<Border>("DesktopMessage").Visibility = Visibility.Visible;
             Get<TextBlock>("MessageTitle").Text = title; Get<TextBlock>("MessageText").Text = message;
             Get<Button>("RuntimeHelp").Visibility = runtimeHelp ? Visibility.Visible : Visibility.Collapsed;

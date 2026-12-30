@@ -23,8 +23,8 @@
     </Style>
   </Window.Resources>
   <Grid>
-    <Grid.RowDefinitions><RowDefinition Height="46"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-    <Border BorderBrush="#DDE5F0" BorderThickness="0,0,0,1" Background="#FFFFFF">
+    <Grid.RowDefinitions><RowDefinition Name="ToolbarRow" Height="46"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+    <Border Name="FallbackToolbar" BorderBrush="#DDE5F0" BorderThickness="0,0,0,1" Background="#FFFFFF">
       <DockPanel Margin="12,0" LastChildFill="False">
         <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
           <Image Name="DesktopLogo" Width="23" Height="23" Margin="2,0,8,0"/>
@@ -55,7 +55,7 @@
             <Button Name="MessageServices" Content="服务管理" Height="34"/>
             <Button Name="RuntimeHelp" Content="获取运行时" Height="34" Visibility="Collapsed"/>
           </StackPanel>
-          <TextBlock Text="关闭此窗口会保留后台记忆服务。" Foreground="#8391A6" TextAlignment="Center" Margin="0,22,0,0" FontSize="11"/>
+          <TextBlock Text="点击窗口关闭按钮，可选择保留后台或停止服务。" Foreground="#8391A6" TextAlignment="Center" Margin="0,22,0,0" FontSize="11"/>
         </StackPanel>
       </Border>
     </Grid>

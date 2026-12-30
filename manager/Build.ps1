@@ -1,4 +1,4 @@
-# Build the WPF desktop host. SDK packages are cached outside the repository.
+﻿# Build the WPF desktop host. SDK packages are cached outside the repository.
 [CmdletBinding()]
 param(
     [string] $OutputDirectory = (Split-Path $PSScriptRoot -Parent),
@@ -47,14 +47,17 @@ try {
         ForEach-Object { '/reference:' + (Join-Path $fx $_) }
     $references += '/reference:' + (Join-Path $OutputDirectory 'Microsoft.Web.WebView2.Core.dll')
     $references += '/reference:' + (Join-Path $OutputDirectory 'Microsoft.Web.WebView2.Wpf.dll')
-    $assets = '/win32icon:Hindsight.ico','/win32manifest:app.manifest','/resource:Main.xaml,Main.xaml','/resource:Desktop.xaml,Desktop.xaml','/resource:Hindsight.ico,Hindsight.ico'
+    $assets = '/win32icon:Hindsight.ico','/win32manifest:app.manifest','/resource:Main.xaml,Main.xaml','/resource:Desktop.xaml,Desktop.xaml','/resource:Hindsight.ico,Hindsight.ico','/resource:DesktopHeader.js,DesktopHeader.js'
     $output = Join-Path $OutputDirectory 'Hindsight.exe'
-    & (Join-Path $fx 'csc.exe') /nologo /target:winexe /platform:x64 /langversion:5 /codepage:65001 /utf8output /optimize+ /warn:4 @references @assets "/out:$output" App.cs LocalServices.cs DesktopWindow.cs DesktopPolicy.cs
+    & (Join-Path $fx 'csc.exe') /nologo /target:winexe /platform:x64 /langversion:5 /codepage:65001 /utf8output /optimize+ /warn:4 @references @assets "/out:$output" App.cs LocalServices.cs DesktopWindow.cs DesktopPolicy.cs DesktopCloseFlow.cs DesktopCloseDialog.cs
     if ($LASTEXITCODE -ne 0) { throw 'Hindsight 桌面程序构建失败。' }
     if ($Tests) {
         $testOutput = Join-Path $OutputDirectory 'DesktopTests.exe'
-        & (Join-Path $fx 'csc.exe') /nologo /target:exe /platform:x64 /langversion:5 /codepage:65001 /utf8output /optimize+ /warn:4 @references @assets /main:HindsightDesktop.DesktopTests "/out:$testOutput" DesktopWindow.cs DesktopPolicy.cs qa\DesktopTests.cs
+        & (Join-Path $fx 'csc.exe') /nologo /target:exe /platform:x64 /langversion:5 /codepage:65001 /utf8output /optimize+ /warn:4 @references @assets /main:HindsightDesktop.DesktopTests "/out:$testOutput" DesktopWindow.cs DesktopPolicy.cs DesktopCloseFlow.cs DesktopCloseDialog.cs qa\DesktopTests.cs qa\CloseFlowTests.cs
         if ($LASTEXITCODE -ne 0) { throw 'Hindsight 桌面测试构建失败。' }
+        $hostOutput = Join-Path $OutputDirectory 'DesktopHostTests.exe'
+        & (Join-Path $fx 'csc.exe') /nologo /target:winexe /platform:x64 /langversion:5 /codepage:65001 /utf8output /optimize+ /warn:4 @references @assets "/out:$hostOutput" App.cs DesktopWindow.cs DesktopPolicy.cs DesktopCloseFlow.cs DesktopCloseDialog.cs qa\FakeLocalServices.cs
+        if ($LASTEXITCODE -ne 0) { throw 'Hindsight 合成服务宿主构建失败。' }
     }
     Get-Item -LiteralPath $output | Select-Object FullName,Length,LastWriteTime
 } finally { Pop-Location }
