@@ -48,12 +48,12 @@ def render_client(data,key):
     if MARKER in text:
         start=text.index(MARKER)
         end=text.index('const hsEventNames =',start)
-        helper=(ROOT/'manual_extract.js').read_text('utf8')
+        helper=client_helper()
         output=(text[:start]+MARKER+'\n'+helper+'\n'+text[end:]).encode()
         subprocess.run(['node','--check','-'],input=output,capture_output=True,check=True,timeout=20)
         return output
     text=preference_events.render(data).decode('utf8')
-    helper=(ROOT/'manual_extract.js').read_text('utf8')
+    helper=client_helper()
     text=replace(text,"const hsEventNames =",MARKER+'\n'+helper+'\nconst hsEventNames =')
     text=replace(text,"const hsErrors = {","const hsErrors = {\n  extraction_paused:'学习已暂停，请先恢复学习后再开始提取。',")
     if key==ASSETS[0]:
@@ -65,6 +65,12 @@ def render_client(data,key):
     result=text.encode()
     subprocess.run(['node','--check','-'],input=result,capture_output=True,check=True,timeout=20)
     return result
+
+
+def client_helper():
+    css=(ROOT/'extraction_layout.css').read_text('utf8')
+    return ('const hsExtractionCSS='+json.dumps(css,ensure_ascii=False)+';\n'+
+            (ROOT/'manual_extract.js').read_text('utf8'))
 
 
 def cached_references(root,outputs,targets,planned=None):

@@ -104,7 +104,10 @@ class PreferencesFixture:
             for i in range(candidates):
                 self.add(owner, f'{owner} 候选样例 {i}', candidate=True, projects=i + 1)
             event = dict(at=1700000000000, event='stop', result='ok', label='候选已更新', ms=17)
-            self.summaries[owner] = dict(version=1, enabled=True, updatedAt=event['at'], recent=[event])
+            self.summaries[owner] = dict(version=1, enabled=True, updatedAt=event['at'], recent=[event],
+                extraction=dict(version=1,state='completed',requestedAt=1700000000000,retryAt=0,
+                                total=0,pending=0,processed=0,newCandidates=0,newActive=0,error='',
+                                mode='incremental',defaultMode='full',scanned=0,reviewCount=0,reviewItems=[]))
             self.count(owner)
 
     def version(self):
@@ -398,7 +401,8 @@ class DashboardTests(unittest.TestCase):
                                              label='运行超时', ms=3000, trace='PRIVATE_FIXTURE'))
             refresh.click()
             expect(last).to_contain_text('提问 · 失败 · 运行超时')
-            expect(panel.locator('.dsh-state')).to_have_text('最近一次失败')
+            expect(panel.locator('.dsh-state')).to_have_text('学习已开启')
+            expect(panel.locator('[data-hs-history-summary]')).to_contain_text('历史事件')
             panel.get_by_role('button', name='运行记录').click()
             expect(panel.locator('ol li')).to_have_count(2)
             expect(panel.locator('ol li').first).to_contain_text('3000 毫秒')
@@ -559,7 +563,7 @@ class DashboardTests(unittest.TestCase):
                 expect(editor.locator('[data-action="toggle"]')).to_have_text('暂停学习')
                 self.action(page, editor, owner, 'sync')
                 self.assertEqual(fixture.summaries[owner]['pending'], 0)
-                expect(editor.get_by_role('status')).to_contain_text('同步完成')
+                expect(editor.locator('.hp-msg[role="status"]')).to_contain_text('同步完成')
             for owner in PREFERENCES:
                 self.assertEqual(fixture.calls.count((owner, 'save')), 1)
 

@@ -46,8 +46,9 @@ const hsPanelCSS = `
 .hs-dsh-panel .hs-personal-count { font-size:13px; }
 .hs-dsh-panel .hs-personal-count::before { content:'Hindsight · '; }
 .hs-dsh-panel .dsh-row { display:flex; align-items:center; gap:8px 16px; flex-wrap:wrap; }
-.hs-dsh-panel .dsh-body { border-top:1px solid var(--dsh-line); margin:0 20px; padding:13px 0; }
-.hs-dsh-panel .dsh-metrics { column-gap:24px; margin-bottom:10px; }
+.hs-dsh-panel .dsh-body { border-top:1px solid var(--dsh-line); margin:0 20px; padding:16px 0; }
+.hs-dsh-panel .dsh-metrics { column-gap:24px; margin-bottom:16px; }
+.hs-dsh-panel .dsh-history { margin-top:13px;gap:10px;font-size:12px; }
 .hs-dsh-panel [data-metric] b { margin-left:3px; font-size:18px; font-weight:650; color:var(--foreground); }
 .hs-dsh-panel [data-metric] small { margin-left:5px; font-size:12px; }
 .hs-dsh-panel .dsh-state { color:var(--dsh-good); font-weight:600; margin-right:1px; }
@@ -72,12 +73,12 @@ function hsOverview({bank,select}) {
   const jsx = s.jsx;
   const date = hsDate;
   const last = data?.recent[0];
-  const state = !data ? '' : !data.enabled ? '已暂停' : last?.result === 'error' ? '最近一次失败' : '学习已开启';
+  const state = !data ? '' : !data.enabled ? '已暂停' : '学习已开启';
   const metric = (key,title,count,hint) => s.jsxs('span',{'data-metric':key,children:[title+' ',
     jsx('b',{className:key==='pending' && count ? 'dsh-wait' : undefined,children:count}),
     hint && jsx('small',{children:' · '+hint})]});
   const description = !data ? (data===undefined ? '正在读取本机状态…' : '本机状态暂不可用，请检查本地服务。') :
-    last ? '最近事件  '+date(last.at)+' · '+hsEventNames[last.event]+' · '+hsResultNames[last.result]+' · '+last.label : '暂无运行记录';
+    last ? '历史事件  '+date(last.at)+' · '+hsEventNames[last.event]+' · '+hsResultNames[last.result]+' · '+last.label : '暂无运行记录';
   return s.jsxs('section',{className:'hs-dsh-panel','aria-label':profile.title+'与运行状态','data-owner':profile.owner,children:[
     jsx('style',{children:hsPanelCSS}),
     hsPersonalCard(bank,select),
@@ -88,14 +89,13 @@ function hsOverview({bank,select}) {
         metric('pending','待同步',data.pending),
         jsx('a',{className:'dsh-help dsh-action','data-open-prefs':profile.owner,href:'/banks/'+bank.bank_id, onClick:()=>hsRemember(profile.owner),children:'管理偏好'})
       ]}),
-      s.jsxs('div',{className:'dsh-row',children:[
-        data && jsx('span',{className:'dsh-state','data-result':!data.enabled?'skipped':last?.result==='error'?'error':'ok',children:state}),
+      jsx(HsManualExtract,{React:t,owner:profile.owner,onRefresh:refresh,
+        onToggleHistory:()=>toggle(!expanded),historyExpanded:expanded}),
+      s.jsxs('div',{className:'dsh-row dsh-history','data-hs-history-summary':'',children:[
+        data && jsx('span',{className:'dsh-state','data-result':!data.enabled?'skipped':'ok',children:state}),
         jsx('span',{className:'dsh-last',role:'status',title:data?'汇总更新时间 '+date(data.updatedAt):undefined,children:description}),
-        jsx('button',{className:'dsh-action',type:'button',onClick:refresh,children:'刷新状态'}),
-        last && jsx('button',{className:'dsh-action',type:'button','aria-expanded':expanded,'aria-controls':'hs-dsh-log',
-          onClick:()=>toggle(!expanded),children:expanded?'收起记录':'运行记录'})
       ]}),
-      last && jsx('ol',{id:'hs-dsh-log',hidden:!expanded,className:'dsh-log','aria-label':'最近运行记录',
+      last && jsx('ol',{id:'hs-'+profile.owner+'-log',hidden:!expanded,className:'dsh-log','aria-label':'最近运行记录',
         children:data.recent.map((row,i) => s.jsxs('li',{children:[
           jsx('time',{dateTime:new Date(row.at).toISOString(),children:date(row.at)}),
           jsx('span',{children:hsEventNames[row.event]}),

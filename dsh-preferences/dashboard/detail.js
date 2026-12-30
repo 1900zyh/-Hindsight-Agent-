@@ -70,6 +70,7 @@ const hsDetailCSS = `
 .hs-preferences dialog input[type=checkbox] {width:16px;height:16px;margin-right:8px;vertical-align:-3px;accent-color:var(--hp-blue);}
 .hs-preferences .hp-box {padding:14px;background:var(--hp-soft);border-radius:10px;overflow-wrap:anywhere;margin:13px 0;}
 .hs-preferences .hp-buttons {display:flex;justify-content:flex-end;gap:9px;margin-top:24px;}
+.hs-preferences .hp-extraction {margin:0 0 20px;}
 `;
 
 const hsShapes = {
@@ -248,7 +249,6 @@ function HsPreferences({bankId,onNavigate}) {
           summary && h('span',{className:'hp-badge '+(summary.enabled?'':'hp-wait')},h('i',{className:'hp-dot'}),summary.enabled?'学习已开启':'已暂停')),
         h('p',{className:'hp-note',style:{marginTop:5}},'仅在 '+title+' 项目间共享。候选可手动确认，或在三个不同项目中重复出现后生效。')),
       h('div',{className:'hp-row'},
-        button('refresh',busy==='list'?'刷新中…':'刷新',()=>request({action:'list'}),'','refresh',!!busy),
         summary && button('toggle',summary.enabled?'暂停学习':'恢复学习',()=>request({action:'toggle',enabled:!summary.enabled}),'',summary.enabled?'pause':'play'),
         summary && button('sync',busy==='sync'?'同步中…':'立即同步',()=>request({action:'sync'}),'','sync'),
         summary && button('new','新增偏好',()=>edit('new'),'hp-main','add'))),
@@ -256,6 +256,8 @@ function HsPreferences({bankId,onNavigate}) {
       metric('check','green','已生效',active,summary.localOnly ? '其中 '+summary.localOnly+' 条仅本机使用' : '可在匹配的场景中应用'),
       metric('candidate','alt','候选',candidates,candidates ? '最高进度 '+Math.max(0,...summary.progress)+'/3 个项目' : '暂无待确认偏好'),
       metric('sync','blue','待同步',summary.pending,summary.pending?'含等待写入或撤下的更改':'没有排队中的更改')),
+    h('div',{className:'hp-extraction'},h(HsManualExtract,{React:s,owner,
+      onRefresh:()=>request({action:'list'}),onToggleHistory:()=>setTab(showLog?'all':'activity'),historyExpanded:showLog})),
     !draft && issue, notice && h('div',{className:'hp-msg',role:'status'},notice),
     !summary ? (!error && blank('正在读取本机偏好…','')) : h('div',{className:'hp-body'},
       h('div',{className:'hp-row hp-between hp-nav'},

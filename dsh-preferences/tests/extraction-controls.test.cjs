@@ -31,8 +31,10 @@ function fixture(owner='dsh') {
   const render=()=>{cursor=0;return api.HsManualExtract({React,owner})}
   render();effects.forEach(fn=>fn())
   const settle=async(index,status=state())=>{calls[index].resolve({csrf:'synthetic-csrf',summary:{extraction:status}});await Promise.resolve();await Promise.resolve()}
-  return {api,calls,render,settle,poll:()=>interval(),button:()=>render().children.find(n=>n.type==='button'),
-    select:()=>render().children.find(n=>n.type==='select'),status:()=>render().children.find(n=>n.type==='span').children[0]}
+  const walk=node=>node&&typeof node==='object'?[node,...(node.children||[]).flatMap(walk)]:[]
+  const text=node=>node==null?'':typeof node==='object'?(node.children||[]).map(text).join(' '):String(node)
+  return {api,calls,render,settle,poll:()=>interval(),button:()=>walk(render()).find(n=>Object.hasOwn(n.props||{},'data-start-extraction')),
+    select:()=>walk(render()).find(n=>n.type==='select'),status:()=>text(render())}
 }
 
 test('empty completion includes explicit feedback and request time',()=>{
@@ -55,7 +57,7 @@ test('click during background summary is sent and aborts only the summary',async
   await f.settle(1,state({defaultMode:'incremental'}))
   assert.match(f.status(),/正在提交/)
   await f.settle(2,state({mode:'full',scanned:90}))
-  assert.match(f.status(),/全量提取.*已检查 90/)
+  assert.match(f.status(),/全量提取.*已检查事实 90/)
 })
 test('double clicking sends only one extraction request',async()=>{
   const f=fixture();await f.settle(0)
