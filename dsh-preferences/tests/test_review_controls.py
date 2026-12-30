@@ -44,7 +44,9 @@ assert(!validBody({action:'review_retry',id:'bad'}));
         subprocess.run(['node','-'],input=script.encode(),capture_output=True,check=True)
 
     def test_existing_codex_helper_is_upgraded_without_losing_modes(self):
-        helper=(ROOT/'dashboard/manual_extract.js').read_text('utf8')
+        # Model an actual older installed control. The redesigned helper already
+        # includes HsReviewTasks and must not be combined with a legacy second copy.
+        helper="const hsExtractModes={full:'全量提取',incremental:'增量提取'};\nfunction HsManualExtract(){}\n"
         old='// Hindsight reviewed extraction tasks v1\nfunction HsReviewTasks(){}\n'
         data=(fix.base.MARKER+'\n'+helper+'\n'+old+'const hsEventNames = {};').encode()
         after=fix.render_client(data,fix.base.ASSETS[0])

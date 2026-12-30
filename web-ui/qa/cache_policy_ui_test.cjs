@@ -19,7 +19,7 @@ async function check(filename){
  function text(node){return typeof node==='string'?node:!node?'':(node.children||[]).flat(Infinity).map(text).join('');}
  function button(tree,label){const node=flatten(tree).find(n=>n.type==='button'&&text(n)===label);assert(node,label);return node;}
  async function flush(){await new Promise(resolve=>setImmediate(resolve));}
- render();states[0]=true;let tree=render();button(tree,'LLM 设置').props.onClick();tree=render();
+ render();states[0]=true;let tree=render();flatten(tree).find(n=>n.type==='button'&&n.props.className==='hs-llm-trigger').props.onClick();tree=render();
  // Resolve the ordinary initial summary using the existing reload button.
  button(tree,'重新加载').props.onClick();await flush();tree=render();
  let select=flatten(tree).find(n=>n.props['aria-label']==='当前模型缓存策略');assert(select);assert.equal(select.props.value,'auto');

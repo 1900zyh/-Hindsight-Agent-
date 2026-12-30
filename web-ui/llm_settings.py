@@ -24,6 +24,15 @@ def sha(data):
 def render_client(data):
     text = data.decode('utf8')
     component = '(0,o.jsx)(HsLlmSettings,{React:d,jsx:o}),'
+    prefix=''
+    if MARKER in text and text.startswith('(()=>{\n'):
+        prefix=text[len('(()=>{\n'):text.index(MARKER)]
+    if 'const hsSitePath=' in text and 'function HsWorkspaceNav(' not in text:
+        candidate=ROOT/'site_shell.js'
+        if not candidate.exists():candidate=ROOT.parent/'dashboard/site_shell.js'
+        helper=candidate.read_text('utf8')
+        if 'function HsWorkspaceNav(' not in helper:raise ValueError('Missing site navigation component')
+        prefix='// Hindsight site navigation v1\n'+helper+'\n// End Hindsight site navigation v1\n'+prefix
     if MARKER in text:
         start = text.find('/* Hindsight local script: ' + ASSET + ' */')
         if start < 0 or not text.endswith('\n})();\n') or text.count(component) != 2:
@@ -38,7 +47,7 @@ def render_client(data):
     helper = (ROOT / 'llm_settings.js').read_text('utf8')
     css = (ROOT / 'llm_settings.css').read_text('utf8')
     helper = 'const hsLlmCss = ' + json.dumps(css) + ';\n' + helper
-    output = ('(()=>{\n' + MARKER + '\n' + helper + ';\n' + text + '\n})();\n').encode()
+    output = ('(()=>{\n' + prefix + MARKER + '\n' + helper + ';\n' + text + '\n})();\n').encode()
     subprocess.run(['node', '--check', '-'], input=output, capture_output=True, check=True)
     return output
 
@@ -164,6 +173,7 @@ def plan(root, app_root, python):
         previous = local(root, rel).read_bytes() if local(root, rel).exists() else None
         if previous != content:
             changes[rel] = (previous, content)
+    if isinstance(state.get('site_design'),dict):state['site_design']['shell']=new.name
     state['llm_settings'] = {'version': 1}
     report = (json.dumps(state, ensure_ascii=False, indent=2)+'\n').encode()
     if report != before:
