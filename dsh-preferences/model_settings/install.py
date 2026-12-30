@@ -25,10 +25,16 @@ def sha(data):
 def render_client(data):
     text = data.decode('utf8')
     component = '(0,o.jsx)(HsLlmSettings,{React:d,jsx:o}),'
+    prefix = '(()=>{\n'
     if MARKER in text:
         start = text.find('/* Hindsight local script: ' + ASSET + ' */')
-        if start < 0 or not text.endswith('\n})();\n') or text.count(component) != 2:
+        marker = text.find(MARKER)
+        if (not text.startswith(prefix) or start < marker or text.count(MARKER) != 1
+                or not text.endswith('\n})();\n') or text.count(component) != 2):
             raise ValueError('Unsupported installed model controls')
+        # Independent helpers share this closure with the compiled client.
+        # Replace only the model helper and preserve the preceding declarations.
+        prefix = text[:marker]
         text = text[start:-len('\n})();\n')].replace(component, '')
     anchor = 'children:[(0,o.jsxs)("a",{href:"https://github.com/1900zyh/-Hindsight-Agent-"'
     anchor2 = 'children:[(0,o.jsx)("div",{className:"flex-1"}),(0,o.jsxs)("a",{href:"https://github.com/1900zyh/-Hindsight-Agent-"'
@@ -39,7 +45,7 @@ def render_client(data):
     helper = (ROOT / 'llm_settings.js').read_text('utf8')
     css = (ROOT / 'llm_settings.css').read_text('utf8')
     helper = 'const hsLlmCss = ' + json.dumps(css) + ';\n' + helper
-    output = ('(()=>{\n' + MARKER + '\n' + helper + ';\n' + text + '\n})();\n').encode()
+    output = (prefix + MARKER + '\n' + helper + ';\n' + text + '\n})();\n').encode()
     subprocess.run(['node', '--check', '-'], input=output, capture_output=True, check=True)
     return output
 
