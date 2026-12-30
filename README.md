@@ -12,6 +12,7 @@ Hindsight Agent 为 Windows 用户提供启动脚本、桌面管理器、网页�
 | --- | --- |
 | [codex](codex/使用说明.md) | 按项目召回记忆、生成回合摘要、恢复中断和补交未送达的摘要。包含 MCP 接口及离线测试。 |
 | [personal_prefs](personal_prefs/) | 可选的 Codex 跨项目偏好管理器。识别交付习惯，在本机保存候选并将生效项同步至专用库。 |
+| [dsh-preferences](dsh-preferences/README.md) | DSH 独立偏好插件、安装器、网页接口与测试。数据和模型绑定与 Codex 隔离。 |
 | [manager](manager/) | Windows x64 桌面管理器的 C#、WPF 界面、图标和构建脚本。 |
 | [web-ui](web-ui/) | 项目分组、导航、主题样式和界面测试。 |
 | 根目录 | 负责启动和停止本地 API 与网页控制台的 Python 和 PowerShell 脚本。 |
@@ -29,6 +30,11 @@ py -3.11 -m venv .venv
 这些测试使用模拟服务和临时目录，无需启动 Hindsight 或提供模型密钥。
 
 ## 在本机运行
+
+DSH 的独立插件源码集中保存在本仓库的 dsh-preferences 目录。
+安装与测试请先进入该目录，再按目录内 README 执行。
+它包含引用修复、场景斜杠校验、任务独立退避、有限重试及两种智能体的单条重试入口。
+现有联合控制台可按其中的 dashboard/review_tasks.py 说明更新提取与重试控件。
 
 1. 在根目录的 `.venv` 中准备 Hindsight API 1.4.1 运行环境，包括 `hindsight-api-slim`、`uvicorn` 和 `pg0-embedded`。根据所选模型服务和数据库配置在本机创建 `.env`。启动脚本按行读取 `KEY=VALUE`。
 2. 安装 Node.js 和 npm，在 `web-ui` 目录运行 `npm install`。`run_ui.py` 使用离线模式启动控制台，需要先安装指定版本的依赖。

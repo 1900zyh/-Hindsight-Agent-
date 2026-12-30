@@ -1,0 +1,6 @@
+{
+  "dshHome": "~/.dsh",
+  "apiPort": 8888,
+  "modelDir": null,
+  "shortcut": true
+}
