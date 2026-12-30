@@ -41,12 +41,19 @@ try{
         $dialog=Wait-SyntheticWindow $app.Id 'Hindsight - 退出选项'
         Invoke-SyntheticButton $dialog 'StopServices'
         if($fail){
-            $manager=Wait-SyntheticWindow $app.Id 'Hindsight - 服务管理'
+            for($attempt=0;$attempt -lt 100;$attempt++){
+                $noticeCondition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty,'NoticeText')
+                $notice=$window.FindFirst([Windows.Automation.TreeScope]::Descendants,$noticeCondition)
+                if($notice -and $notice.Current.Name -eq '合成停止失败，后台保持运行。'){break}
+                Start-Sleep -Milliseconds 100
+            }
+            if(-not $notice -or $notice.Current.Name -ne '合成停止失败，后台保持运行。'){throw '停止失败未在主窗口显示原因。'}
+            if(Get-SyntheticWindow $app.Id 'Hindsight - 服务管理'){throw '停止失败时打开了旧服务管理窗口。'}
             if($app.HasExited){throw '合成停止失败后主程序退出。'}
             if(-not (Test-Path -LiteralPath $stopFile)){throw '未调用合成停止函数。'}
-            Write-Output 'PASS stop failure keeps desktop open and shows service recovery'
+            Write-Output 'PASS stop failure stays in main window with recovery controls'
             Remove-Item -LiteralPath $failureFlag
-            Invoke-SyntheticButton $manager 'StopExit'
+            ($window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)).Close()
             $dialog=Wait-SyntheticWindow $app.Id 'Hindsight - 退出选项'
             Invoke-SyntheticButton $dialog 'StopServices'
         }
@@ -56,11 +63,43 @@ try{
         Write-Output ('PASS stop-service choice follows App.cs termination flow, recovery='+$fail)
         $app=$null
     }
+    $offlineFlag=Join-Path $folder 'qa-service-offline.flag'
+    $startFailureFlag=Join-Path $folder 'qa-start-failure.flag'
+    Set-Content -LiteralPath $offlineFlag -Value 'synthetic'
+    Set-Content -LiteralPath $startFailureFlag -Value 'synthetic'
+    $app=Start-Process -FilePath $Executable -WorkingDirectory $folder -WindowStyle Hidden -PassThru
+    $window=Wait-SyntheticWindow $app.Id 'Hindsight - 工作空间'
+    for($attempt=0;$attempt -lt 100;$attempt++){
+        $noticeCondition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty,'NoticeText')
+        $notice=$window.FindFirst([Windows.Automation.TreeScope]::Descendants,$noticeCondition)
+        if($notice -and $notice.Current.Name -eq '合成启动失败，请重试。'){break}
+        Start-Sleep -Milliseconds 100
+    }
+    if(-not $notice -or $notice.Current.Name -ne '合成启动失败，请重试。'){throw '合成启动失败未在主窗口显示原因。'}
+    if(Get-SyntheticWindow $app.Id 'Hindsight - 服务管理'){throw '合成启动失败打开了旧服务管理窗口。'}
+    Write-Output 'PASS startup failure is handled entirely in main window'
+    Remove-Item -LiteralPath $startFailureFlag
+    Invoke-SyntheticButton $window 'Retry'
+    for($attempt=0;$attempt -lt 100;$attempt++){
+        $logCondition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty,'hs-desktop-logs')
+        $logButton=$window.FindFirst([Windows.Automation.TreeScope]::Descendants,$logCondition)
+        if($logButton){break}
+        Start-Sleep -Milliseconds 150
+    }
+    if(-not $logButton){throw '合成启动失败后重试未恢复工作空间。'}
+    Write-Output 'PASS main retry recovers synthetic startup without opening extra window'
+    ($window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)).Close()
+    $dialog=Wait-SyntheticWindow $app.Id 'Hindsight - 退出选项'
+    Invoke-SyntheticButton $dialog 'CloseWindow'
+    if(-not $app.WaitForExit(12000) -or $app.ExitCode -ne 0){throw '合成重试后关闭失败。'}
+    $app=$null
     $after=@(Get-NetTCPConnection -State Listen -LocalPort 8888,9999 | Select-Object LocalPort,OwningProcess | Sort-Object LocalPort) | ConvertTo-Json -Compress
     if($before -ne $after){throw '真实服务进程发生变化。'}
     Write-Output 'PASS simulated stop acceptance leaves real services unchanged'
 }finally{
-    if(Test-Path -LiteralPath $failureFlag){Remove-Item -LiteralPath $failureFlag}
+    foreach($name in @('qa-stop-failure.flag','qa-start-failure.flag','qa-service-offline.flag')){
+        $path=Join-Path $folder $name;if(Test-Path -LiteralPath $path){Remove-Item -LiteralPath $path}
+    }
     if($app -and -not $app.HasExited){
         $dialog=Get-SyntheticWindow $app.Id 'Hindsight - 退出选项'
         if(-not $dialog){$window=Get-SyntheticWindow $app.Id 'Hindsight - 工作空间';if($window){($window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)).Close();$dialog=Wait-SyntheticWindow $app.Id 'Hindsight - 退出选项'}}

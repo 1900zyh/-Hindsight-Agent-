@@ -23,7 +23,7 @@
     </Style>
   </Window.Resources>
   <Grid>
-    <Grid.RowDefinitions><RowDefinition Name="ToolbarRow" Height="46"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+    <Grid.RowDefinitions><RowDefinition Name="ToolbarRow" Height="46"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
     <Border Name="FallbackToolbar" BorderBrush="#DDE5F0" BorderThickness="0,0,0,1" Background="#FFFFFF">
       <DockPanel Margin="12,0" LastChildFill="False">
         <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
@@ -37,11 +37,19 @@
         <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
           <Ellipse Name="ServiceDot" Width="6" Height="6" Fill="#64748B" Margin="0,0,7,0"/>
           <TextBlock Name="DesktopStatus" Text="正在检测本机服务" Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,12,0"/>
-          <Button Name="Services" Content="服务管理" Background="#EFF6FF" BorderBrush="#DBEAFE" Foreground="#1D4ED8"/>
+          <Button Name="OpenLogs" Content="查看日志" Background="#EFF6FF" BorderBrush="#DBEAFE" Foreground="#1D4ED8"/>
         </StackPanel>
       </DockPanel>
     </Border>
-    <Grid Grid.Row="1">
+    <Border Name="NoticeBanner" Grid.Row="1" Visibility="Collapsed" Background="#FFF6E8" BorderBrush="#EFDBC0" BorderThickness="0,0,0,1" Padding="18,10">
+      <DockPanel LastChildFill="True">
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="12,0,0,0">
+          <Button Name="NoticeRetry" Content="重试"/><Button Name="NoticeLogs" Content="查看日志"/>
+        </StackPanel>
+        <TextBlock Name="NoticeText" TextWrapping="Wrap" Foreground="#945318" VerticalAlignment="Center"/>
+      </DockPanel>
+    </Border>
+    <Grid Grid.Row="2">
       <Grid Name="BrowserHost" Visibility="Collapsed"/>
       <Border Name="DesktopMessage" Background="#F5F7FB">
         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="520" Margin="30">
@@ -52,7 +60,7 @@
           <TextBlock Name="MessageText" Text="正在连接本机管理后台，请稍候。" Foreground="#64748B" TextAlignment="Center" TextWrapping="Wrap" Margin="0,12,0,22" LineHeight="23"/>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
             <Button Name="Retry" Content="重新连接" Height="34" Padding="18,0" Background="#2563EB" BorderBrush="#2563EB" Foreground="White"/>
-            <Button Name="MessageServices" Content="服务管理" Height="34"/>
+            <Button Name="MessageLogs" Content="查看日志" Height="34"/>
             <Button Name="RuntimeHelp" Content="获取运行时" Height="34" Visibility="Collapsed"/>
           </StackPanel>
           <TextBlock Text="点击窗口关闭按钮，可选择保留后台或停止服务。" Foreground="#8391A6" TextAlignment="Center" Margin="0,22,0,0" FontSize="11"/>

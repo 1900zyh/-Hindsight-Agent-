@@ -21,11 +21,12 @@ namespace HindsightDesktop
         internal readonly Window Window;
         private readonly Uri home;
         private readonly string profile;
-        private readonly Action requestServices, requestRetry;
+        private readonly Action requestLogs, requestRetry;
         private readonly Action<Exception> log;
         private readonly DispatcherTimer navigationTimer = new DispatcherTimer();
         private WebView2 browser;
-        private bool closed, initializing, serviceReady, navigating;
+        private bool closed, initializing, serviceReady, navigating, serviceStarting, serviceStopping;
+        private string notice="",serviceLabel="正在检测";
         private ulong navigationId;
         internal event Action<CoreWebView2> BrowserInitialized;
         internal CoreWebView2 Core { get { return browser == null ? null : browser.CoreWebView2; } }
@@ -33,11 +34,11 @@ namespace HindsightDesktop
         internal bool HeaderMerged { get; private set; }
         private T Get<T>(string name) where T : class { return (T)Window.FindName(name); }
 
-        internal DesktopWindow(Uri home, string profile, Action services, Action retry, Action<Exception> log)
+        internal DesktopWindow(Uri home, string profile, Action openLogs, Action retry, Action<Exception> log)
         {
             if (home == null || home.Scheme != Uri.UriSchemeHttp || !home.IsLoopback || !String.IsNullOrEmpty(home.UserInfo))
                 throw new ArgumentException("工作空间必须使用本机管理后台地址。");
-            this.home = home; this.profile = profile; requestServices = services; requestRetry = retry; this.log = log;
+            this.home = home; this.profile = profile; requestLogs = openLogs; requestRetry = retry; this.log = log;
             var assembly = Assembly.GetExecutingAssembly();
             using (var data = assembly.GetManifestResourceStream("Desktop.xaml")) Window = (Window)XamlReader.Load(data);
             using (var icon = assembly.GetManifestResourceStream("Hindsight.ico"))
@@ -46,8 +47,10 @@ namespace HindsightDesktop
                 Window.Icon = decoder.Frames[decoder.Frames.Count - 1]; Get<Image>("DesktopLogo").Source = Window.Icon;
             }
             ViewState = "services";
-            Get<Button>("Services").Click += delegate { requestServices(); };
-            Get<Button>("MessageServices").Click += delegate { requestServices(); };
+            Get<Button>("OpenLogs").Click += delegate { requestLogs(); };
+            Get<Button>("MessageLogs").Click += delegate { requestLogs(); };
+            Get<Button>("NoticeLogs").Click += delegate { requestLogs(); };
+            Get<Button>("NoticeRetry").Click += delegate { Retry(); };
             Get<Button>("Retry").Click += delegate { Retry(); };
             Get<Button>("Reload").Click += delegate { Retry(); };
             Get<Button>("Home").Click += delegate { if (Core != null && serviceReady) Navigate(home.AbsoluteUri); };
@@ -61,7 +64,7 @@ namespace HindsightDesktop
             navigationTimer.Tick += delegate {
                 navigationTimer.Stop(); navigating = false;
                 if (Core != null) Core.Stop();
-                Message("timeout", "连接时间较长", "本机页面暂未完成加载。可以重新连接，或在服务管理中检查状态。", false);
+                Message("timeout", "连接时间较长", "本机页面暂未完成加载。可以重新连接，或查看日志检查原因。", false);
             };
             Window.Closed += delegate {
                 closed = true; navigationTimer.Stop();
@@ -76,23 +79,37 @@ namespace HindsightDesktop
             Window.Activate();
         }
 
-        internal void SetServices(bool ready, bool starting)
+        internal void SetServices(bool ready, bool starting, bool stopping=false, string label=null)
         {
-            serviceReady = ready;
-            Get<TextBlock>("DesktopStatus").Text = ready ? "本机服务运行中" : starting ? "本机服务启动中" : "本机服务未就绪";
+            if (closed) return;
+            serviceReady = ready;serviceStarting=starting;serviceStopping=stopping;
+            serviceLabel=label??(stopping?"正在停止":ready?"运行中":starting?"启动中":"未就绪");
+            Get<TextBlock>("DesktopStatus").Text = "本机服务"+serviceLabel;
             Get<System.Windows.Shapes.Ellipse>("ServiceDot").Fill = new SolidColorBrush(ready ? Color.FromRgb(19,116,83) : Color.FromRgb(148,83,24));
+            Get<Button>("Retry").IsEnabled=Get<Button>("NoticeRetry").IsEnabled=Get<Button>("Reload").IsEnabled=!starting&&!stopping;
+            PublishState();
+            if(stopping){Message("stopping","正在停止本机服务","正在等待服务退出，完成后会关闭工作空间。",false);return;}
             if (ready)
             {
                 if (Core == null) InitializeBrowser();
-                else if (ViewState == "services") Navigate(home.AbsoluteUri);
+                else if (ViewState == "services" || ViewState == "stopping")
+                    Navigate(DesktopPolicy.IsLocal(home,Core.Source)?Core.Source:home.AbsoluteUri);
             }
             else Message("services", starting ? "正在启动本机服务" : "本机服务尚未就绪",
-                "可以在服务管理中检查启动状态。关闭此窗口不会停止正在运行的服务。", false);
+                String.IsNullOrEmpty(notice)?"点击重新连接可检测并启动缺失的本机服务。可通过查看日志排查原因。":notice, false);
+        }
+
+        internal void SetNotice(string value)
+        {
+            if(closed)return;notice=value??"";
+            Get<TextBlock>("NoticeText").Text=notice;
+            Get<Border>("NoticeBanner").Visibility=String.IsNullOrEmpty(notice)?Visibility.Collapsed:Visibility.Visible;
         }
 
         internal void Retry()
         {
-            if (closed || initializing) return;
+            if (closed || initializing || serviceStarting || serviceStopping) return;
+            SetNotice("");
             if (!serviceReady) { requestRetry(); return; }
             if (Core == null) InitializeBrowser();
             else if (DesktopPolicy.IsLocal(home, Core.Source)) Core.Reload();
@@ -134,7 +151,7 @@ namespace HindsightDesktop
                         case "back": if (core.CanGoBack) core.GoBack(); break;
                         case "forward": if (core.CanGoForward) core.GoForward(); break;
                         case "reload": Retry(); break;
-                        case "services": requestServices(); break;
+                        case "logs": requestLogs(); break;
                         case "header-ready": SetHeaderMerged(true); UpdateHistory(); break;
                         case "header-missing": SetHeaderMerged(false); break;
                     }
@@ -191,7 +208,13 @@ namespace HindsightDesktop
             if (closed) return;
             Get<Button>("Back").IsEnabled = Core != null && Core.CanGoBack;
             Get<Button>("Forward").IsEnabled = Core != null && Core.CanGoForward;
-            if (Core!=null && HeaderMerged) Core.PostWebMessageAsJson("{\"type\":\"hs-desktop-history\",\"back\":"+(Core.CanGoBack?"true":"false")+",\"forward\":"+(Core.CanGoForward?"true":"false")+"}");
+            PublishState();
+        }
+        private void PublishState()
+        {
+            if(closed||Core==null||!HeaderMerged)return;
+            Core.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new {type="hs-desktop-history",back=Core.CanGoBack,forward=Core.CanGoForward,
+                label=serviceLabel,running=serviceReady&&!serviceStopping}));
         }
         private static Stream assemblyResource(string name) { return Assembly.GetExecutingAssembly().GetManifestResourceStream(name); }
         private void SetHeaderMerged(bool value)

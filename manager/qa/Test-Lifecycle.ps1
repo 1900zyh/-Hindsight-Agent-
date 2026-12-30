@@ -34,8 +34,8 @@ function Invoke-HindsightButton($Window, [string] $AutomationId) {
     $pattern = $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
     $pattern.Invoke()
 }
-function Get-HindsightMergedServiceButton($Window) {
-    $condition = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty,'hs-desktop-services')
+function Get-HindsightLogButton($Window) {
+    $condition = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty,'hs-desktop-logs')
     return $Window.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
 }
 $active = @(Get-Process Hindsight -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Executable })
@@ -48,7 +48,7 @@ try {
     $window = Wait-HindsightWindow $app.Id 'Hindsight - 工作空间'
     Write-Output 'PASS desktop entry opens independent workspace window'
     for ($attempt=0; $attempt -lt 100; $attempt++) {
-        $serviceButton = Get-HindsightMergedServiceButton $window
+        $serviceButton = Get-HindsightLogButton $window
         if ($serviceButton) { break }
         Start-Sleep -Milliseconds 150
     }
@@ -59,26 +59,20 @@ try {
     $active = @(Get-Process Hindsight -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Executable })
     if ($active.Count -ne 1 -or $active[0].Id -ne $app.Id) { throw '重复启动没有复用原窗口。' }
     Write-Output 'PASS repeated launch reuses original desktop process'
-    Invoke-HindsightButton $window 'hs-desktop-services'
-    $manager = Wait-HindsightWindow $app.Id 'Hindsight - 服务管理'
-    Invoke-HindsightButton $manager 'CloseOnly'
-    Start-Sleep -Milliseconds 200
-    if ($app.HasExited) { throw '关闭服务管理窗口导致工作空间退出。' }
-    Write-Output 'PASS closing service manager preserves workspace'
+    if(Get-HindsightWindow $app.Id 'Hindsight - 服务管理'){throw '出现了已移除的服务管理窗口。'}
+    Write-Output 'PASS application has no separate service manager window'
     $closePattern = $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
     $closePattern.Close()
     $dialog = Wait-HindsightWindow $app.Id 'Hindsight - 退出选项'
     Invoke-HindsightButton $dialog 'CancelClose'
     if ($app.HasExited) { throw '取消退出后桌面进程退出。' }
     Write-Output 'PASS clicking X opens exit choices and cancel preserves desktop'
-    Invoke-HindsightButton $window 'hs-desktop-services'
-    $manager = Wait-HindsightWindow $app.Id 'Hindsight - 服务管理'
     $closePattern = $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
     $closePattern.Close()
     $dialog = Wait-HindsightWindow $app.Id 'Hindsight - 退出选项'
     Invoke-HindsightButton $dialog 'CloseWindow'
     if (-not $app.WaitForExit(12000) -or $app.ExitCode -ne 0) { throw '关闭工作空间后桌面进程未正常退出。' }
-    Write-Output 'PASS close-only choice exits desktop with service manager open'
+    Write-Output 'PASS close-only choice exits single desktop window'
     if ((Get-HindsightServiceSnapshot) -ne $before) { throw '后台服务进程与验收前不符。' }
     Write-Output 'PASS existing API and web service processes remain unchanged'
     $newBrowsers = @(Get-Process chrome,msedge,firefox -ErrorAction SilentlyContinue | Where-Object { $_.Id -notin $browserProcesses })

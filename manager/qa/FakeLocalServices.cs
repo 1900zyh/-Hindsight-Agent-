@@ -14,9 +14,15 @@ namespace HindsightDesktop
         internal static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
         internal static readonly string Dashboard="http://"+Loopback+WebPort+"/dashboard";
         internal static string FileAt(string path) {return Path.Combine(Root,path);}
-        internal static bool Ready(bool web) {return true;}
+        internal static bool Ready(bool web) {return !File.Exists(FileAt("qa-service-offline.flag"));}
         internal static bool StartInProgress() {return false;}
-        internal static Process Start(bool api,bool web) {throw new ServiceError("合成宿主不会启动服务。");}
+        internal static Process Start(bool api,bool web)
+        {
+            File.AppendAllText(FileAt("qa-synthetic-start.txt"),"simulated-start"+Environment.NewLine);
+            if(File.Exists(FileAt("qa-start-failure.flag")))throw new ServiceError("合成启动失败，请重试。");
+            string offline=FileAt("qa-service-offline.flag");if(File.Exists(offline))File.Delete(offline);
+            return null;
+        }
         internal static void Stop(bool verifyOnly)
         {
             File.AppendAllText(FileAt("qa-synthetic-stop.txt"),"simulated-stop"+Environment.NewLine);

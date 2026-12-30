@@ -47,7 +47,7 @@ try {
         ForEach-Object { '/reference:' + (Join-Path $fx $_) }
     $references += '/reference:' + (Join-Path $OutputDirectory 'Microsoft.Web.WebView2.Core.dll')
     $references += '/reference:' + (Join-Path $OutputDirectory 'Microsoft.Web.WebView2.Wpf.dll')
-    $assets = '/win32icon:Hindsight.ico','/win32manifest:app.manifest','/resource:Main.xaml,Main.xaml','/resource:Desktop.xaml,Desktop.xaml','/resource:Hindsight.ico,Hindsight.ico','/resource:DesktopHeader.js,DesktopHeader.js'
+    $assets = '/win32icon:Hindsight.ico','/win32manifest:app.manifest','/resource:Desktop.xaml,Desktop.xaml','/resource:Hindsight.ico,Hindsight.ico','/resource:DesktopHeader.js,DesktopHeader.js'
     $output = Join-Path $OutputDirectory 'Hindsight.exe'
     & (Join-Path $fx 'csc.exe') /nologo /target:winexe /platform:x64 /langversion:5 /codepage:65001 /utf8output /optimize+ /warn:4 @references @assets "/out:$output" App.cs LocalServices.cs DesktopWindow.cs DesktopPolicy.cs DesktopCloseFlow.cs DesktopCloseDialog.cs
     if ($LASTEXITCODE -ne 0) { throw 'Hindsight 桌面程序构建失败。' }

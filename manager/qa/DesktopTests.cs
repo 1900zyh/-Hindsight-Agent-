@@ -47,8 +47,8 @@ namespace HindsightDesktop
             DesktopWindow desktop = null;
             try
             {
-                int services = 0, retries = 0; var errors = new List<Exception>(); var blocked = new List<string>();
-                desktop = new DesktopWindow(home,profile,delegate { ++services; },delegate { ++retries; },errors.Add);
+                int logs = 0, retries = 0; var errors = new List<Exception>(); var blocked = new List<string>();
+                desktop = new DesktopWindow(home,profile,delegate { ++logs; },delegate { ++retries; },errors.Add);
                 desktop.Window.Title = "Hindsight - 桌面验收";
                 desktop.BrowserInitialized += delegate(CoreWebView2 core) {
                     core.AddWebResourceRequestedFilter("*",CoreWebView2WebResourceContext.All);
@@ -96,27 +96,31 @@ namespace HindsightDesktop
                         Check(!DesktopPolicy.IsExternal("http://localhost:12345/"),"other loopback service refused");
                         Check(DesktopPolicy.IsExternal("https://github.com/"),"user-selected external HTTPS supported");
                         Check(desktop.ViewState == "services","Chinese loading view available before runtime initialization");
-                        Click(desktop,"Services"); Check(services == 1,"service manager action connected");
+                        Click(desktop,"OpenLogs"); Check(logs == 1,"main window log action connected");
+                        Check(desktop.Window.FindName("Services")==null&&desktop.Window.FindName("MessageServices")==null,"separate service management entries are removed");
+                        Check(System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml")==null,"legacy service window is absent from executable resources");
                         Click(desktop,"Retry"); Check(retries == 1,"retry requests service check while offline");
                         desktop.SetServices(true,false);
                         await Until(delegate { return desktop.ViewState == "ready"; },"initial navigation");
                         Check(true,"native WebView2 initialized and local page rendered");
                         Check(!desktop.Core.Settings.AreHostObjectsAllowed,"native host objects stay disabled");
                         Check(DesktopPolicy.Command(home,home.AbsoluteUri,home.AbsoluteUri,"hs-desktop:stop")==null,"web messages cannot request service termination");
-                        Check(DesktopPolicy.Command(home,"https://example.com/",home.AbsoluteUri,"hs-desktop:services")==null,"external message source refused");
-                        Check(DesktopPolicy.Command(home,home.AbsoluteUri,"https://example.com/","hs-desktop:services")==null,"nonlocal top document refuses message");
-                        Check(DesktopPolicy.Command(home,home.AbsoluteUri,home.AbsoluteUri,"hs-desktop:services")=="services","local message may only open service manager");
+                        Check(DesktopPolicy.Command(home,"https://example.com/",home.AbsoluteUri,"hs-desktop:logs")==null,"external message source refused");
+                        Check(DesktopPolicy.Command(home,home.AbsoluteUri,"https://example.com/","hs-desktop:logs")==null,"nonlocal top document refuses message");
+                        Check(DesktopPolicy.Command(home,home.AbsoluteUri,home.AbsoluteUri,"hs-desktop:logs")=="logs","local message may only open logs");
+                        Check(DesktopPolicy.Command(home,home.AbsoluteUri,home.AbsoluteUri,"hs-desktop:services")==null,"removed service manager command is refused");
                         if (live)
                         {
                             await ScriptUntil(desktop,"document.documentElement.dataset.hsSiteUi==='1' && document.querySelectorAll('.hs-extraction input[type=radio]').length===2","live home loads blue extraction controls");
                             await ScriptUntil(desktop,"getComputedStyle(document.querySelector('.hs-workspace-nav a[aria-current=page]')).backgroundColor==='rgb(38, 63, 99)'","live sidebar uses blue selection");
                             await Until(delegate{return desktop.HeaderMerged;},"desktop header merge");
                             Check(((RowDefinition)desktop.Window.FindName("ToolbarRow")).Height.Value==0,"duplicate native toolbar is collapsed");
-                            await ScriptUntil(desktop,"document.querySelectorAll('[data-hs-desktop-header]').length===1&&document.querySelectorAll('.hs-desktop-navigation').length===1&&document.querySelectorAll('.hs-desktop-service').length===1","desktop actions merge into one page header");
-                            await desktop.Core.ExecuteScriptAsync("chrome.webview.postMessage('hs-desktop:services')");
-                            await Until(delegate{return services==2;},"merged service action");Check(true,"merged service action opens native service manager");
+                            await ScriptUntil(desktop,"document.querySelectorAll('[data-hs-desktop-header]').length===1&&document.querySelectorAll('.hs-desktop-navigation').length===1&&document.querySelectorAll('.hs-desktop-logs').length===1","desktop actions merge into one page header");
+                            await ScriptUntil(desktop,"document.querySelector('#hs-desktop-status')?.textContent==='运行中'&&!document.querySelector('#hs-desktop-services')","live service status and logs replace management button");
+                            await desktop.Core.ExecuteScriptAsync("chrome.webview.postMessage('hs-desktop:logs')");
+                            await Until(delegate{return logs==2;},"merged log action");Check(true,"merged log action opens log folder callback");
                             await desktop.Core.ExecuteScriptAsync("chrome.webview.postMessage('hs-desktop:stop');chrome.webview.postMessage({action:'services'})");
-                            await Task.Delay(100);Check(services==2,"unknown and object messages have no native effect");
+                            await Task.Delay(100);Check(logs==2,"unknown and object messages have no native effect");
                             foreach(int width in new[]{1000,1100,1360})
                             {
                                 desktop.Window.Width=width;await Task.Delay(160);
@@ -125,9 +129,9 @@ namespace HindsightDesktop
                             await desktop.Core.ExecuteScriptAsync("document.querySelector('.hs-workspace-nav a[href=\"/knowledge-banks\"]').click()");
                             await ScriptUntil(desktop,"document.querySelector('h1')?.textContent==='文档库'&&document.querySelectorAll('.hs-desktop-navigation').length===1","client-side navigation keeps one merged toolbar");
                             await desktop.Core.ExecuteScriptAsync("document.querySelector('.hs-workspace-nav a[href=\"/dashboard\"]').click()");
-                            await ScriptUntil(desktop,"document.querySelector('h1')?.textContent==='记忆库'&&document.querySelectorAll('.hs-desktop-service').length===1","client-side return does not duplicate desktop controls");
+                            await ScriptUntil(desktop,"document.querySelector('h1')?.textContent==='记忆库'&&document.querySelectorAll('.hs-desktop-logs').length===1","client-side return does not duplicate desktop controls");
                             await desktop.Core.ExecuteScriptAsync("document.documentElement.classList.add('dark')");
-                            await ScriptUntil(desktop,"getComputedStyle(document.querySelector('.hs-desktop-service')).color!=='rgb(0, 0, 0)'&&document.querySelectorAll('.hs-desktop-navigation').length===1","merged toolbar supports dark theme");
+                            await ScriptUntil(desktop,"getComputedStyle(document.querySelector('.hs-desktop-logs')).color!=='rgb(0, 0, 0)'&&document.querySelectorAll('.hs-desktop-navigation').length===1","merged toolbar supports dark theme");
                             await desktop.Core.ExecuteScriptAsync("document.documentElement.classList.remove('dark')");
                             foreach (string path in new [] { "/knowledge-banks","/banks/personal-preferences","/banks/personal-preferences-dsh" })
                             {
@@ -145,6 +149,22 @@ namespace HindsightDesktop
                         {
                             Check(!desktop.HeaderMerged,"unrecognized page retains fallback native toolbar");
                             await CloseFlowTests.Run(desktop.Window,Check);
+                            desktop.SetNotice("合成服务失败，可在此重试。");
+                            Check(((Border)desktop.Window.FindName("NoticeBanner")).Visibility==Visibility.Visible&&
+                                ((TextBlock)desktop.Window.FindName("NoticeText")).Text=="合成服务失败，可在此重试。","service failure appears in main window banner");
+                            Click(desktop,"NoticeLogs");Check(logs==2,"main error banner retains log action");
+                            Click(desktop,"NoticeRetry");await Task.Delay(200);await Until(delegate{return desktop.ViewState=="ready";},"main banner retry");
+                            Check(((Border)desktop.Window.FindName("NoticeBanner")).Visibility==Visibility.Collapsed,"retry clears main error banner and reconnects");
+                            desktop.SetServices(false,true);
+                            Check(!((Button)desktop.Window.FindName("Retry")).IsEnabled,"startup state prevents duplicate retry");
+                            desktop.SetNotice("合成启动失败，请重试。");desktop.SetServices(false,false);
+                            Check(((TextBlock)desktop.Window.FindName("MessageText")).Text=="合成启动失败，请重试。","startup failure reason remains in main recovery view");
+                            Click(desktop,"Retry");Check(retries==2,"offline main retry requests a service check");
+                            desktop.SetServices(true,false);await Until(delegate{return desktop.ViewState=="ready";},"restart after synthetic startup failure");
+                            desktop.SetServices(true,false,true);
+                            Check(desktop.ViewState=="stopping"&&!((Button)desktop.Window.FindName("Retry")).IsEnabled,"stopping state stays in main window and prevents retry");
+                            desktop.SetServices(true,false);await Until(delegate{return desktop.ViewState=="ready";},"recover after synthetic stop failure");
+                            Check(true,"failed stop can restore existing main page");
                             await ScriptUntil(desktop,"document.querySelector('h1').textContent==='合成工作空间'","synthetic Chinese document rendered");
                             await desktop.Core.ExecuteScriptAsync("document.querySelector('a').click()");
                             await Until(delegate { return desktop.Core.Source.EndsWith("/knowledge-banks") && desktop.ViewState == "ready"; },"internal link");

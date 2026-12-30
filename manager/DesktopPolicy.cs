@@ -12,7 +12,7 @@ namespace HindsightDesktop
                 case "hs-desktop:back": return "back";
                 case "hs-desktop:forward": return "forward";
                 case "hs-desktop:reload": return "reload";
-                case "hs-desktop:services": return "services";
+                case "hs-desktop:logs": return "logs";
                 case "hs-desktop:header-ready": return "header-ready";
                 case "hs-desktop:header-missing": return "header-missing";
                 default: return null;
