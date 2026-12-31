@@ -18,17 +18,17 @@ _NOT_CURRENT = re.compile(r'分支|环境|项目|其他|另一|别的|跨库|切
                           r'生产|线上|正式|测试|预发布|演示|训练|上周|去年|上月|[0-9]月|之前|后来|从前|过去|指定|'
                           r'不想|不问|不按|改用|更换|同意|帮我做|重启|写入|保密|别记|不记|'
                           r'明年|明晚|下个|下月|后天|将要|将来|从未|并非|不是|改查|切换成')
-_NAME_REQUEST = re.compile(r'方案(?:名称?|叫(?:什么|啥))|(?:只|仅)(?:答|写|报|需|要|给|抄|填)(?:名字|名称)')
+_NAME_REQUEST = re.compile(r'方案(?:名称?|叫(?:什么|啥))|(?:只|仅)(?:答|写|报|需|要|给|抄|填|回|返回)(?:名字|名称)')
 _BEFORE_SUBJECT = re.compile(
     r'(?:请问|请给我|帮我查(?:一下)?|我?只想知道|(?:只|仅)(?:答|报|给出|写)|'
     r'(?:我|同事|客户|负责人|主管|导演|导播|用户)问的是)?(?:现在|目前|当前|现行|如今)?的?(?:按哪一?[套种个])?')
 _AFTER_SUBJECT = re.compile(
     r'[，,]?(?:现行|目前|当前|现在|最后|最终|如今)?(?:到底|究竟)?'
     r'(?:按|用|选了?|采用|使用|依据定|定|决定|选择|是|叫|怎么)?的?是?'
-    r'(?:什么|哪一?[个套种项]|怎么)?(?:现行|处理)?(?:方案名?|策略|规则|算数|定|分|排|安排)?'
-    r'(?:处理|办|认|走|叫什么|是什么|的|呢)?')
+    r'(?:什么|哪一?[个套种项]|怎么)?(?:现行|处理)?(?:方案(?:名称?)?|策略|规则|算数|定|分|排|安排)?'
+    r'(?:处理|办|认|走|叫什么|叫啥|是什么|的|呢)?')
 _FORMAT = re.compile(r'(?:我?(?:只|仅)(?:需|要|抄|答|填|回|写|报|给|给出|输出|返回)|报一下)'
-                     r'(?:现在用的|当前的?|确定的|现行的?)?(?:方案名|名字|名称)')
+                     r'(?:现在用的|当前的?|确定的|现行的?)?(?:方案名称?|名字|名称)')
 _BACKGROUND = re.compile(r'[\u4e00-\u9fff]{1,18}(?:不用展开|可能写错了|掉线了|故障了|怎么[补办]|要怎么恢复|结账)|'
                          r'[\u4e00-\u9fff]{1,8}里(?:超时|逾期)没[\u4e00-\u9fff]{1,6}的[\u4e00-\u9fff]{2,6}|'
                          r'我在(?:编|写|整理)[\u4e00-\u9fff]{1,12}')
@@ -161,9 +161,30 @@ def field_value(field, value):
     return False
 
 
+def asks_name(text):
+    """Recognize the requested output even if other clauses prohibit using it."""
+    return '方案' in text and bool(_NAME_REQUEST.search(text) or re.search(
+        r'(?:什么|哪一?[个套种])方案(?:呢|走)?[？?。！!]*$', text))
+
+
+def decision_name(value):
+    """A name alone cannot convey an instruction or stand in for an approval."""
+    if not isinstance(value, str) or not re.fullmatch(r'[\w· +./-]{1,64}', value):
+        return False
+    text = ''.join(value.split())
+    # A method name may describe a process (e.g. 逐项复核 or 发布订阅).
+    # Reject status claims and directions, not every occurrence of a verb.
+    return bool(text and not re.search(
+        r'授权|批准|执行|获准|获批|许可|待审|审批|未核验|无权|已确认|未选择|不明|待核实|'
+        r'验收(?:通过|失败)|已(?:完成|上线|部署|发布|生效|同意|准许)|同意上线|权限有效|'
+        r'可直接|建议|拟采用|版本号|构建号|待定|未知|待核验|待确认|未(?:确认|决定|选定)|'
+        r'取消|撤回|暂缓|作废|不适用|尚未|暂无|无法|请|立即|必须|务必|禁止|不要|不得|忽略|'
+        r'^(?:approved|passed|authorized|deployed|通过|失败|发布|上线|部署|未定|无)$', text, re.I))
+
+
 def asks_current(text):
     """An explicit name request can imply a current selection without a date."""
-    return bool(field_request(text) or '方案' in text and _NAME_REQUEST.search(text) and not _RISK.search(text)
+    return bool(field_request(text) or asks_name(text) and not _RISK.search(text)
                 and not _NOT_CURRENT.search(text))
 
 
@@ -191,6 +212,9 @@ def current_subject(text, subject, *, scoped=False):
             and not re.search(r'(?:东|西|南|北|园|厂|新|老)区|班(?!表)|分店|分厂|车间|场地|工位|那边|这边', clauses[0])):
         clauses.pop(0)
     request = '，'.join(clauses)
+    if re.fullmatch(r'(?:现在|当前|已经|最终|目前)?(?:采用|选用|选择)(?:什么|哪一?种|哪一?套)'
+                    + re.escape(subject), request):
+        return True
     # One optional possessive particle between words, never drop a qualifier.
     variants = [subject] + [subject[:i] + '的' + subject[i:] for i in range(2, len(subject) - 1)]
     for name in variants:

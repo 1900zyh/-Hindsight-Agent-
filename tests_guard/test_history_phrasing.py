@@ -170,6 +170,21 @@ class HistoryPhrasingTests(TestCase):
         self.add(Claim('东馆的幕布固定', 'decision', branch='east'), '穿杆', self.stamp(1))
         self.assertFalse(ask())
 
+    def test_M064_M088_possessive_after_date_or_label_cannot_hide_compound_subject(self):
+        question = '4月3日东馆的幕布固定采用哪个方案？只答方案名。'
+
+        def reads(text):
+            return self.ask(text, branch='east', labels=('东馆',))['injected']
+
+        short = self.add(Claim('幕布固定', 'decision', branch='east'), '挂钩', self.stamp(1))
+        self.add(Claim('东馆幕布固定', 'decision', branch='west'), '扎带', self.stamp(1))
+        self.assertEqual(reads(question), [short])
+        long = self.add(Claim('东馆幕布固定', 'decision', branch='east'), '穿杆', self.stamp(1))
+        self.assertFalse(reads(question))
+        self.assertFalse(reads(question.replace('4月3日东馆', '东馆4月3日')))
+        self.assertEqual(reads(question.replace('东馆的', '东馆')), [long])
+        self.assertEqual(reads(question.replace('东馆的', '东馆，')), [short])
+
     def test_M089_material_checks_use_only_the_selected_interval(self):
         claim = Claim('遮光衬布', 'decision')
         old = self.add(claim, '亚麻布', self.stamp(1))

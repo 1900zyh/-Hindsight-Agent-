@@ -790,13 +790,8 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
             'retrieved': data['evidence'], 'injected': list(dict.fromkeys(evidence))}
 
 
-async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=1800, _related=None,
-                        _reviewed_diagnostics=None, _experience_hit=False, _include_tasks=True):
-    """Check a host-selected set of remote facts at the actual delivery boundary.
-
-    The caller selects reviewed manifests. Never pass a tool argument as specs.
-    Missing/failed sources are omitted without blocking unrelated local records.
-    """
+async def _checked_sources(ledger, resolver, specs, branch, _reviewed_diagnostics=None):
+    """Verify pinned originals without ranking, retaining any permanent holds."""
     if resolver.scope != ledger.scope:
         raise ValueError('wrong project')
     initial = _state(ledger)
@@ -827,6 +822,18 @@ async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=
             for ref, cause in permanent.items():
                 db.execute('''INSERT OR IGNORE INTO source_holds SELECT ?,? WHERE EXISTS
                               (SELECT 1 FROM events WHERE json_extract(payload,'$.source')=?)''', (ref, cause, ref))
+    return initial, head, checked, failures, diagnostics, permanent
+
+
+async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=1800, _related=None,
+                        _reviewed_diagnostics=None, _experience_hit=False, _include_tasks=True):
+    """Check a host-selected set of remote facts at the actual delivery boundary.
+
+    The caller selects reviewed manifests. Never pass a tool argument as specs.
+    Missing/failed sources are omitted without blocking unrelated local records.
+    """
+    initial, head, checked, failures, diagnostics, permanent = await _checked_sources(
+        ledger, resolver, specs, branch, _reviewed_diagnostics)
     result = read(ledger, query, branch=branch, budget=budget, _checked=checked, _related=_related,
                   _diagnostics=diagnostics, _experience_hit=_experience_hit, _include_tasks=_include_tasks)
     if ledger.revision != head or (not permanent and result['revision'] != initial):

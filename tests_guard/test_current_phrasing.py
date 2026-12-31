@@ -135,3 +135,31 @@ class CurrentPhrasingTests(TestCase):
         self.save('展板底色', '浅蓝', action='correct', aliases=['墙面底色'])
         self.save('侧栏颜色', '深灰', aliases=['墙面底色'])
         self.assertFalse(self.ask(query)['injected'])
+
+    def test_M064_M081_possessive_label_cannot_hide_compound_names_or_live_aliases(self):
+        question = '东馆的画框底色现在选了哪种？只回颜色名。'
+
+        def reads(text):
+            return self.ask(text, 'east', ('东馆',))['injected']
+
+        short = self.save('画框底色', '浅蓝', 'east')
+        self.save('东馆画框底色', '深红', 'west')
+        self.assertEqual(reads(question), [short])
+        self.save('门框底色', '浅红', 'east', aliases=['东馆画框底色'])
+        self.assertFalse(reads(question))
+        self.save('门框底色', '浅红', 'east', action='correct')
+        self.assertEqual(reads(question), [short])
+        long = self.save('东馆画框底色', '深绿', 'east')
+        self.assertFalse(reads(question))
+        self.assertEqual(reads(question.replace('东馆的', '东馆')), [long])
+        self.assertEqual(reads(question.replace('东馆的', '东馆，')), [short])
+
+    def test_M064_M088_optional_possessive_inside_long_name_still_counts_as_a_tie(self):
+        self.save('幕布固定', '挂钩', 'east')
+        ref = self.save('东馆的幕布固定', '穿杆', 'east')
+        query = '东馆的幕布的固定现在用哪个方案？只答方案名。'
+        self.assertEqual(self.ask(query, 'east')['injected'], [ref])
+        self.assertFalse(self.ask(query, 'east', ('东馆',))['injected'])
+        self.save('门架固定', '自锁', 'east')
+        self.save('东馆门架固定', '扎带', 'east')
+        self.assertFalse(self.ask(query.replace('幕布', '门架'), 'east', ('东馆',))['injected'])

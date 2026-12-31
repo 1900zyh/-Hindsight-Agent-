@@ -12,14 +12,14 @@ import sqlite3
 from dataclasses import dataclass
 from time import monotonic
 
-from .calendar_read import DecisionPlan, local_decision, point_answer, read_calendar
+from .calendar_read import DecisionPlan, local_decision, point_answer, read_calendar, reviewed_labels
 from .correction_progress import correction_progress
 from .history import describe_time
 from .ledger import Scope, encode, fingerprint
 from .delivery import deliver
 from .experience import read_experience
 from .hindsight import SourceSpec
-from .reader import _short, _state, _sync_call, read_verified, send_verified, stream_verified
+from .reader import _checked_sources, _short, _state, _sync_call, read_verified, send_verified, stream_verified
 from .retrieval import RecallGate
 from .task_resume import read_task
 from .verified_history import _DecisionRanks, recall_decision
@@ -59,11 +59,7 @@ class VerifiedHostReader:
         self._scope, self._bank = ledger.scope, sources.bank
         self._engine, self._request = sources.engine, sources.request
         self._branch, self._zone = branch, time_zone
-        if (not isinstance(branch_labels, (tuple, list)) or branch_labels and not branch
-                or any(not isinstance(label, str) or not label.strip() or label != label.strip()
-                       or not label.isprintable() or len(label) > 64 for label in branch_labels)):
-            raise ValueError('expected reviewed labels for a bound branch')
-        self._branch_labels = tuple(branch_labels)
+        self._branch_labels = reviewed_labels(branch, branch_labels)
         self._specs = tuple(specs)
         self._allow_mixed_recall = allow_mixed_recall
         self._allow_decision_recall = allow_decision_recall
@@ -81,8 +77,9 @@ class VerifiedHostReader:
                 any(type(s) is not SourceSpec or s.scope != self._scope or s.bank_id != self._bank
                     for s in self._specs) or len({s.source for s in self._specs}) != len(self._specs)):
             raise ValueError('invalid host binding')
-        self._decisions = frozenset(s.claim for s in self._specs if allow_decision_recall is not None
-                                    and s.claim.attribute == 'decision' and s.fact_type == 'world')
+        decisions = frozenset(s.claim for s in self._specs if s.claim.attribute == 'decision' and s.fact_type == 'world')
+        self._decisions = decisions if allow_decision_recall is not None else ()
+        self._pinned = decisions if allow_decision_recall is None else ()
         self._recall = (RecallGate(ledger, sources, self._specs, branch=branch,
                                    reviewed_diagnostics=reviewed_diagnostics, include_tasks=task_lookup is None)
                         if allow_mixed_recall is not None or reviewed_diagnostics is not None else None)
@@ -90,7 +87,7 @@ class VerifiedHostReader:
     def _calendar(self, query):
         return read_calendar(self._ledger, query, branch=self._branch, time_zone=self._zone,
                              budget=1800, task_lookup=self._task_lookup, decision_claims=self._decisions,
-                             branch_labels=self._branch_labels)
+                             branch_labels=self._branch_labels, pinned_claims=self._pinned)
 
     def _calendar_or_task(self, query):
         snapshot = self._calendar(query)
@@ -129,9 +126,49 @@ class VerifiedHostReader:
         return dict(revision=revision, context=encode(row), answer=answer, method='record',
                     correction_binding=fingerprint([request.event_id, progress]))
 
+    async def _pinned_name(self, query, plan, budget):
+        """Read only already selected originals. The question never leaves the host."""
+        (claim, when, cutoff), = plan.points
+        if when is not None or cutoff is not None or claim not in self._pinned or plan.field:
+            raise ValueError('invalid pinned decision')
+        now = self._ledger.clock()
+        with self._ledger.connect() as db:
+            selected = self._ledger._for_delivery(db, claim, now, now, now)
+        refs = selected['evidence'] if selected['status'] == 'verified' else ()
+        specs = [s for s in self._specs if s.claim == claim and s.source in refs and s.fact_type == 'world']
+        initial, _, checked, failures, _, permanent = await _checked_sources(
+            self._ledger, self._sources, specs, self._branch)
+        revision = _state(self._ledger)
+        if initial != plan.revision or not permanent and revision != initial:
+            raise RuntimeError('pinned decision changed during read')
+        with self._ledger.connect() as db:
+            row = self._ledger._for_delivery(db, claim, now, now, now, checked=checked)
+        evidence = row['evidence'] if row['status'] == 'verified' else []
+        if permanent or (plan.alias_source and plan.alias_source not in evidence) or not evidence and failures:
+            text = '查询超时，当前方案待核验。' if 'timeout' in failures.values() else '待核验。方案原件未能核实。'
+            result = dict(context=text, answer=text, method='missing', revision=revision, injected=[], live_sources=[],
+                          failures=sorted(set(failures.values())))
+            if not permanent:
+                result['decision'] = query, plan, False
+            return result
+        item = describe_time(claim, dict(row, until=None), now, now, now, plan.zone)
+        if not plan.accepts(claim, item):
+            text = '待核验。原件不足以确认方案名。'
+            return dict(context=text, answer=text, method='missing', revision=revision, injected=[], live_sources=[],
+                        decision=(query, plan, False))
+        context = encode(item)
+        answer = point_answer(item, True, query)
+        if max(len(context.encode()), len(answer.encode())) > budget:
+            context = answer = '待核验。方案记录超出预算。'
+            evidence = []
+        return dict(context=context, answer=answer, method='record' if evidence else 'missing', revision=revision,
+                    injected=evidence, live_sources=[s for s in evidence if s in checked], decision=(query, plan, False))
+
     async def _decision(self, query, plan, budget=1800):
         # The time expressions and claim are selected locally before exposing a
         # query to the engine. A denied question cannot fall through to mixed recall.
+        if self._allow_decision_recall is None:
+            return await self._pinned_name(query, plan, budget)
         if self._allow_decision_recall(query) is not True:
             return dict(local_decision(self._ledger, query, plan, budget), decision=(query, plan, False))
         ranks = _DecisionRanks(self._sources, query, ['world', 'observation'])
@@ -181,7 +218,7 @@ class VerifiedHostReader:
             elif plan.gap_reason and result['stage'] == 'unverified':
                 context = answer = '待核验。' + plan.gap_reason
                 method = 'missing'
-            elif plan.field and not plan.accepts(claim, json.loads(context)):
+            elif (plan.field or plan.name_only) and not plan.accepts(claim, json.loads(context)):
                 return unsupported_property()
             elif plan.alias_source and plan.alias_source not in result['injected']:
                 # A second receipt for the same value cannot attest to a nickname.
@@ -190,6 +227,10 @@ class VerifiedHostReader:
                 answers.append(answer)
                 method = 'missing'
                 continue
+            elif single and plan.name_only and result['injected']:
+                # The host also checked the branch and alias. A detached
+                # renderer cannot establish either from the canonical label.
+                answer = point_answer(json.loads(context), plan.show_clock, query)
             elif single and _short(query) and result['method'] != 'context':
                 answer = result['answer']
                 method = result['method']
@@ -236,7 +277,9 @@ class VerifiedHostReader:
                 return None
             result = await self._decision(query, plan)
             await self._confirm(result)
-            result.pop('decision')
+            # A new permanent hold invalidates the old plan. In that case
+            # only a refusal at the new revision can reach this boundary.
+            result.pop('decision', None)
             return result
         finally:
             self._busy = False

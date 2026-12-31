@@ -228,6 +228,16 @@ class HostHistory(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.new.source, result['context'])
         self.engine.recall_async.assert_not_called()
 
+    async def test_M051_M088_historical_receipt_cannot_supply_an_authorization_as_a_name(self):
+        denied = await self.add_source('record-status', '已 授 权', 2, 'change')
+        self.engine.recall_async.return_value.results.insert(0, SimpleNamespace(id=denied.fact_id, fact_type='world'))
+        host = VerifiedHostReader(self.ledger, self.sources, [self.old, self.new, denied], branch='release',
+                                  time_zone='UTC+08:00', allow_decision_recall=lambda _: True)
+        result = await self.ask(host, PAST)
+        self.assertIn('待核验', result['answer'])
+        self.assertNotRegex(str(result), '已 授 权|甲|乙|hs-')
+        self.engine.recall_async.assert_awaited_once()
+
     async def test_M090_missing_or_invalid_zone_and_ambiguous_dates_stay_local(self):
         for zone in (None, 'UTC+14:01', 'UTC-00:00'):
             for query in (PAST, CURRENT):

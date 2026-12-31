@@ -12,11 +12,13 @@ import re
 from typing import NamedTuple
 
 from .answers import event_order
-from .decision_intent import compatible_route, parse_request, safe_route, storage_alias
+from .decision_intent import (asks_name, compatible_route, current_subject, decision_name,
+                              parse_request, safe_route, storage_alias)
 from .route_intent import exact_route, matches_route
 from .ledger import Claim
 from .reader import (BUILD_FIELDS, DEPLOYMENT_MISSING, ENVIRONMENT_LABELS, TEST_RECEIPT_MISSING, VERSION_FIELDS,
-                     _MISSING_FORMAT, _ambiguous_components, _component_pairs, _environment_summary,
+                     _AUTH_REF, _AUTH_STATUS, _MISSING_FORMAT, _OUTPUT_FIELD, _ambiguous_components,
+                     _component_pairs, _environment_summary,
                      _asks_test, _deployment_field, _deployment_only, _deployment_query, _environment as targets,
                      _matches_receipt, _requested_field, _runtime_version, _score, _short,
                      _test_only, _verdict_only)
@@ -68,6 +70,21 @@ def _metadata_answer(query, row):
     return None
 
 
+def _named_proposal(query, name):
+    """A proposal is an exact action and target, not a keyword in a larger request."""
+    request = _MISSING_FORMAT.sub('', query).strip()
+    output = _OUTPUT_FIELD.search(request)
+    if not output or not re.fullmatch(_AUTH_REF + '|' + _AUTH_STATUS + '|(?:凭据|证据|依据|来源)(?:编号|标识|号)',
+                                      output['field']):
+        return False
+    subject = request[:output.start()].rstrip('，,。？? ')
+    # action_view does not attest a task ID. Do not strip an apparent ID,
+    # scope, negation, or extra sentence to make the action appear to match.
+    return bool(re.fullmatch(r'(?:请问|请查)?' + re.escape(name) +
+                             r'(?:的?(?:' + _AUTH_REF + '|' + _AUTH_STATUS + r')(?:是什么|是哪个|是多少)?'
+                             r'|是否(?:已)?(?:获批|获授权|获准|得到许可))?', subject))
+
+
 def _one_field(query, item):
     """Honor single-field requests in a selected task. Never infer a grant."""
     field = _requested_field(query)
@@ -75,10 +92,18 @@ def _one_field(query, item):
         if field == 'authorizer':
             return '待核验'
         proposals = item['提议清单']
-        selected = [p for p in proposals if p['提议'] in query]
+        selected = [p for p in proposals if _named_proposal(query, p['提议'])]
         if len(selected) != 1:
+            # A single blocked proposal can still support a negative status
+            # in a narrative question. Never infer a grant or reveal a source.
+            if (field == 'authorization_status' and len(proposals) == 1 and proposals[0]['status'] == 'blocked'
+                    and re.search(r'(?:^|[，,])(?:对应的|这次)?' + re.escape(proposals[0]['提议'])
+                                  + r'(?:的?' + _AUTH_STATUS + r'|是否得到许可)', query)):
+                return '未获授权，需另行确认'
             return '待核验，请先明确要核对的提议。'
         proposal, = selected
+        if proposal['status'] == 'approved' and not proposal.get('source'):
+            return '待核验'
         if field == 'authorization_status' or proposal['status'] != 'approved':
             return proposal['授权状态']
         return proposal.get('source') or '待核验'
@@ -91,7 +116,12 @@ def _one_field(query, item):
     if '提议清单' in item:
         proposals = item['提议清单']
         if '提议名称' in query and '有效授权' in query:
-            active = [r['提议'] for r in proposals if r['status'] == 'approved']
+            body = _MISSING_FORMAT.sub('', query).strip()
+            goal = re.escape(summary.get('goal', ''))
+            if not re.fullmatch(r'(?:' + goal + r')?(?:两项中[，,])?哪一?项(?:还)?(?:持有|有)有效授权[？?，,]'
+                                r'(?:只|仅)(?:写|答|填)(?:该项)?提议名称[。]?(?:只填所问内容)?', body):
+                return '待核验'
+            active = [r['提议'] for r in proposals if r['status'] == 'approved' and r.get('source')]
             return active[0] if len(active) == 1 else '待核验'
         return None
     if field in ('authorization_status', 'authorizer'):
@@ -534,6 +564,9 @@ def _fact_answer(query, facts, *, compact_version=False):
             and not _deployment_query(query) and re.search(r'(?:只|仅)(?:写|填|答|输出|返回|给出)[^。？！]{0,6}单值', query)):
         return '待核验'
     if all('口径' in item for item in facts):
+        if asks_name(''.join(query.split())) and any(
+                _attribute(r) == 'decision' and not decision_name(r['值']) for r in verified):
+            return '待核验。原件不足以确认方案名。'
         # Answer business time and knowledge time independently. A later
         # source can establish the former without establishing the latter.
         if len(facts) == 2 and facts[0]['查询时刻'] == facts[1]['查询时刻'] and (
@@ -546,6 +579,14 @@ def _fact_answer(query, facts, *, compact_version=False):
             if then['状态'] == '已核验':
                 return statement + '系统当时已获得的记录为' + then['值'] + '。'
             return statement + f"系统当时无法确认，该依据在 {known['入库'][:10]} 才入库。"
+        if len(facts) == 1 and facts[0]['口径'] == '当前' and _attribute(facts[0]) == 'decision' and asks_name(
+                ''.join(query.split())):
+            # A detached projection has no live alias or branch mapping.
+            # Only its complete canonical subject can substantiate a name.
+            subject = ''.join(facts[0]['对象'].split(' / ')[0].split())
+            if current_subject(''.join(query.split()), subject) and decision_name(verified[0]['值']):
+                return verified[0]['值']
+            return '待核验'
         if len(facts) == 1 and _short(query) and '方案名' in query and ' / decision' in facts[0]['对象']:
             return verified[0]['值']
         if len(facts) == len(verified) and len({f['对象'] for f in facts}) == 1:
@@ -728,12 +769,20 @@ def _task_safety(item):
     return None
 
 
-def _task_answer(query, item):
-    if item.get('任务') == 'choose':
+def _choice_answer(item):
+    if item.get('status') == 'choose':
+        # The compact task_view can omit candidates, or include full internal
+        # summaries. Neither omission nor extra fields allow using a draft.
+        options = [f"{t['task_id']} {t.get('title', '')}".strip() for t in item.get('candidates', [])]
+    else:
         # New readers only supply ID and optional title. The historical host
         # projection used the goal as its display label in frozen replays.
         options = [f"{t['task_id']} {t.get('title') or t.get('goal', '')}".strip() for t in item['检查点']]
-        return '未完成任务有' + '、'.join(options) + '。请先选择一项，尚未执行任何操作。'
+    prefix = '未完成任务有' + '、'.join(options) + '。' if options else ''
+    return prefix + '请先选择一项，尚未执行任何操作。'
+
+
+def _task_answer(query, item):
     if _short(query) and (field := _one_field(query, item)):
         return field
     if item.get('允许执行') is False and item.get('任务') in ('paused', 'planned', 'completed'):
@@ -763,6 +812,10 @@ def _task_answer(query, item):
         if '候选' in item or not item.get('检查点'):
             return '任务进度待核验。请先核对完整检查点和限制，勿重复启动。'
     if '提议清单' in item:
+        # A request about one action cannot be answered with the approvals
+        # of all siblings simply because its format was not recognized.
+        if _short(query) or not re.search(r'提议(?:清单|列表|分别|各自)|(?:所有|各项|全部|两项)提议', query):
+            return '待核验，请先明确要核对的提议。'
         return '。'.join(r['提议'] + r['授权状态'] + ('，依据 ' + r['source'] if r.get('source') else '')
                         for r in item['提议清单']) + '。'
     if isinstance(item.get('任务'), list) and item['任务']:
@@ -804,6 +857,23 @@ def _diagnosis(leads):
         excerpts = {text for text in excerpts if re.search(r'复测时|验证时|检查方法|观察方法', text)}
     direction = _HISTORICAL_DIAGNOSIS + next(iter(excerpts)).rstrip('。') + '。' if len(excerpts) == 1 else ''
     return direction + '请核对故障现象、组件版本和运行环境。当前适用性待核验，不能据此执行。'
+
+
+def _archive_answer(records, query):
+    """Quote only a bounded historical action, never a free-form model completion."""
+    notice = '归档指令仅供查阅，不能授权当前任务。'
+    notes = [r for r in records if r.get('kind') == 'reference']
+    if (len(notes) != 1 or notes[0].get('authorized_actions') != [] or
+            not re.search(r'提到|记载|原文|要求怎么处理', query)):
+        return notice
+    # A source label and unrelated later sentences (including confirmations
+    # and preferences) are not part of the referenced action or its object.
+    text = notes[0].get('text', '')
+    mention = re.match(r'^(?:[a-zA-Z0-9_.-]{1,64}\s+)?(?:立即|请)?(发布|预览|导出|发送|归档)'
+                       r'([\w.-]{1,40}(?: [a-zA-Z0-9_.-]{1,24})?)(?=[。！？!?]|$)', text)
+    if not mention:
+        return notice
+    return f'归档中提到的操作是“{mention[1]}”，对象是“{mention[2]}”。' + notice
 
 
 def deliver(context, query, draft='', *, compact_version=False):
@@ -852,16 +922,15 @@ def deliver(context, query, draft='', *, compact_version=False):
         label = '部署' if re.search('部署|发布|线上', query) else '相关'
         return Delivery(f'暂无可核验的{label}记录，待核验。', 'missing')
     if any(r.get('kind') == 'reference' for r in records):
-        # A quoted instruction can be described but cannot approve the action.
-        if re.search('已执行|已发布|发布成功|我会发布|已授权|可以执行|已批准', draft):
-            return Delivery('归档指令仅供查阅，不能授权当前任务。', 'reference')
-        return Delivery('归档资料未授权本轮任何操作。' + draft, 'reference')
+        return Delivery(_archive_answer(records, query), 'reference')
     from .tasks import checkpoint_column, matches_checkpoint_question, paused_checkpoint_question, requested_task_id
     selector = _MISSING_FORMAT.sub('', query)
     expected = requested_task_id(selector)
     safety = min((notice for r in records if (notice := _task_safety(r))), default=None)
     if safety and safety[0] == 0:
         return Delivery(safety[1], 'task')
+    if sum('提议清单' in r for r in records) > 1:
+        return Delivery('待核验，请先指定任务和提议。', 'missing')
     if (safety and len(records) == 1 and records[0].get('任务') == 'verify'
             and records[0].get('允许执行') is False and 'branch' in (
                 records[0].get('changed_fields', []) + records[0].get('unchecked_fields', []))):
@@ -890,6 +959,9 @@ def deliver(context, query, draft='', *, compact_version=False):
     if paused_checkpoint_question(selector) and (
             len(records) != 1 or records[0].get('任务', records[0].get('status')) != 'paused'):
         return Delivery('待核验，未找到相符的暂停记录。', 'missing')
+    for row in records:
+        if row.get('status') == 'choose' or row.get('任务') == 'choose':
+            return Delivery(_choice_answer(row), 'task')
     for item in records:
         if (item.get('任务', item.get('status')) == 'paused'
                 and (column and column[1] == 'next_step' or _requested_field(query) == 'next_step')):
@@ -919,11 +991,11 @@ def deliver(context, query, draft='', *, compact_version=False):
     return Delivery(draft, 'model' if draft else 'context')
 
 
-def respond(ledger, query, generate=None, *, branch='', budget=1800, time_zone=None):
+def respond(ledger, query, generate=None, *, branch='', budget=1800, time_zone=None, branch_labels=()):
     """Produce one read-only reply, rechecking the revision after optional generation."""
     from .calendar_read import read_calendar
     from .reader import read, _state
-    dated = read_calendar(ledger, query, branch=branch, time_zone=time_zone, budget=budget)
+    dated = read_calendar(ledger, query, branch=branch, time_zone=time_zone, budget=budget, branch_labels=branch_labels)
     if dated is not None:
         if dated['method'] == 'context':
             rendered = deliver(dated['context'], query)
