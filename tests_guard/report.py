@@ -87,7 +87,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             unit.append('--skip-m099')
         results = {'python': suite('python', unit, env)}
         modules = ('pg_refresh', 'pg_cost', 'pg_sources', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
-                   'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_guarded',
+                   'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
                    'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
                    'pg_trace_policy_catalog', 'pg_session_erasure', 'pg_prompt')
         if skip_m099:

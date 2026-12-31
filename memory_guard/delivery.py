@@ -214,9 +214,100 @@ def _specified_choice(request, subject, value):
                              r'(?:(?:制作|加工|铺设|用于|来|把|进行)[\u4e00-\u9fff]{1,24})?', question_word))
 
 
+_SHORT_CHOICE = re.compile(r'(.+?)[？?。 ，,]*?(?:只|仅)(?:写|答|填|输出|给出|返回)\s*([^，,。！？?!\s]{1,20})[。！!？?\s]*$')
+_GENERIC_OUTPUT = {'所问内容', '所问单值', '答案', '单值', '原值', '结果', '名称'}
+_ROUTE = r'(?:路线|线路|动线|通道|路径|引导)'
+_ROUTE_OUTPUT = re.compile(r'(?:路线|线路|线|动线|通道|路径)(?:名称|名)?')
+_ROUTE_VALUE = re.compile(r'[\w· -]{1,36}(?:线|路|道|街|巷|廊|桥|门|径|口|梯|坡|栈道|走廊|环线)')
+_DIRECTION = re.compile(r'(?:现在|目前|当前|今天|现行|最终|改为|改)?(?:该|应|要)?'
+                        r'(?:走|用|选|选用|采用|改走|改用|是|填|写|经过|从)?'
+                        r'(?:哪里|哪儿|何处|哪一?条(?:线|路|通道|路线|线路|路径)?)(?:走|了)?')
+_ROUTE_CARD = r'(?:导览|指引|引导|指示|导航|路线|路标|标识|地图)(?:小?卡|牌|图|单|板)?'
+_RELATION = re.compile(r'配套|搭配|关联|依赖')
+
+
+def _decision_names(row):
+    # A compatibility label with further scope components is insufficient to
+    # infer a matching branch, environment, build or attempt here.
+    if (not row['对象'].endswith(' / decision') or row['对象'].count(' / ') != 1
+            or _attribute(row) != 'decision' or '口径' in row or row['状态'] != '已核验'
+            or not row.get('修订') or not row.get('依据') or not row.get('值')):
+        return ()
+    return (row['对象'].split(' / ')[0], *row.get('匹配别名', ()))
+
+
+def _route_answer(question, output, facts):
+    # Match the whole noun phrase. A route is not evidence for its timetable,
+    # stops, alternate routes or an arbitrary location printed on the sign.
+    if len(facts) != 1 or not (_ROUTE_OUTPUT.fullmatch(output) or output in _GENERIC_OUTPUT):
+        return '待核验'
+    row, = facts
+    if not _ROUTE_VALUE.fullmatch(row.get('值', '')):
+        return '待核验'
+    for name in _decision_names(row):
+        if not re.search(_ROUTE + '$', name):
+            continue
+        noun = re.escape(name)
+        prefix = r'(?:请问|请查|请确认)?(?:今天的?|目前的?|当前的?|现在的?|现行的?)?'
+        card = r'(?:' + _ROUTE_CARD + r'(?:上|中)?的)?'
+        match = re.fullmatch(prefix + card + noun + r'(.+)', question)
+        if match and _DIRECTION.fullmatch(match[1]):
+            return row['值']
+        form = re.fullmatch(r'(?:做|制作|填写|更新)?' + prefix + noun + r'(?:牌|图|示意图)?[，,]'
+                            r'(?:路线|线路|通道|路径)栏(?:应|要|该)?(?:填|写)(.+)', question)
+        if form and _DIRECTION.fullmatch(form[1]):
+            return row['值']
+    return '待核验'
+
+
+def _linked_answer(question, output, facts):
+    # Two retrieved records do not establish a dependency. Both ends must
+    # still be present and the target must match the exact revision and refs.
+    if len(facts) != 2 or not all(_decision_names(row) for row in facts):
+        return '待核验'
+    origins = [r for r in facts if '直接关联' in r]
+    if len(origins) != 1:
+        return '待核验'
+    origin, = origins
+    target = next(r for r in facts if r is not origin)
+    if (target['对象'] == origin['对象'] or
+            origin['直接关联'] != {k: target[k] for k in ('对象', '修订', '依据')}):
+        return '待核验'
+    for parent in _decision_names(origin):
+        head = r'(?:请问)?(?:与|和|跟)?(?:当前|现在|目前|现行)?' + re.escape(parent)
+        for field in _decision_names(target):
+            if not re.fullmatch(head + r'的?(?:配套|搭配|关联|依赖)的?' + re.escape(field) +
+                                r'(?:现在|目前|当前)?(?:是|选用|采用|为)?(?:什么|多少|哪一?种|哪一?个)?', question):
+                continue
+            if output in _GENERIC_OUTPUT or output == field or field.endswith(output):
+                return target['值']
+            if output in ('数值和单位', '数值及单位') and re.fullmatch(
+                    r'\d+(?:\.\d+)?\s*[a-zA-Z\u4e00-\u9fff²³/]+', target['值']):
+                return target['值']
+    return '待核验'
+
+
+def _scoped_choice(request, facts):
+    parts = _SHORT_CHOICE.fullmatch(request.strip())
+    if not parts:
+        return None
+    question, output = parts.groups()
+    question = question.rstrip('？?。 ，,')
+    if _RELATION.search(question):
+        question = re.sub(r'[。？?](?:请)?原样写出数值和单位$', '', question)
+        return _linked_answer(question, output, facts)
+    if (_ROUTE_OUTPUT.fullmatch(output) or re.search(r'路线栏|线路栏|走哪|哪一?条(?:线|路)|从哪.+走', question)
+            or re.search(r'路线|线路|动线', question) and re.search('走|选|填', question)):
+        return _route_answer(question, output, facts)
+    return None
+
+
 def _choice(query, facts):
     """Select a decision only for an explicit choice question, never an adjacent property."""
     request = _MISSING_FORMAT.sub('', query)
+    if _short(request) and not any('口径' in row for row in facts):
+        if scoped := _scoped_choice(request, facts):
+            return scoped
     if not _short(request) or re.search('为何|(?<!定)为什么|理由|原因|凭据|依据编号|来源|修订|证据编号|谁|何时|日期|'
                                         '有效期|权限|授权|能否|是否|部署|历史|当时|变更前|曾经|以前|上周|昨天|'
                                         '上次|版本|构建|测试|生产环境|实际运行', request):

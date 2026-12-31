@@ -8,11 +8,13 @@ may consume the provisional snapshot, after a matching revision check.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from time import monotonic
 
 from .calendar_read import DecisionPlan, local_decision, point_answer, read_calendar
+from .correction_progress import correction_progress
 from .history import describe_time
-from .ledger import encode
+from .ledger import Scope, encode, fingerprint
 from .delivery import deliver
 from .experience import read_experience
 from .hindsight import SourceSpec
@@ -22,9 +24,30 @@ from .task_resume import read_task
 from .verified_history import _DecisionRanks, recall_decision
 
 
+@dataclass(frozen=True, slots=True)
+class CorrectionProgressRequest:
+    """A fresh host selection bound to the authorized project and branch."""
+    scope: Scope
+    branch: str
+    event_id: str
+
+
+_PROGRESS_REASONS = {
+    'not_effective': '尚未生效', 'withdrawn': '当前记录已撤回', 'missing_evidence': '依据不足',
+    'evidence_conflict': '依据冲突', 'live_readback_required': '外部原件待回查',
+    'no_bound_pages': '未查到关联页面', 'readback_pending': '等待页面回读', 'evidence_changed': '页面依据已变更',
+    'expired': '依据已过期', 'contradiction': '页面结论与依据冲突', 'invalid_reference': '页面引用无效',
+    'readback_mismatch': '回读结果与提交版本不符', 'unverified_text': '正文待核验',
+    'missing_document': '缺少原始文档', 'missing_fact': '缺少原始事实', 'missing_page': '页面未查到',
+    'stale_page': '页面已过时', 'source_changed': '原件已变更', 'excluded_source': '来源不可使用',
+    'timeout': '回读超时', 'superseded': '刷新任务已被替换', 'wrong_scope': '回读范围不符',
+}
+
+
 class VerifiedHostReader:
     def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None,
-                 experience_lookup=None, reviewed_diagnostics=None, task_lookup=None, allow_decision_recall=None):
+                 experience_lookup=None, reviewed_diagnostics=None, task_lookup=None, allow_decision_recall=None,
+                 correction_lookup=None):
         """Optionally rank reviewed sources for queries the host clears for search.
 
         The predicate runs before sending any query to the engine, which may
@@ -40,6 +63,7 @@ class VerifiedHostReader:
         self._allow_decision_recall = allow_decision_recall
         self._experience_lookup = experience_lookup
         self._task_lookup = task_lookup
+        self._correction_lookup = correction_lookup
         self._busy = False
         self._pending = None
         if (not isinstance(branch, str) or sources.scope != self._scope or
@@ -47,6 +71,7 @@ class VerifiedHostReader:
                 (allow_decision_recall is not None and not callable(allow_decision_recall)) or
                 (experience_lookup is not None and not callable(experience_lookup)) or
                 (task_lookup is not None and not callable(task_lookup)) or
+                (correction_lookup is not None and not callable(correction_lookup)) or
                 any(type(s) is not SourceSpec or s.scope != self._scope or s.bank_id != self._bank
                     for s in self._specs) or len({s.source for s in self._specs}) != len(self._specs)):
             raise ValueError('invalid host binding')
@@ -65,6 +90,37 @@ class VerifiedHostReader:
         if snapshot is None:
             snapshot = read_task(self._ledger, self._branch, self._task_lookup, query)
         return snapshot
+
+    def _correction(self, query):
+        if not query.strip() or self._correction_lookup is None:
+            return None
+        revision = _state(self._ledger)
+        request = self._correction_lookup(query)
+        if request is None:
+            return None
+        if (type(request) is not CorrectionProgressRequest or
+                (request.scope, request.branch) != (self._scope, self._branch)):
+            raise PermissionError('wrong correction scope')
+        progress = correction_progress(self._ledger, request.event_id, self._branch)
+        if progress is None:
+            answer = '此次更正进度待核验。'
+            row = {'更正进度': '待核验', '允许执行': False}
+        else:
+            saved = '更正已保存' if progress['saved'] else '更正待核验'
+            disabled = '旧结论已停用' if progress['old_disabled'] else '旧结论停用待核验'
+            pages = ('关联页面本地回读通过 '
+                     + str(progress['verified_pages']) + '/' + str(progress['affected_pages'])
+                     if progress['affected_pages'] else '当前范围内未查到关联页面')
+            reasons = [_PROGRESS_REASONS[reason] for reason in progress['reasons']]
+            row = {'更正已保存': progress['saved'], '旧结论已停用': progress['old_disabled'],
+                   '关联页面': progress['affected_pages'], '本地回读通过': progress['verified_pages'],
+                   '原因': reasons, '下一步': progress['next_step'], '允许执行': False}
+            answer = '。'.join([saved, disabled, pages] + (['、'.join(reasons)] if reasons else []))
+            answer += '。' + progress['next_step']
+        if revision != _state(self._ledger):
+            raise RuntimeError('correction changed during read')
+        return dict(revision=revision, context=encode(row), answer=answer, method='record',
+                    correction_binding=fingerprint([request.event_id, progress]))
 
     async def _decision(self, query, plan, budget=1800):
         # The time expressions and claim are selected locally before exposing a
@@ -186,12 +242,19 @@ class VerifiedHostReader:
                     current = read_experience(self._ledger, branch, self._experience_lookup, question)
                     if current is None or current['binding'] != stamp:
                         raise RuntimeError('diagnostic environment changed before delivery')
+                if 'correction' in pending:
+                    question, stamp = pending['correction']
+                    current = self._correction(question)
+                    if current is None or current['correction_binding'] != stamp:
+                        raise RuntimeError('correction receipt changed before delivery')
                 await self._confirm(pending)
                 return dict(revision=pending['revision'], context='')
             if pending is not None or operation != 'context' or not isinstance(query, str) or len(query) > 4000:
                 raise ValueError('invalid host read')
             # Never use current source data to fill a historical gap.
-            snapshot = self._calendar_or_task(query)
+            snapshot = self._correction(query)
+            if snapshot is None:
+                snapshot = self._calendar_or_task(query)
             if isinstance(snapshot, DecisionPlan):
                 snapshot = await self._decision(query, snapshot)
             if snapshot is None:
@@ -222,6 +285,8 @@ class VerifiedHostReader:
                 self._pending['diagnosis'] = query, snapshot['binding']
             if 'task_binding' in snapshot:
                 self._pending['task'] = query, snapshot['task_binding']
+            if 'correction_binding' in snapshot:
+                self._pending['correction'] = query, snapshot['correction_binding']
             return response
         finally:
             self._busy = False
