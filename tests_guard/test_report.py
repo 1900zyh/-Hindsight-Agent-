@@ -7,7 +7,32 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from tests_guard.report import dsh_steps, run_suites, suite
+from tests_guard.report import codex_boundary, dsh_steps, run_suites, suite
+
+
+class CodexBoundary(unittest.TestCase):
+    def test_native_receipt_requires_clean_resume_and_evidence_loss(self):
+        root = Path('.').resolve()
+        outputs = dict(initial=['6'], freshCorrection=['7'], resumedCorrection=['7'], legacyCorrection=['7'],
+                       unavailable=['unavailable'], resumedRemoval=['unknown'], freshRemoval=['unknown'],
+                       legacyRemoval=['unknown'])
+        valid = dict(cli='0.177.4', package='0.10.1', provider='loopback-forwarder-and-stub', requests=9,
+                     modelCalls=0, outputs=outputs, userAndAssistantHistoryPreserved=True, legacyReceiptMatched=True)
+        with (patch('tests_guard.report.suite'), patch('tests_guard.report.subprocess.run') as run,
+              redirect_stdout(StringIO())):
+            run.return_value.stdout = json.dumps(valid)
+            result = run_suites(root, root, skip_m099=True, codex_cli=root)['codex_boundary']
+            self.assertEqual(result['count'], len(set(result['tests'])))
+            self.assertEqual(result['count'], 8)
+            self.assertTrue(result['diagnostics'][0]['synthetic'])
+            self.assertEqual(run.call_args.args[0][-3:], ['tests_guard.codex_boundary', '--codex', str(root)])
+            for change in (dict(outputs=dict(outputs, resumedCorrection=['6', '7'])),
+                           dict(outputs=dict(outputs, legacyRemoval=['7'])), dict(legacyReceiptMatched=False),
+                           dict(userAndAssistantHistoryPreserved=False), dict(requests=8), dict(modelCalls=1),
+                           dict(requests=9.0), dict(modelCalls=False), dict(cli='old'), dict(package='unverified')):
+                run.return_value.stdout = json.dumps(dict(valid, **change))
+                with self.assertRaisesRegex(ValueError, 'Codex'):
+                    codex_boundary(root, {})
 
 
 class DshSteps(unittest.TestCase):

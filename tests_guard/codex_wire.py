@@ -20,6 +20,7 @@ from uuid import UUID
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = ROOT / 'memory_guard' / 'bridge'
 VERSION = '0.177.4'
+PACKAGE_VERSION = '0.10.1'
 VALUES = ['6', '7', 'unknown']
 PROMPTS = [f'fixture-{i} driver version?' for i in range(3)]
 
@@ -36,7 +37,7 @@ class Responses(BaseHTTPRequestHandler):
     def do_POST(self):
         count = len(self.server.requests)
         size = int(self.headers.get('Content-Length', 0))
-        if (self.path != '/v1/responses' or not 0 < size <= 2 ** 20 or count >= 5
+        if (self.path != '/v1/responses' or not 0 < size <= 2 ** 20 or count >= getattr(self.server, 'limit', 5)
                 or self.headers.get('Authorization') or self.headers.get('Cookie')):
             self.send_error(400)
             return
@@ -146,6 +147,13 @@ def inspect_request(items, expected):
                 row, = [json.loads(line) for line in text.splitlines() if line.startswith('{')]
                 value = row.get('值', 'unknown')
                 require(row['状态'] == ('待核验' if value == 'unknown' else '已核验'), 'status')
+                require(row['对象'] == 'driver / version', 'subject')
+                if value == 'unknown':
+                    require(not {'值', '依据', '修订', '更正'}.intersection(row), 'unverified evidence')
+                else:
+                    source, revision = {'6': ('wire-original', 'wire-0'), '7': ('wire-correction', 'wire-1')}[value]
+                    require(row.get('依据') == [source] and row.get('修订') == revision
+                            and row.get('更正', False) is (value == '7'), 'evidence mismatch')
                 observed.append((item['role'], value))
     require(observed == expected, 'wire-history')
     return [value for role, value in observed if role == 'developer']
@@ -180,12 +188,12 @@ def probe(codex, package, server, home):
             (resumed if resume else fresh).append(values)
             if sid == original:
                 history = expected + [('assistant', f'fixture-answer-{before}')]
-    return dict(cli=VERSION, package='0.10.1', hook='UserPromptSubmit', provider='loopback-stub',
+    return dict(cli=VERSION, package=PACKAGE_VERSION, hook='UserPromptSubmit', provider='loopback-stub',
                 requests=len(server.requests), modelCalls=0, fresh=fresh, resumed=resumed,
                 userAndAssistantHistoryPreserved=True, staleOnResume=any(len(row) > 1 for row in resumed))
 
 
-def main():
+def main(operation=probe):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', type=Path, default=os.getenv('MEMORY_GUARD_TEST_PACKAGE') or
                         Path.home() / '.hindsight/coding-agents')
@@ -200,7 +208,7 @@ def main():
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            return probe(codex.resolve(strict=True), args.package.resolve(strict=True), server, Path(temp).resolve())
+            return operation(codex.resolve(strict=True), args.package.resolve(strict=True), server, Path(temp).resolve())
         finally:
             server.shutdown()
             worker.join()
