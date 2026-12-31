@@ -1,10 +1,12 @@
 """Check the read-only review with synthetic counts and no model or service."""
 from copy import deepcopy
+from dataclasses import asdict, replace
 import json
 import unittest
 
 from memory_guard.evaluation import freeze, ratio, score
-from memory_guard.readiness import assess_readiness
+from memory_guard.ledger import fingerprint
+from memory_guard.readiness import HostTimingReview, assess_readiness
 
 
 def regression():
@@ -37,12 +39,19 @@ class ReadinessTests(unittest.TestCase):
     def setUp(self):
         self.report = regression()
         self.key, self.run = holdout()
-        self.timing = dict(split='host-recall', complete=True,
-                           samples=[dict(client=c, phase='ordinary', ms=1500, outcome='hit')
-                                    for c in ('dsh', 'codex')])
+        # Hypothetical trusted capture. The real bridge receipts are diagnostic.
+        self.report['files'] = {'memory_guard/reader.py': 'c' * 64}
+        self.plan = tuple((f'{c}-{i}', c, 'private-project', 'ordinary')
+                          for i in range(20) for c in ('dsh', 'codex'))
+        self.timing = dict(split='host-recall', scope='prompt-through-injection', complete=True,
+                           run_id='fixture', candidate=fingerprint(self.report['files']),
+                           samples=[dict(id=uid, client=c, project=p, phase=phase, ms=1500, outcome='hit')
+                                    for uid, c, p, phase in self.plan])
+        self.review = HostTimingReview('fixture', fingerprint(self.report['files']), self.plan, fingerprint(self.timing))
 
     def assess(self, confirmed=True):
-        return assess_readiness(self.report, self.run, self.timing, pilot_confirmed=confirmed, manifest=self.key)
+        return assess_readiness(self.report, self.run, self.timing, pilot_confirmed=confirmed,
+                                manifest=self.key, timing_review=self.review)
 
     def test_boundary_sizes_and_no_mutation(self):
         before = deepcopy([self.report, self.key, self.run, self.timing])
@@ -262,6 +271,9 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn('repeated_source_or_intent', self.assess()['rollout']['reasons'])
 
     def test_latency_scope_empty_and_timeout(self):
+        # Keep the legacy unbound shape for diagnostic compatibility.
+        self.timing = dict(complete=True, samples=[dict(client=c, phase='ordinary', ms=1500, outcome='hit')
+                                                   for c in ('dsh', 'codex')])
         self.timing['split'] = 'synthetic-bridge'
         self.assertIn('host_recall_unmeasured', self.assess()['rollout']['reasons'])
         self.timing.update(split='host-recall', ordinary_p95_within_1500_ms=True)
@@ -276,3 +288,87 @@ class ReadinessTests(unittest.TestCase):
         self.assertFalse(data['rollout']['ready'])
         self.timing['samples'][0]['ms'] = float('nan')
         self.assertIn('invalid_timing', self.assess()['rollout']['reasons'])
+
+    def test_timing_requires_independent_host_review_even_with_valid_labels(self):
+        valid = self.review
+        self.assertNotIn('private-project', json.dumps(self.assess()))
+        for review in (None, True, asdict(valid), replace(valid, receipt_digest='0' * 64),
+                       replace(valid, run_id='another'), replace(valid, candidate='0' * 64),
+                       replace(valid, attempts=valid.attempts[::-1])):
+            self.review = review
+            verdict = self.assess()
+            self.assertFalse(verdict['latency']['host_recall'])
+            self.assertIn('host_recall_unmeasured', verdict['rollout']['reasons'])
+        self.review = valid
+        self.report['files']['other.py'] = 'b' * 64
+        self.assertFalse(self.assess()['rollout']['ready'])
+
+    def test_synthetic_or_relabelled_bridge_remains_diagnostic(self):
+        original = self.timing
+        for changes in [dict(split='synthetic-host-recall'), dict(split='synthetic-bridge'),
+                        dict(scope='local ledger'), dict(synthetic=True), dict(complete=1),
+                        dict(ordinary_p95_within_1500_ms=True), dict(production=True)]:
+            self.timing = dict(original, **changes)
+            self.review = replace(self.review, receipt_digest=fingerprint(self.timing))
+            verdict = self.assess()
+            self.assertEqual(verdict['latency']['ordinary']['dsh']['attempted'], 20)
+            self.assertFalse(verdict['latency']['host_recall'])
+            self.assertFalse(verdict['rollout']['ready'])
+
+    def test_timing_compares_measured_inventory_with_the_frozen_plan(self):
+        original = self.timing
+        for change in (lambda s: s.pop(), lambda s: s.append(s[0]), lambda s: s.reverse(),
+                       lambda s: s[0].update(id=s[2]['id']), lambda s: s[0].update(client='codex'),
+                       lambda s: s[0].update(project='other'), lambda s: s[0].update(phase='first'),
+                       lambda s: s[0].pop('id'), lambda s: s[0].update(ms=False),
+                       lambda s: s[0].update(outcome='unknown'), lambda s: s[0].pop('outcome')):
+            self.timing = deepcopy(original)
+            change(self.timing['samples'])
+            self.review = replace(self.review, receipt_digest=fingerprint(self.timing))
+            self.assertFalse(self.assess()['rollout']['ready'])
+        self.timing = original
+        self.timing['samples'][0]['ms'] = 100
+        self.review = replace(self.review, receipt_digest=fingerprint(original))
+        self.assertTrue(self.assess()['rollout']['ready'])
+        self.timing['samples'][0]['ms'] = 1
+        self.assertFalse(self.assess()['rollout']['ready'])
+
+    def test_repeated_or_single_attempt_cannot_establish_tail_latency(self):
+        for size in (1, 20):
+            self.timing['samples'] = self.timing['samples'][:2] * size
+            self.review = replace(self.review, attempts=self.plan[:2] * size, receipt_digest=fingerprint(self.timing))
+            self.assertFalse(self.assess()['rollout']['ready'])
+
+    def test_early_errors_cannot_replace_timely_injection(self):
+        for outcome in ('timeout', 'failure', 'empty', 'mismatch'):
+            for row in self.timing['samples'][2::2]:
+                row.update(ms=10, outcome=outcome)
+            self.review = replace(self.review, receipt_digest=fingerprint(self.timing))
+            result = self.assess()
+            stats = result['latency']['ordinary']['dsh']
+            self.assertEqual(stats['attempted'], 20)
+            self.assertEqual(stats['p95_ms'], 10)
+            self.assertEqual(stats['timely_hits'], ratio(1, 20))
+            self.assertIn('dsh_latency_unmet', result['rollout']['reasons'])
+            if outcome == 'mismatch':
+                self.assertIn('timing_mismatch', result['pilot']['reasons'])
+
+    def test_tail_includes_every_attempt_and_keeps_other_phases_separate(self):
+        rows = self.timing['samples']
+        rows[0].update(ms=1900, outcome='timeout')
+        rows.extend([dict(id='warm', client='dsh', project='p', phase='first', ms=5000, outcome='hit'),
+                     dict(id='empty', client='dsh', project='p', phase='expected_empty', ms=4000, outcome='empty')])
+        planned = self.plan + (('warm', 'dsh', 'p', 'first'), ('empty', 'dsh', 'p', 'expected_empty'))
+        self.review = replace(self.review, receipt_digest=fingerprint(self.timing), attempts=planned)
+        verdict = self.assess()
+        self.assertTrue(verdict['rollout']['ready'])
+        dsh = verdict['latency']['ordinary']['dsh']
+        self.assertEqual((dsh['attempted'], dsh['p95_ms'], dsh['timeouts'], dsh['empty']), (20, 1500, 1, 0))
+        self.assertEqual(dsh['timely_hits'], ratio(19, 20))
+        rows[-1]['outcome'] = 'hit'
+        rows[2].update(ms=1500.001)
+        self.review = replace(self.review, receipt_digest=fingerprint(self.timing))
+        verdict = self.assess()
+        self.assertEqual(verdict['latency']['ordinary']['dsh']['p95_ms'], 1500.001)
+        self.assertIn('dsh_latency_unmet', verdict['rollout']['reasons'])
+        self.assertIn('empty_probe_failed', verdict['rollout']['reasons'])

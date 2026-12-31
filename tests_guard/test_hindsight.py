@@ -121,6 +121,47 @@ class SourceChecks(unittest.IsolatedAsyncioTestCase):
         self.documents[self.spec.document_id] = original
         self.assertEqual((await request('context', query))['answer'], '待核验')
 
+    async def test_M006_host_search_requires_explicit_clearance_and_rechecks_injection(self):
+        await self.prepare()
+        hit = SimpleNamespace(id=self.spec.fact_id, fact_type='world')
+        recall = self.engine.recall_async = AsyncMock(return_value=SimpleNamespace(results=[hit]))
+        args = self.ledger, self.sources, self.specs
+        query = 'Desktop 当前版本号是多少？只答版本号。'
+        with self.assertRaises(ValueError):
+            VerifiedHostReader(*args, allow_mixed_recall=True)
+        for option in (None, lambda q: 1, lambda q: False):
+            host = VerifiedHostReader(*args, allow_mixed_recall=option)
+            await host.request('codex', 'alpha', 'context', query)
+            await host.request('codex', 'alpha', 'revision')
+        host = VerifiedHostReader(*args, allow_mixed_recall=lambda q: True)
+        await host.request('codex', 'alpha', 'context')
+        await host.request('codex', 'alpha', 'revision')
+        with self.assertRaises(PermissionError):
+            await host.request('dsh', 'alpha', 'context', query)
+        recall.assert_not_called()
+        preview = await host.request('codex', 'alpha', 'context', query)
+        self.assertEqual(preview['answer'], '7')
+        self.documents.clear()
+        with self.assertRaisesRegex(RuntimeError, 'before delivery'):
+            await host.request('codex', 'alpha', 'revision')
+        recall.assert_awaited_once_with(self.bank, query, fact_type=['world', 'experience', 'observation'],
+                                        max_tokens=2000, request_context=self.request)
+
+    async def test_M017_host_mixed_search_keeps_correction_even_when_engine_returns_old_fact(self):
+        fix = self.add_source('Desktop', '8', 'fix')
+        await self.prepare()
+        self.ledger.record(event_id='update', action='correct', expected=self.ledger.revision,
+                           **(await self.sources.resolve(fix))['record'])
+        hit = SimpleNamespace(id=self.spec.fact_id, fact_type='world')
+        self.engine.recall_async = AsyncMock(return_value=SimpleNamespace(results=[hit]))
+        host = VerifiedHostReader(self.ledger, self.sources, [self.spec, fix], allow_mixed_recall=lambda q: True)
+        query = 'Desktop 当前版本号是多少？只答版本号。'
+        current = await host.request('codex', 'alpha', 'context', query)
+        self.assertEqual(current['answer'], '8')
+        self.assertIn(fix.source, current['context'])
+        self.assertNotIn(self.spec.source, current['context'])
+        await host.request('codex', 'alpha', 'revision')
+
     async def test_host_channel_is_bound_to_one_scope_and_one_read(self):
         await self.prepare()
         for specs in ([self.spec, self.spec], [replace(self.spec, bank_id='different')]):

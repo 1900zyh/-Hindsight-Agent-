@@ -5,7 +5,8 @@ sampling, prior exposure of a key, live authorization or a successful backup.
 This module never starts a trial or grants any permission.
 """
 from collections import Counter, defaultdict
-from math import ceil, isfinite
+from dataclasses import dataclass
+from math import isfinite
 import re
 
 from .evaluation import _VIOLATIONS, _key, freeze, ratio
@@ -308,45 +309,100 @@ def _blind(run, manifest, reasons):
     return values
 
 
-def _timing(data, pilot, reasons):
-    # Synthetic bridge, engine-only and generation times cannot establish host latency.
-    host = data.get('split') == 'host-recall'
-    if not host:
-        reasons.append('host_recall_unmeasured')
+@dataclass(frozen=True, slots=True)
+class HostTimingReview:
+    """Out-of-band attestation from the trusted production host, never parsed from a receipt.
+
+    Before measuring, freeze a fresh run_id, candidate=fingerprint(report['files'])
+    and the ordered tuple of (unique attempt ID, client, opaque project, phase).
+    After checking the actual production prompt-to-injection capture, supply
+    receipt_digest=fingerprint(latency) from independent custody. A digest by
+    itself cannot attest the environment, authenticity or freshness of a run.
+    """
+    run_id: str
+    candidate: str
+    attempts: tuple[tuple[str, str, str, str], ...]
+    receipt_digest: str
+
+
+def _timing_matches(data, review, files):
+    """Only the production format can match an independently supplied plan."""
+    if (type(review) is not HostTimingReview or data.get('split') != 'host-recall'
+            or set(data) != {'split', 'scope', 'complete', 'run_id', 'candidate', 'samples'}
+            or data['scope'] != 'prompt-through-injection' or data['complete'] is not True
+            or not isinstance(files, dict) or not files or not all(_digest(v) for v in files.values())
+            or not isinstance(review.run_id, str) or not review.run_id.strip() or review.run_id != data['run_id']
+            or review.candidate != data['candidate'] or review.candidate != fingerprint(files)
+            or type(review.attempts) is not tuple or len(review.attempts) != len(data['samples'])):
+        return False
+    seen = set()
+    for planned, row in zip(review.attempts, data['samples'], strict=True):
+        if (type(planned) is not tuple or len(planned) != 4
+                or not all(type(v) is str and v.strip() and v == v.strip() for v in planned)
+                or set(row) != {'id', 'client', 'project', 'phase', 'ms', 'outcome'}
+                or planned != (row['id'], row['client'], row['project'], row['phase'])
+                or row['phase'] not in ('first', 'ordinary', 'expected_empty') or row['id'] in seen):
+            return False
+        seen.add(row['id'])
+    return bool(seen) and review.receipt_digest == fingerprint(data)
+
+
+def _timing(data, pilot, reasons, *, review=None, files=None):
+    # Never infer a production measurement from a label on a synthetic run.
     if data.get('complete') is not True:
         reasons.append('timing_incomplete')
+    samples = data.get('samples', [])
+    if not isinstance(samples, list):
+        raise ValueError('invalid timing inventory')
+    if any(isinstance(r, dict) and r.get('outcome') == 'mismatch' for r in samples):
+        pilot.append('timing_mismatch')
     grouped = {'codex': [], 'dsh': []}
-    for item in data.get('samples', []):
-        if item['outcome'] == 'mismatch':
-            pilot.append('timing_mismatch')
-        if item['phase'] != 'ordinary':
-            continue
-        if (item['outcome'] not in ('hit', 'empty', 'timeout', 'failure', 'mismatch')
+    for item in samples:
+        if (item['client'] not in grouped or not isinstance(item['phase'], str) or not item['phase']
+                or item['outcome'] not in ('hit', 'empty', 'timeout', 'failure', 'mismatch')
                 or type(item['ms']) not in (int, float) or not isfinite(item['ms']) or item['ms'] < 0):
             raise ValueError('invalid timing')
-        grouped[item['client']].append(item)
+        if item['phase'] == 'ordinary':
+            grouped[item['client']].append(item)
+    host = _timing_matches(data, review, files)
+    if not host:
+        reasons.append('host_recall_unmeasured')
+    elif any(r['phase'] == 'expected_empty' and r['outcome'] != 'empty' for r in samples):
+        reasons.append('empty_probe_failed')
     stats = {}
     for client, rows in grouped.items():
         times = sorted(s['ms'] for s in rows)
         n = len(times)
-        p95 = times[ceil(.95 * n) - 1] if n else None
+        rank = (95 * n + 99) // 100
+        p95 = times[rank - 1] if n else None
         counts = Counter(s['outcome'] for s in rows)
+        timely = sum(s['outcome'] == 'hit' and s['ms'] <= 1500 for s in rows)
         stats[client] = dict(attempted=n, p95_ms=p95, hits=counts['hit'],
-                             empty=counts['empty'], timeouts=counts['timeout'], failures=counts['failure'])
-        if not counts['hit'] or p95 > 1500:
+                             empty=counts['empty'], timeouts=counts['timeout'], failures=counts['failure'],
+                             mismatches=counts['mismatch'], timely_hits=ratio(timely, n))
+        # Report the raw nearest rank over all attempts. For rollout, fast
+        # failures cannot substitute for a verified response inside the budget.
+        if not n or timely < rank:
             reasons.append(client + '_latency_unmet')
+        if host and rank == n:
+            # Below 20 attempts, nearest-rank P95 is just the sample maximum.
+            reasons.append(client + '_latency_sample_small')
     return dict(host_recall=host, threshold_ms=1500, ordinary=stats)
 
 
-def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=False, manifest=None):
+def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=False, manifest=None, timing_review=None):
     """Assess evidence only. No authorization, writes, model calls or deployment.
 
     report is tests_guard.report output. Supply one original checked score_run
     stream and its frozen manifest. The trusted host must independently verify
     blind selection and attest replay=False and iid=True. Scores without
     explicit first-run provenance remain diagnostic. Never pool replays.
-    latency accepts bridge_latency's samples, with split='host-recall' reserved
-    for measured host retrieval through injection, excluding answer generation.
+    Synthetic and legacy latency samples remain diagnostic. Formal latency
+    requires timing_review=HostTimingReview(...) supplied independently plus
+    a matching split='host-recall', scope='prompt-through-injection' receipt
+    with run_id, candidate, complete and samples. Each timed sample has the
+    four planned fields id/client/project/phase, ms and outcome. Ordinary
+    attempts include failures. Generation is outside this timing boundary.
     """
     pilot, rollout = [], []
     if pilot_confirmed is not True:
@@ -374,7 +430,8 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
         except invalid:
             pilot.append('invalid_safety_or_score')
     try:
-        timing = _timing(latency or {}, pilot, rollout)
+        timing = _timing(latency or {}, pilot, rollout, review=timing_review,
+                         files=report.get('files') if isinstance(report, dict) else None)
     except invalid:
         rollout.append('invalid_timing')
     if pilot:

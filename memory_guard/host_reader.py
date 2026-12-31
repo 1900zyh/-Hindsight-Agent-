@@ -11,21 +11,32 @@ from .calendar_read import read_calendar
 from .delivery import deliver
 from .hindsight import SourceSpec
 from .reader import _state, read_verified, stream_verified
+from .retrieval import RecallGate
 
 
 class VerifiedHostReader:
-    def __init__(self, ledger, sources, specs, *, branch='', time_zone=None):
+    def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None):
+        """Optionally rank reviewed sources for queries the host clears for search.
+
+        The predicate runs before sending any query to the engine, which may
+        use an external embedding provider. Only a literal True opts in.
+        Calendar and pinned reads keep their existing verification path.
+        """
         self._ledger, self._sources = ledger, sources
         self._scope, self._bank = ledger.scope, sources.bank
         self._engine, self._request = sources.engine, sources.request
         self._branch, self._zone = branch, time_zone
         self._specs = tuple(specs)
+        self._allow_mixed_recall = allow_mixed_recall
         self._busy = False
         self._pending = None
         if (not isinstance(branch, str) or sources.scope != self._scope or
+                (allow_mixed_recall is not None and not callable(allow_mixed_recall)) or
                 any(type(s) is not SourceSpec or s.scope != self._scope or s.bank_id != self._bank
                     for s in self._specs) or len({s.source for s in self._specs}) != len(self._specs)):
             raise ValueError('invalid host binding')
+        self._recall = (RecallGate(ledger, sources, self._specs, branch=branch)
+                        if allow_mixed_recall is not None else None)
 
     def _check(self, client, project, branch):
         if ((client, project, branch) != (self._scope.client, self._scope.project, self._branch)
@@ -56,6 +67,11 @@ class VerifiedHostReader:
                 raise ValueError('invalid host read')
             # Never use current source data to fill a historical gap.
             snapshot = read_calendar(self._ledger, query, branch=branch, time_zone=self._zone, budget=1800)
+            if (snapshot is None and query.strip() and self._recall is not None
+                    and self._allow_mixed_recall(query) is True):
+                # Leave time for the gateway to receive an explicit timeout
+                # instead of letting the pending request exceed its deadline.
+                snapshot = await self._recall.recall(query, mixed=True, timeout=2.5)
             if snapshot is None:
                 snapshot = await read_verified(self._ledger, self._sources, self._specs, query, branch=branch)
             response = dict(revision=snapshot['revision'], context=snapshot['context'])

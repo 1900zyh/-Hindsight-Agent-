@@ -11,7 +11,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,11 @@ CREATE TABLE IF NOT EXISTS evidence (
 );
 CREATE INDEX IF NOT EXISTS evidence_preference ON evidence(pref, value);
 CREATE INDEX IF NOT EXISTS evidence_turn ON evidence(turn);
+CREATE TABLE IF NOT EXISTS preference_revisions (
+    turn TEXT NOT NULL, version TEXT NOT NULL, snapshot TEXT NOT NULL, current INTEGER NOT NULL CHECK(current IN (0,1)),
+    PRIMARY KEY(turn,version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS preference_current ON preference_revisions(turn) WHERE current=1;
 CREATE TABLE IF NOT EXISTS counters (reason TEXT PRIMARY KEY, n INTEGER);
 """
 _REDACTED = '[redacted]'
@@ -185,6 +190,7 @@ class PrivacyStore:
         self._db.executemany('INSERT OR IGNORE INTO blocked VALUES(?)', ((t,) for t in affected))
         # Do not extend a reviewed erasure to an unrelated blocked source.
         self._db.executemany('DELETE FROM evidence WHERE turn=?', ((t,) for t in affected))
+        self._db.executemany('DELETE FROM preference_revisions WHERE turn=?', ((t,) for t in affected))
         self._db.executemany('DELETE FROM manual WHERE turn=?', ((t,) for t in affected))
         return affected
 
@@ -316,6 +322,62 @@ class PrivacyStore:
                     result[name] = value
         return result
 
+    def _current_revision(self, turn):
+        # A preview can open an older file without creating or migrating it.
+        if not self._db.execute("SELECT 1 FROM sqlite_master WHERE name='preference_revisions'").fetchone():
+            return None
+        row = self._db.execute('SELECT version,snapshot FROM preference_revisions WHERE turn=? AND current=1',
+                               (turn,)).fetchone()
+        return tuple(row) if row else None
+
+    def _review_revision(self, turn, previous, revisions, *, preview):
+        """Bind the independently looked-up original before spending a judgment.
+
+        A revision applies to all automatic evidence from this turn. A batch
+        need not contain every key from that turn, much less the entire project.
+        Version labels are opaque. A retired one cannot win a later replay.
+        """
+        with nullcontext() if preview else self._write():
+            current = self._current_revision(turn)
+            if current != previous:
+                return 'stale'
+            if self._deny_reason(turn, (), None, None, False):
+                return 'excluded'
+            (version, snapshot), (quote, scope) = next(iter(revisions.items()))
+            if len(revisions) == 1 and current == (version, snapshot):
+                return None
+            legacy = [] if current else self._db.execute(
+                'SELECT DISTINCT source_version,quote_digest,scope FROM evidence WHERE turn=?', (turn,)).fetchall()
+            legacy_conflict = any(_digest(old) == version and saved_quote and (saved_quote, saved_scope) != (quote, scope)
+                                  for old, saved_quote, saved_scope in legacy)
+            if len(revisions) != 1 or (current and current[0] == version) or legacy_conflict:
+                # Incompatible originals in a batch, or reuse of a version
+                # for changed evidence. Invalidate any in-flight judgment too.
+                if not preview:
+                    self._db.execute('DELETE FROM evidence WHERE turn=?', (turn,))
+                    self._db.execute("UPDATE preference_revisions SET snapshot='' WHERE turn=? AND current=1", (turn,))
+                    if not current and len(revisions) == 1:
+                        self._db.execute("INSERT INTO preference_revisions VALUES (?,?,'',1)", (turn, version))
+                        self._db.executemany("INSERT OR IGNORE INTO preference_revisions VALUES (?,?,'',0)",
+                                             ((turn, _digest(old)) for old, _, _ in legacy))
+                return 'conflict'
+            if current and self._db.execute('SELECT 1 FROM preference_revisions WHERE turn=? AND version=?',
+                                            (turn, version)).fetchone():
+                return 'stale'
+            if not preview:
+                # Before revision tracking, the evidence rows themselves
+                # contain the prior version. Keep their opaque replay barriers.
+                prior = {old for old, _, _ in legacy if _digest(old) != version}
+                self._db.executemany("INSERT INTO preference_revisions VALUES (?,?,'',0)",
+                                     ((turn, _digest(old)) for old in prior))
+                self._db.executemany('DELETE FROM evidence WHERE turn=? AND source_version=?',
+                                     ((turn, old) for old in prior))
+                self._db.execute('UPDATE preference_revisions SET current=0 WHERE turn=? AND current=1', (turn,))
+                self._db.execute('INSERT INTO preference_revisions VALUES (?,?,?,1)', (turn, version, snapshot))
+                if current:
+                    self._db.execute('DELETE FROM evidence WHERE turn=?', (turn,))
+        return None
+
     def retire_source(self, turn_id: str, key: str, context: str, reason: str) -> None:
         """A failed host recheck must not leave a previous automatic verdict live."""
         if reason not in ('source_mismatch', 'lookup_failed', 'conflict'):
@@ -384,7 +446,8 @@ class PrivacyStore:
         return 'pending', dict(source=source, turn=turn, project=project, pref=pref,
                                name=name, scope=scope, value=value, direct=direct,
                                quote_digest=quote_digest, source_version=version, fingerprint=identity,
-                               old=old[0] if old else None, original=original, sensitive=sensitive)
+                               old=old[0] if old else None, original=original, sensitive=sensitive,
+                               revision=record.get('_revision'))
 
     def _save(self, item: dict, route: dict, analyze: Callable | None) -> str:
         decision = 'accepted' if item['quote_digest'] else 'unverified'
@@ -407,6 +470,8 @@ class PrivacyStore:
             if self.settings() != route or self._withdrawn(item['pref']) or self._deny_reason(
                     item['turn'], (), None, None, False):
                 return 'excluded'
+            if item['revision'] and self._current_revision(item['turn']) != item['revision']:
+                return 'stale'
             current = self._db.execute('SELECT fingerprint FROM evidence WHERE source=?', (item['source'],)).fetchone()
             if (current[0] if current else None) != item['old']:
                 return 'stale'
@@ -488,6 +553,9 @@ class PrivacyStore:
         processed = calls = 0
         if not dry_run and not paused:
             for index, item in pending.values():
+                if item['revision'] and self._current_revision(item['turn']) != item['revision']:
+                    outcomes[index] = 'stale'
+                    continue
                 if self.settings() != route or self._withdrawn(item['pref']) or self._deny_reason(
                         item['turn'], (), None, None, False):
                     outcomes[index] = 'excluded'

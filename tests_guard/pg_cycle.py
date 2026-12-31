@@ -66,17 +66,17 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         self.scope = self.ledger.scope
         await self.open_engine()
 
-    async def client_host(self, root):
+    async def client_host(self, root, helper, *args):
         if self.package is None:
             raise ValueError('a reviewed coding-agents fixture is required')
         root.mkdir()
-        helper = Path(__file__).with_name('pg_cycle_clients.mjs')
+        helper = Path(__file__).with_name(helper)
         env = {k: v for k, v in os.environ.items() if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR'}}
         for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP', 'TMPDIR'):
             env[key] = str(root)
         child = await asyncio.create_subprocess_exec(
             'node', str(helper), str(root), str(self.package), sys.executable,
-            self.client, self.scope.project, self.old.source, cwd=root, env=env,
+            self.client, self.scope.project, *args, cwd=root, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
@@ -400,7 +400,7 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         sequence = ['first_chunk']
         readings = []
         self.manifest = [self.old]
-        child = await self.client_host(root / ('client-host-' + self.client))
+        child = await self.client_host(root / ('client-host-' + self.client), 'pg_cycle_clients.mjs', self.old.source)
         client_readings = await self.client_read(child, 'initial', self.old)
 
         async def held(**kwargs):

@@ -98,6 +98,7 @@ def pending_fixture():
 
 class RecallExperiment(unittest.IsolatedAsyncioTestCase):
     database = model_dir = bank_name = None
+    client = 'dsh'
     evidence = []
 
     @classmethod
@@ -147,7 +148,7 @@ class RecallExperiment(unittest.IsolatedAsyncioTestCase):
         engine._cross_encoder_reranker = CrossEncoderReranker(RRFPassthroughCrossEncoder())
         engine.embeddings = self.embeddings
         self.bank = self.bank_name or self._testMethodName
-        self.scope = Scope('dsh', self.bank)
+        self.scope = Scope(self.client, self.bank)
         await self.db.execute('INSERT INTO banks(bank_id) VALUES($1)', self.bank)
         self.sources = HindsightSources(engine, RequestContext(internal=True), self.scope, self.bank)
         self.names, self.rows, self.specs, self.lineage, self.timestamps = {}, {}, {}, {}, {}
@@ -190,13 +191,15 @@ class RecallExperiment(unittest.IsolatedAsyncioTestCase):
         self.pending = await self.db.fetchval('''SELECT count(*) FROM memory_units WHERE bank_id=$1
             AND fact_type='world' AND consolidated_at IS NULL''', self.bank)
 
-    async def register(self, manifests):
+    async def register(self, manifests, *, home=None):
         # Manifests come from the retained originals before either retrieval.
         # Only an explicit correction changes the authority of a live old source.
         from memory_guard.hindsight import SourceSpec
-        home = tempfile.TemporaryDirectory()
-        self.addCleanup(home.cleanup)
-        self.ledger = Ledger(home.name, self.scope, clock=AS_OF.timestamp, create=True)
+        if home is None:
+            temp = tempfile.TemporaryDirectory()
+            self.addCleanup(temp.cleanup)
+            home = temp.name
+        self.ledger = Ledger(home, self.scope, clock=AS_OF.timestamp, create=True)
         for label, claim, value, action, *evidence_kind in manifests:
             key, kind, text = self.rows[label]
             spec = SourceSpec(self.scope, self.bank, claim, value, self.documents[label], 'r1', key,
@@ -206,7 +209,7 @@ class RecallExperiment(unittest.IsolatedAsyncioTestCase):
             self.ledger.record(event_id=label, action=action, expected=self.ledger.revision,
                                effective=self.timestamps[label].timestamp(), **checked['record'])
             self.specs[label] = spec
-        self.ledger = Ledger(home.name, self.scope, clock=AS_OF.timestamp)
+        self.ledger = Ledger(home, self.scope, clock=AS_OF.timestamp)
 
     async def project(self, query, labels):
         # The gate has the full reviewed manifest. It has to follow the actual
@@ -470,9 +473,15 @@ def run_isolated(case, description):
     environment.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei', HINDSIGHT_API_RERANKER_PROVIDER='rrf',
                        HINDSIGHT_API_RECALL_TRACE_RERANKER_PROVIDER='true', HF_HUB_OFFLINE='1',
                        TRANSFORMERS_OFFLINE='1', PYTHON_DOTENV_DISABLED='1')
+    if getattr(case, 'package', False) is None:
+        path = os.environ.get('MEMORY_GUARD_TEST_PACKAGE')
+        if not path:
+            parser.error('set MEMORY_GUARD_TEST_PACKAGE to the reviewed coding-agents package')
+        case.package = Path(path).resolve(strict=True)
     with patch.dict(os.environ, environment, clear=True), _cluster(options.pg_bin.resolve()) as database:
         case.database = database
         case.model_dir = options.model_dir.resolve()
+        os.environ.update({key: str(database[0].parent) for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA')})
 
         def offline(event, args):
             if event == 'socket.connect' and args[1][:2] != ('127.0.0.1', database[1]['port']):

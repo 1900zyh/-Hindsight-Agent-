@@ -45,9 +45,9 @@ class PairedRecall(unittest.IsolatedAsyncioTestCase):
     database = model_dir = None
     evidence = []
 
-    async def copy(self, name, encoder, rows, manifests):
+    async def copy(self, name, encoder, rows, manifests, *, client='dsh', bank=None, home=None):
         data, settings = self.database
-        db_name = {'observations': 'baseline', 'mixed': 'candidate'}[name]
+        db_name = {'observations': 'baseline', 'mixed': 'candidate', 'codex': 'codex', 'dsh': 'dsh'}[name]
         import asyncpg
         admin = await asyncpg.connect(**settings)
         try:
@@ -57,7 +57,7 @@ class PairedRecall(unittest.IsolatedAsyncioTestCase):
             await admin.close()
         side = pg_recall.RecallExperiment()
         side.database = data, dict(settings, database=db_name)
-        side.bank_name = 'paired-' + db_name
+        side.client, side.bank_name = client, bank or 'paired-' + db_name
         side.embeddings = encoder
         # All fixture cleanups run on the same event loop, even on a failed setup.
         side.addCleanup = self.addCleanup
@@ -67,7 +67,7 @@ class PairedRecall(unittest.IsolatedAsyncioTestCase):
         documents = {row[0]: f'{db_name}-{i}' for i, row in enumerate(rows, 1)}
         await side.seed(rows, documents=documents)
         self.assertEqual((side.pending, side.counts), (43, {'world': 43}))
-        await side.register(manifests)
+        await side.register(manifests, home=home)
         async with side.engine._backend.acquire() as conn:
             self.assertEqual(await conn.fetchval('SELECT current_database()'), db_name)
             self.assertEqual(await conn.fetchval('SELECT count(*) FROM banks'), 1)

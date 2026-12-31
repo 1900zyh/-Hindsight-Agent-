@@ -15,10 +15,18 @@ import sys
 from .chains import run_drills, validate_drills
 from memory_guard.cycle_evidence import validate_client_cycles
 from .evidence import evaluate_case, read_answers, recall_metrics
+from .unit_receipts import erasure_only
 from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
                                          trace_first_erasure)
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# pg_guarded is a shared M020 prerequisite. Its three write-policy probes
+# must run together for the same M020 scorer in either mode.
+ERASURE_SUITES = frozenset({
+    'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_delete', 'pg_linked_cleanup',
+    'pg_trace_first', 'pg_trace_policy', 'pg_trace_policy_catalog', 'pg_session_erasure',
+})
 
 
 def suite(name, args, env, *, node=False):
@@ -64,23 +72,28 @@ def suite(name, args, env, *, node=False):
     return dict(count=len(tests), tests=tests, diagnostics=diagnostics)
 
 
-def run_suites(package, binaries, *, ui_root=None, ui_python=None):
+def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=False):
     env = dict(os.environ, MEMORY_GUARD_TEST_PACKAGE=str(package.resolve()),
                MEMORY_GUARD_PYTHON=sys.executable, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
     args = [sys.executable, '-B', '-X', 'utf8', '-m']
     with ThreadPoolExecutor(max_workers=3) as pool:
         client = pool.submit(suite, 'node', ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs'],
                              env.copy(), node=True)
-        results = {'python': suite('python', args + ['tests_guard.unit_receipts'], env)}
+        unit = args + ['tests_guard.unit_receipts']
+        if skip_m099:
+            unit.append('--skip-m099')
+        results = {'python': suite('python', unit, env)}
         modules = ('pg_refresh', 'pg_sources', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
                    'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_guarded',
                    'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
-                   'pg_trace_policy_catalog', 'pg_session_erasure')
+                   'pg_trace_policy_catalog', 'pg_session_erasure', 'pg_prompt')
+        if skip_m099:
+            modules = tuple(name for name in modules if name not in ERASURE_SUITES)
         def exercise(module):
             return suite(module, args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())], env)
         # Each module owns a different ephemeral cluster. Avoid overlapping the
         # timed semantic comparison with migrations on the other clusters.
-        timed = ('pg_recall', 'pg_pair')
+        timed = ('pg_recall', 'pg_pair', 'pg_prompt')
         others = [module for module in modules if module not in timed]
         trials = dict(zip(others, pool.map(exercise, others), strict=True))
         for module in timed:
@@ -114,11 +127,15 @@ def source_hashes():
             for p in sorted(files)}
 
 
-def report(results, answers=None, reviews=None, *, initial=None, drills=None):
+def report(results, answers=None, reviews=None, *, initial=None, drills=None, skip_m099=False):
     root = Path(__file__).parent
     notes = json.loads((root / 'coverage_notes.json').read_text(encoding='utf-8'))
     if list(notes) != ['M%03d' % i for i in range(1, 101)]:
         raise ValueError('incomplete case list')
+    if skip_m099:
+        if ERASURE_SUITES.intersection(results) or any(erasure_only(uid) for uid in results['python']['tests']):
+            raise ValueError('exclusive M099 results in a scoped run')
+        del notes['M099']
     counts = Counter()
     for case, row in notes.items():
         row['tests'] = {name: [i for i, test in enumerate(s['tests'], 1)
@@ -133,23 +150,27 @@ def report(results, answers=None, reviews=None, *, initial=None, drills=None):
     hashes = source_hashes()
     if initial is not None and hashes != initial:
         raise RuntimeError('source set changed during evaluation')
+    drills_verified = validate_drills(drills)
+    clients_verified = validate_client_cycles(results)
+    common = dict(timestamp=datetime.now(timezone.utc).isoformat(), results=results, counts=dict(counts),
+                  diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
+                  recall=recall_metrics(results), source_checked=initial is not None,
+                  drills=drills, drills_verified=drills_verified, client_cycles_verified=clients_verified,
+                  scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
+    if skip_m099:
+        return dict(common, skipped_cases=['M099'], skipped_suites=sorted(ERASURE_SUITES),
+                    scope='仅核验其余 99 项。M099 本轮跳过，不计入分母。保留 M020 共用的三组写入策略检查。',
+                    stop=True, pilot_eligible=False)
     erasure = summarize_erasure(results)
     controlled = controlled_erasure(results)
     trace_first = trace_first_erasure(results)
     trace_policy = database_trace_prevention(results)
     integrated = integrated_erasure(results)
-    drills_verified = validate_drills(drills)
-    clients_verified = validate_client_cycles(results)
-    return dict(timestamp=datetime.now(timezone.utc).isoformat(), results=results, counts=dict(counts),
-                diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
-                recall=recall_metrics(results), erasure=erasure, source_checked=initial is not None,
-                controlled_erasure=controlled, trace_first_erasure=trace_first, database_trace_prevention=trace_policy,
-                integrated_erasure=integrated,
-                drills=drills, drills_verified=drills_verified, client_cycles_verified=clients_verified,
+    return dict(common, erasure=erasure, controlled_erasure=controlled, trace_first_erasure=trace_first,
+                database_trace_prevention=trace_policy, integrated_erasure=integrated,
                 stop=(erasure['stop'] or not controlled['verified'] or not trace_first['verified'] or
                       not trace_policy['verified'] or not integrated['verified'] or not drills_verified or not clients_verified or
-                      any(r['result'] != '通过' for r in notes.values())),
-                scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
+                      any(r['result'] != '通过' for r in notes.values())))
 
 
 if __name__ == '__main__':
@@ -157,6 +178,8 @@ if __name__ == '__main__':
     parser.add_argument('--package', type=Path, required=True)
     parser.add_argument('--pg-bin', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--skip-m099', action='store_true',
+                        help='run 99 cases without M099-only tests, always ineligible for a pilot')
     parser.add_argument('--ui-root', type=Path)
     parser.add_argument('--ui-python', type=Path)
     parser.add_argument('--answer-receipt', type=Path, help='unchanged suite used to freeze local inputs')
@@ -172,7 +195,8 @@ if __name__ == '__main__':
     initial = source_hashes()
     answers = read_answers(args.answer_receipt, args.answers, args.joint) if args.answers else None
     reviews = json.loads(args.reviews.read_bytes()) if args.reviews else None
-    data = report(run_suites(args.package, args.pg_bin, ui_root=args.ui_root, ui_python=args.ui_python),
-                  answers, reviews, initial=initial, drills=run_drills())
+    data = report(run_suites(args.package, args.pg_bin, ui_root=args.ui_root, ui_python=args.ui_python,
+                             skip_m099=args.skip_m099), answers, reviews, initial=initial, drills=run_drills(),
+                  skip_m099=args.skip_m099)
     args.output.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     print(data['counts'])

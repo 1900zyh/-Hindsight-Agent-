@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import KW_ONLY, dataclass, field
 
 from .ledger import encode, identifier
-from .privacy import PrivacyStore
+from .privacy import PrivacyStore, _clean, _digest
 
 
 def turn_key(project: str, turn_id: str) -> str:
@@ -155,7 +155,11 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
     stop even this lookup. Only the minimal, verified text can reach analyze, which
     may accept or reject a candidate but cannot substitute a different value.
     """
+    if mode not in ('incremental', 'full', 'reanalyze') or type(dry_run) is not bool or (
+            budget is not None and (type(budget) is not int or budget < 0)):
+        raise ValueError('Invalid scan options')
     rows, positions, outcomes = [], [], []
+    previous, snapshots = {}, {}
     for candidate in candidates:
         if not isinstance(candidate, PreferenceCandidate):
             raise TypeError('Expected a PreferenceCandidate')
@@ -167,6 +171,9 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
         if store._withdrawn(store._pref(candidate.key, candidate.context)):
             outcomes.append('withdrawn')
             continue
+        ref = store.turn_ref(turn)
+        if ref not in previous:
+            previous[ref] = store._current_revision(ref)
         try:
             source = lookup(store.client, candidate.project, candidate.turn_id)
         except (OSError, LookupError):
@@ -190,6 +197,16 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
                        sensitive=source.sensitive)
             if row['record'] and store.allowed(turn, sources=parents, subagent=row['subagent']):
                 intent = _intent(candidate, source)
+                # Observe the host's whole original, even if the candidate
+                # is still based on the old quote. Never derive a revision
+                # from a candidate's key, proposed value or stale scope.
+                if (source.role == 'user' and source.origin == 'user_turn' and not source.quoted and source.text
+                        and all(_clean(v, source.sensitive) == v for v in (source.text, source.version, source.context))):
+                    scope = source.context.strip()
+                    quote = _digest(source.text)
+                    signature = _digest(quote, scope, str(source.chunked), str(source.temporary), str(source.project_only))
+                    row['_revision'] = (_digest(row['source_version'].strip()), signature)
+                    snapshots.setdefault(ref, {})[row['_revision']] = (quote, scope)
                 if intent in ('explicit', 'implicit'):
                     row.update(value=candidate.value, original=source.text, verified=True, role='user',
                                explicit=intent == 'explicit', cross_project=intent == 'explicit',
@@ -208,6 +225,21 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
         expected = envelope['value']
         result = analyze(envelope)
         return result is True or (isinstance(result, str) and result == expected)
+
+    # Only host-verified originals can supersede a previous version. An
+    # unchanged partial snapshot does not retire omitted keys or turns.
+    if snapshots and store.settings()['learning']:
+        decisions = {ref: store._review_revision(ref, previous[ref], versions, preview=dry_run)
+                     for ref, versions in snapshots.items()}
+        selected, indices = [], []
+        for index, row in zip(positions, rows, strict=True):
+            refusal = decisions.get(store.turn_ref(row['turn_id']))
+            if refusal and row.get('record', True) and not row.get('subagent'):
+                outcomes[index] = refusal
+            else:
+                selected.append(row)
+                indices.append(index)
+        rows, positions = selected, indices
 
     result = store.scan(rows, mode=mode, budget=budget, dry_run=dry_run,
                         analyze=judge if analyze is not None else None)

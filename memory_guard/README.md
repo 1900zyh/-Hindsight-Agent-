@@ -66,7 +66,10 @@ with TemporaryDirectory() as tmp:
 ### 保存前先检查来源
 
 - 宿主从已验证的客户端、项目、会话和分支取得作用域。命令行用于可信操作，不能把模型生成的 JSON 当作写入授权。项目、来源、事件和任务的标识使用无正文的稳定编号。账本按客户端和项目分开，隐私限制按客户端保存。
+- 已核实的同轮原话版本变更时，先停用原版本的自动偏好，再判断是否有预算处理新候选。若全局要求改为仅限绘图，旧值随即停用。预算不足时新候选等待重试。预览不写入，手工决定及其他轮次的依据继续保留。版本标签由宿主提供，已见过的旧版不能通过重放恢复。未见过的标签仍须由宿主确认时序，版本重用且原话冲突时需人工复查。
 - 每轮分配稳定的 `turn_id`，派生材料用 `sources` 列出父轮编号。禁记轮传 `record=false`，子会话传 `subagent=true`。被排除时返回 `excluded`。宿主还要在传给模型、写入队列、补交、学习和每次实际重试前调用 `PrivacyStore.guard`，结果为 `None` 时停止该项。直接调用 `Ledger.record` 或 `TaskStore.checkpoint` 时，须由宿主先做同样的检查并绑定 `turn_ref`。宿主未标注的转述可能无法追踪。
+
+正式计时需由可信宿主独立提供 `HostTimingReview`。测前冻结本轮标识、候选源码清单指纹和按序排列的尝试清单，每次记录唯一编号、客户端、不含正文的项目代号及阶段。测后由宿主核对从提问到注入的实际记录并独立保存回执指纹，再将复核对象作为 `timing_review` 传入。仅凭回执自报的标签或摘要无法确认来源。两端分别统计全部普通尝试，保留超时、失败和空结果。本实现把每端 20 次作为最低样本数，少于 20 次时最近秩 P95 就是最大值。另要求至少 95% 的普通尝试在 1,500 毫秒内命中，避免快速失败让 P95 看起来达标。该样本下限不保证统计代表性。
 - `Claim` 按对象、属性、环境、分支、构建和尝试次数区分事实。立项、代码、部署、验收、决定和配置分别要求 `registration`、`commit`、`runtime`、`test`、`decision` 和 `configuration` 来源。运行回执需要环境，测试回执需要构建和尝试编号。宿主负责核实这些回执的真实性。
 - 新事实使用 `fact`。真实变化用 `change` 保留原生效区间，记错后用 `correct` 排除错误历史，无替代值的撤回用 `withdraw`。后三种都要带当前项目的 `expected`。仅撤掉某份依据时用 `remove_source`。撤回和移除来源使用 `kind=user` 且不带替代值。重试保留原事件编号和内容，旧修订冲突时重读并核对变化。
 
@@ -125,10 +128,13 @@ $report.client_cycles_verified
 
 ### 核对组合测试
 
-在报告的 `results.<组名>.diagnostics` 中核对下列证据。测试使用合成数据。`pg_recall` 和 `pg_pair` 使用真实的本机 BGE 编码与 pgvector 检索，其余下表中的 PostgreSQL 测试使用预设的模型与向量响应。
+若本轮跳过 M099，在 `tests_guard.report` 命令后加 `--skip-m099`。此选项省略该项专用的单测及九组数据库检查，保留 M020 等用例所需的共用测试。报告按 99 项统计，`skipped_cases` 单列跳过项。此范围的报告始终保留停止标记，不能用于启动试点。
+
+在报告的 `results.<组名>.diagnostics` 中核对下列证据。测试使用合成数据。`pg_recall`、`pg_pair` 和 `pg_prompt` 使用真实的本机 BGE 编码与 pgvector 检索，其余下表中的 PostgreSQL 测试使用预设的模型与向量响应。
 
 | 组名 | 检查重点 |
 | --- | --- |
+| `pg_prompt` | 两端在独立库上按题交替运行。计时从驱动插件的提问事件开始，到收到核验后的注入文本为止。含 Codex 提问钩子进程启动或 DSH 已载入插件的调用、实际三类检索、原件核对和交付前复查。初始化、正式宿主和生成回答均在计时范围外。单列首次、43 次普通提问、预期无证据问题和人为引发的超时。 |
 | `pg_pair` | M006 在同一临时集群内创建两个数据库，分别配备独立项目库、引擎连接池、账本和来源。预置相同的 43 条世界事实和 0 条观察，按题交替两组执行顺序。对比只查观察与混合检索，均限制 2,000 令牌。程序核验原件后作答，不含事实提取或生成模型。 |
 | `pg_cycle` | 更正后有两种时序。`cycle` 先放行旧刷新，再重处理原件。`renumber-before-release` 等旧事实换号后才放行，另查已发文字的更正、旧片段拦截、工作线程重启和备份恢复。后一组由程序回答，单独保留各阶段原会话与新会话的结果。 |
 | `pg_history` | 同库保留旧观察及新旧事实，核对历史、当前和当时可知的差异。对照原始前五、实际注入和程序回答，检查撤回、依据丢失与交付前变更。 |
@@ -146,6 +152,8 @@ $report.client_cycles_verified
 ~~~powershell
 python -B -X utf8 -m tests_guard.pg_cycle --pg-bin $pg --package $pkg
 python -B -X utf8 -m tests_guard.pg_pair --pg-bin $pg
+$env:MEMORY_GUARD_TEST_PACKAGE = $pkg
+python -B -X utf8 -m tests_guard.pg_prompt --pg-bin $pg
 python -B -X utf8 -m tests_guard.pg_delete --pg-bin $pg
 python -B -X utf8 -m tests_guard.pg_trace_first --pg-bin $pg
 python -B -X utf8 -m tests_guard.pg_trace_policy --pg-bin $pg
