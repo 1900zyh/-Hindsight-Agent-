@@ -4,11 +4,30 @@ import unittest
 from unittest.mock import patch
 
 from memory_guard.readiness import assess_readiness
+from memory_guard.trial import _require_evidence
 from tests_guard import report
+from tests_guard.test_readiness import regression
 from tests_guard.unit_receipts import erasure_only, scoped_tests
 
 
 class ReportScopeTests(unittest.TestCase):
+    def test_skip_markers_veto_even_a_complete_inventory_with_a_clear_stop_flag(self):
+        full = regression()
+        self.assertTrue(assess_readiness(full, pilot_confirmed=True)['pilot']['ready'])
+        for marker in (dict(skipped_cases=['M099']), dict(skipped_suites=['pg_delete']),
+                       dict(skipped_cases=None), dict(skipped_suites=False),
+                       dict(pilot_eligible=False), dict(pilot_eligible=1), dict(pilot_eligible=None),
+                       dict(pilot_eligible=True, skipped_cases=['M099'])):
+            with self.subTest(marker=marker):
+                scoped = dict(full, **marker)
+                result = assess_readiness(scoped, pilot_confirmed=True)
+                self.assertEqual(result['regression']['passed'], 100)
+                self.assertIn('scoped_report', result['pilot']['reasons'])
+                self.assertFalse(result['pilot']['ready'])
+                self.assertFalse(result['rollout']['ready'])
+                with self.assertRaisesRegex(PermissionError, 'scoped report'):
+                    _require_evidence(scoped)
+
     def test_nested_units_keep_general_and_shared_coverage(self):
         def unit(uid):
             case = unittest.FunctionTestCase(lambda: None)

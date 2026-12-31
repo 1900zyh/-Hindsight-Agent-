@@ -10,11 +10,32 @@ from math import isfinite
 import re
 
 from .evaluation import _VIOLATIONS, _key, freeze, ratio
+from .decision_receipts import validate_decision_reads
+from .experience_receipts import validate_experience_reads
+from .resume_receipts import validate_task_reads
 from .ledger import fingerprint
 
 
 _TARGETS = {'top5': .95, 'current': .98, 'task': .95}
 _CASES = {'M%03d' % i for i in range(1, 101)}
+
+
+def _full_scope(report):
+    # Full reports omit the skip inventories. A copied row or an edited stop
+    # flag must never upgrade a scoped run, even with a malformed inventory.
+    return (isinstance(report, dict) and report.get('pilot_eligible', True) is True
+            and 'skipped_cases' not in report and 'skipped_suites' not in report)
+
+
+def _choice_receipt(receipt):
+    # Fixed display-only fixture from task_questions. Pin the new projection
+    # separately from the historical model answer and its automatic score.
+    return (isinstance(receipt, dict)
+            and set(receipt) == {'input_digest', 'method', 'model_calls', 'matched', 'text'}
+            and receipt['input_digest'] == '6f32ccd6a94d326817fe743670fd6d228b8c059c2a900383b16f966a886bc3ec'
+            and receipt['method'] == 'task' and receipt['matched'] is True
+            and type(receipt['model_calls']) is int and receipt['model_calls'] == 0
+            and receipt['text'] == '未完成任务有OPS-28 部署检查、UI-47 界面改版。请先选择一项，尚未执行任何操作。')
 
 
 def _digest(value):
@@ -40,6 +61,9 @@ def _answer_receipts(case, row, diagnostic):
         return False
     batch = row.get('responses', {})
     ids, raw, missed = (batch.get(k) for k in ('ids', 'raw_misses', 'misses'))
+    if 'current_program_only' in batch and (
+            case != 'M008' or ids != ['M008'] or not _choice_receipt(batch['current_program_only'])):
+        return False
     if (not ids or not all(isinstance(x, list) and len(set(x)) == len(x) for x in (ids, raw, missed))
             or any(uid != case and not uid.startswith(case + '-') for uid in ids)
             or not set(raw + missed).issubset(ids)):
@@ -101,7 +125,13 @@ def _test_index(suites, reasons):
 
 
 def _regression(report, reasons):
+    if not _full_scope(report):
+        reasons.append('scoped_report')
     scenarios, suites = report.get('scenarios', {}), report.get('results', {})
+    for name, verify in (('decision', validate_decision_reads), ('experience', validate_experience_reads),
+                         ('task', validate_task_reads)):
+        if report.get(name + '_reads_verified') is not True or not verify(suites):
+            reasons.append(name + '_reads_incomplete')
     diagnostic = report.get('diagnostic', {})
     if report.get('stop') is not False:
         reasons.append('regression_stop_or_unknown')

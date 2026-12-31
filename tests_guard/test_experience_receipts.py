@@ -1,7 +1,7 @@
 import unittest
 from copy import deepcopy
 
-from tests_guard.experience_receipts import (_CLIENTS, _PHASES, _SESSIONS, _SURFACES, _expected,
+from memory_guard.experience_receipts import (_CLIENTS, _PHASES, _SESSIONS, _SURFACES, _expected,
                                               validate_experience_reads)
 
 

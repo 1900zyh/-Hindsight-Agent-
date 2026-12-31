@@ -4,9 +4,12 @@ Real retain, consolidation, mixed recall and original reads in one disposable
 Hindsight 1.4.1 database. Scripted extraction, consolidation and vectors. The
 answer is produced by the host, with no model call or semantic quality claim.
 """
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta, timezone
 import json
+import os
+from pathlib import Path
 import re
 import unittest
 from unittest.mock import patch
@@ -15,14 +18,15 @@ from memory_guard import Claim, Ledger
 from memory_guard.answers import timeline
 from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import instant
-from memory_guard.reader import stream_verified
+from memory_guard.reader import read_verified, stream_verified
 from memory_guard.verified_history import recall_decision
-from . import pg_reprocess
+from . import pg_cycle, pg_reprocess
 
 
 ZONE = timezone(timedelta(hours=8))
 CURRENT = '离线同步目前采用什么方案？只答方案名。'
 PAST = '离线同步 6 月 2 日中午采用什么方案？只答方案名。'
+KNOWN = '离线同步 6 月 2 日中午当时能确认什么方案？只答方案名。'
 
 
 def day(d):
@@ -31,6 +35,13 @@ def day(d):
 
 class History(pg_reprocess.Reprocess):
     evidence = []
+    package = None
+    client_host = pg_cycle.CorrectionCycle.client_host
+    read_host_surfaces = pg_cycle.CorrectionCycle.read_host_surfaces
+
+    async def asyncSetUp(self):
+        self.client = 'dsh' if self._testMethodName.endswith('_dsh') else 'codex'
+        await super().asyncSetUp()
 
     async def source(self, doc, value):
         line = self.claim.label() + ' = ' + value
@@ -40,9 +51,9 @@ class History(pg_reprocess.Reprocess):
             [dict(document_id=doc, content=line, metadata=meta)], request_context=self.request)
         return SourceSpec(self.scope, self.bank, self.claim, value, doc, doc, key, kind='decision')
 
-    async def prepare(self):
+    async def prepare(self, branch='release'):
         from hindsight_api.engine.response_models import LLMCallResult
-        self.claim = Claim('离线同步', 'decision', branch='release')
+        self.claim = Claim('离线同步', 'decision', branch=branch)
         self.old = await self.source('record-a', '甲')
 
         async def observation(*, scope, messages, **kwargs):
@@ -118,6 +129,101 @@ class History(pg_reprocess.Reprocess):
                                   oldObservation=self.observation, newFact=self.new.fact_id,
                                   answers=answers, observationOnly=old_only, knownThen=then))
 
+    async def test_M088_M089_decision_read(self):
+        await self.decision_read()
+
+    async def test_M088_M089_decision_read_dsh(self):
+        await self.decision_read()
+
+    async def decision_read(self):
+        from memory_guard import host_reader
+
+        await self.prepare(branch='')
+        calls = list(self.script.calls)
+        reader = host_reader.VerifiedHostReader(self.ledger, self.sources, self.manifest,
+            time_zone='UTC+08:00', allow_decision_recall=lambda query: True)
+        root = self.database[0].parent / ('history-host-' + self.client)
+        child = await self.client_host(root, 'pg_history_clients.mjs')
+        readings = []
+        surfaces = ('hook', 'search', 'recall', 'reflect')
+
+        async def capture(*args, **kwargs):
+            result = await recall_decision(*args, **kwargs)
+            snapshots.append(result)
+            return result
+
+        for phase, query in (('current', CURRENT), ('past', PAST), ('known', KNOWN),
+                             ('timeout', PAST), ('invalidated', PAST), ('withdrawn', CURRENT)):
+            if phase == 'invalidated':
+                # Remove a real original between the two halves of a gateway read.
+                snapshot = await reader.request(self.client, self.bank, 'context', PAST)
+                self.assertEqual(snapshot['answer'], '甲')
+                removed = await self.engine.invalidate_memory_units(self.bank, [self.old.fact_id],
+                    reason='fixture', request_context=self.request)
+                self.assertEqual(removed[0].status, 'invalidated')
+                with self.assertRaises(RuntimeError):
+                    await reader.request(self.client, self.bank, 'revision')
+                # Recheck and quarantine the unavailable original before the
+                # same-session and new-session probes compare their revisions.
+                checked = await read_verified(self.ledger, self.sources, self.manifest)
+                self.assertEqual(checked['source_failures'], {self.old.source: 'invalidated'})
+                self.assertEqual(checked['injected'], [self.new.source])
+            if phase == 'withdrawn':
+                self.ledger.record(self.claim, source='recall', kind='user', event_id='recall',
+                                   action='withdraw', expected=self.ledger.revision)
+            timeout = (patch.object(self.engine, 'recall_async', side_effect=TimeoutError)
+                       if phase == 'timeout' else nullcontext())
+            with timeout, patch.object(host_reader, 'recall_decision', capture):
+                for session in ('same', 'new'):
+                    snapshots = []
+                    row = await self.read_host_surfaces(reader, child, phase, session, query)
+                    self.assertEqual(len(snapshots), len(surfaces), phase)
+                    self.assertEqual(set(row['observations']), set(surfaces))
+                    row['trace'] = {}
+                    for name, snap in zip(surfaces, snapshots, strict=True):
+                        point = row['observations'][name]
+                        expected = snap['context'] if phase == 'timeout' else json.loads(snap['context'])
+                        self.assertEqual(point, expected)
+                        self.assertEqual(row['answer'], snap['context'] if phase == 'timeout' else snap['answer'])
+                        self.assertEqual(row['revision'], snap['revision'])
+                        self.check_point(phase, snap, point)
+                        row['trace'][name] = {k: snap[k] for k in ('raw_top5_ids', 'injected', 'stage')}
+                    readings.append(row)
+        self.assertEqual(self.script.calls, calls)
+        self.evidence.append(dict(scenario='M088', stage='decision-read', client=self.client, bank=self.bank,
+                                  package='0.10.1', modelCalls=0, writeTools=0, binding='trusted-host-read',
+                                  transport='mcp-stdio' if self.client == 'codex' else 'dsh-native',
+                                  oldFact=self.old.fact_id, oldObservation=self.observation, newFact=self.new.fact_id,
+                                  oldSource=self.old.source, newSource=self.new.source, readings=readings))
+
+    def check_point(self, phase, snap, point):
+        spec = {'current': self.new, 'past': self.old}.get(phase)
+        self.assertEqual(snap['injected'], [spec.source] if spec else [])
+        if phase in ('current', 'past', 'known'):
+            self.assertCountEqual(snap['raw_top5_ids'], [self.old.fact_id, self.observation, self.new.fact_id])
+        if spec:
+            self.assertEqual((snap['stage'], snap['answer']), ('answered', spec.value))
+            self.assertEqual(point['口径'], '当前' if phase == 'current' else '按现有证据回看')
+            self.assertEqual(point['依据'], [spec.source])
+            self.assertEqual(point['值'], spec.value)
+            self.assertNotIn('甲' if phase == 'current' else '乙', snap['context'])
+            if phase == 'past':
+                self.assertIn('2026-06-05', point['入库'])
+            return
+        self.assertNotRegex(snap['context'] + snap['answer'], '甲|乙')
+        if phase == 'timeout':
+            self.assertEqual((snap['stage'], snap['raw_top5_ids']), ('timeout', []))
+            self.assertIn('查询超时', snap['answer'])
+            return
+        self.assertNotIn('值', point)
+        self.assertNotIn('依据', point)
+        if phase == 'withdrawn':
+            self.assertEqual((snap['stage'], point['状态']), ('withdrawn', '已撤回'))
+            self.assertIn('撤回', snap['answer'])
+        else:
+            self.assertEqual((snap['answer'], point['状态']), ('待核验', '待核验'))
+            self.assertEqual(point['口径'], '当时可知' if phase == 'known' else '按现有证据回看')
+
     async def test_M012_M088_no_retrospective_delivery_after_withdrawal(self):
         await self.prepare()
         self.ledger.record(self.claim, source='recall', kind='user', event_id='recall',
@@ -183,4 +289,6 @@ def load_tests(loader, tests, pattern):
 
 if __name__ == '__main__':
     from .pg_fixture import run_isolated
+    if package := os.environ.get('MEMORY_GUARD_TEST_PACKAGE'):
+        History.package = Path(package).resolve(strict=True)
     run_isolated(History, __doc__)

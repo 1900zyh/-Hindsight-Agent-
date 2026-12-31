@@ -9,8 +9,9 @@ from uuid import NAMESPACE_URL, uuid5
 
 from memory_guard.answers import ANSWER_RULES, present
 from memory_guard.cycle_evidence import validate_client_cycles, validate_engine_cycle
-from .experience_receipts import validate_experience_reads
-from .resume_receipts import validate_task_reads
+from memory_guard.experience_receipts import validate_experience_reads
+from memory_guard.resume_receipts import validate_task_reads
+from memory_guard.decision_receipts import validate_decision_reads
 from memory_guard.delivery import deliver
 from memory_guard.evaluation import ratio
 from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
@@ -377,8 +378,11 @@ def evaluate_case(case, row, results, answers, reviews):
         elif (records[0]['invalidPages'] != 6 or records[0]['pending'] != 6 or not records[0]['oldStreamBlocked']
               or any(p['injected'] or p['pageVerified'] for p in records[0]['pages'] if not p['control'])):
             failures.append('失效页隔离或复核待办与预期不符。')
+    if case in ('M088', 'M089') and not validate_decision_reads(results):
+        gaps.append('双端历史决定的时点、原件或交付回执缺失或不一致。')
     if case == 'M088':
-        pairs = [r for r in results.get('pg_history', {}).get('diagnostics', []) if r.get('scenario') == case]
+        pairs = [r for r in results.get('pg_history', {}).get('diagnostics', [])
+                 if r.get('scenario') == case and r.get('stage') != 'decision-read']
         if len(pairs) != 1 or len(pairs[0].get('answers', [])) != 2:
             gaps.append('缺少同库历史与现行决定的查询轨迹。')
         elif (not pairs[0]['sameBank'] or len({x['expected'] for x in pairs[0]['answers']}) != 2 or

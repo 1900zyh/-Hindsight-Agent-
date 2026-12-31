@@ -14,7 +14,33 @@ from .hindsight import _Unverified, _unit_id
 from .history import describe_time, query_instant
 from .ledger import encode
 from .reader import _eligible, _state
-from .retrieval import MAX_TOKENS, RecallGate
+from .retrieval import Hit, MAX_TOKENS, RecallGate
+
+
+class _DecisionRanks:
+    """Share a single bounded retrieval only within one multi-point request."""
+    def __init__(self, sources, query, kinds):
+        self.sources, self.query, self.kinds = sources, query, kinds
+        self.hits = None
+        self.failure = None
+
+    async def read(self, sources, query, kinds):
+        if self.sources is not sources or self.query != query or self.kinds != kinds:
+            raise ValueError('decision query changed')
+        if self.failure:
+            raise self.failure()
+        if self.hits is None:
+            try:
+                result = await sources.engine.recall_async(sources.bank, query, fact_type=list(kinds),
+                                                           max_tokens=MAX_TOKENS, request_context=sources.request)
+                self.hits = tuple(Hit(hit.id, hit.fact_type) for hit in result.results[:5])
+            except (TimeoutError, asyncio.CancelledError):
+                self.failure = TimeoutError
+                raise
+            except Exception as exc:
+                self.failure = OSError
+                raise OSError('decision retrieval unavailable') from exc
+        return self.hits
 
 
 async def _parents(gate, hit, ref):
@@ -32,7 +58,8 @@ async def _parents(gate, hit, ref):
 
 
 async def recall_decision(ledger, sources, manifest, query, claim, *, when=None, cutoff=None,
-                          branch='', zone=timezone.utc, observations_only=False, budget=1800, timeout=10):
+                          branch='', zone=timezone.utc, observations_only=False, budget=1800, timeout=10,
+                          _ranks=None):
     """Require a top-five hit or verified parent. No amendments outside retrieval.
 
     A caller deferring delivery should check revision and live_sources again
@@ -67,11 +94,10 @@ async def recall_decision(ledger, sources, manifest, query, claim, *, when=None,
     try:
         async with asyncio.timeout(timeout):
             fresh()
-            result = await sources.engine.recall_async(sources.bank, query, fact_type=kinds,
-                                                       max_tokens=MAX_TOKENS, request_context=sources.request)
+            hits = await (_ranks or _DecisionRanks(sources, query, kinds)).read(sources, query, kinds)
             recall_ms = round((perf_counter() - started) * 1000, 3)
             fresh()
-            for hit in result.results[:5]:
+            for hit in hits:
                 try:
                     ref = _unit_id(hit.id)
                     ranks.append(ref)
@@ -123,7 +149,9 @@ async def recall_decision(ledger, sources, manifest, query, claim, *, when=None,
     point = describe_time(claim, row, at, known, now, zone)
     injected = point.get('依据', [])
     context = encode(point)
-    if not injected and 'timeout' in failures:
+    if selected['status'] in ('withdrawn', 'conflict'):
+        stage = selected['status']
+    elif not injected and 'timeout' in failures:
         context = '查询超时，相关状态待核验。'
         stage = 'timeout'
     elif not injected and 'unavailable' in failures:

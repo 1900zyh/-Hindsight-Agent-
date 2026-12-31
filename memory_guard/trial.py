@@ -30,12 +30,13 @@ from .drill_evidence import validate_drills
 from .erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
                              trace_first_erasure)
 from .guarded_retain import trace_mode
+from .host_reader import VerifiedHostReader
 from .ledger import Ledger, Scope, encode, fingerprint, identifier
 from .maintenance import CrossProjectPublication, Maintenance
 from .pages import Pages
 from .privacy import PrivacyStore
 from .reader import _state, stream_verified
-from .readiness import assess_readiness
+from .readiness import _full_scope, assess_readiness
 from .recovery import _SAFETY_MARKER, _check_safety, _publication_lock, recover_project
 from .retrieval import RecallGate
 
@@ -105,6 +106,8 @@ def _file_set():
 
 def _require_evidence(report):
     """Recompute pilot gates from the trusted suite, including negative controls."""
+    if not _full_scope(report):
+        raise PermissionError('scoped report is ineligible for a trial')
     if (report.get('source_checked') is not True or not _file_set().items() <= report.get('files', {}).items()
             or not assess_readiness(report, pilot_confirmed=True)['pilot']['ready']):
         raise PermissionError('missing or failed regression evidence')
@@ -164,7 +167,8 @@ class SingleBankTrial:
     Optional sources and manifest are fixed before proposing mixed recall.
     """
     def __init__(self, ledger: Ledger, *, bank_id, config, baseline, authorization, pages=(),
-                 daily_limit=4096, per_refresh=1024, branch='', time_zone=None, sources=None, manifest=()):
+                 daily_limit=4096, per_refresh=1024, branch='', time_zone=None, sources=None, manifest=(),
+                 allow_decision_recall=None):
         self._ledger, self._scope, self._bank = ledger, ledger.scope, identifier(bank_id)
         self._branch, self._zone = branch, time_zone
         self._baseline, self._authorization = baseline, authorization
@@ -178,6 +182,9 @@ class SingleBankTrial:
         self._worker = Maintenance(ledger, daily_limit=daily_limit, per_refresh=per_refresh)
         self._worker.pages = _TargetPages(ledger, self._pages)
         self._sources, self._manifest = sources, tuple(manifest)
+        if allow_decision_recall is not None and (not callable(allow_decision_recall) or sources is None):
+            raise ValueError('decision recall needs a host policy and reviewed sources')
+        self._allow_decision_recall = allow_decision_recall
         if sources is not None:
             self._engine, self._request = sources.engine, sources.request
         self._lock = RLock()
@@ -267,6 +274,7 @@ class SingleBankTrial:
                 raise ValueError('no reviewed recall manifest')
             RecallGate(self._ledger, self._sources, self._manifest, branch=self._branch)
         return dict(scope=asdict(self._scope), bank=self._bank, branch=self._branch, time_zone=self._zone,
+                    decision_recall='recall' in stages and self._allow_decision_recall is not None,
                     stages=stages, pages=sorted(self._pages), limits=[self._worker.daily, self._worker.maximum],
                     manifest=fingerprint([asdict(s) for s in self._manifest]), nonce=self._nonce,
                     report=fingerprint(report), comparisons=fingerprint(self._observations),
@@ -411,6 +419,24 @@ class SingleBankTrial:
         return result
 
     async def _mixed(self, query):
+        if self._allow_decision_recall is not None:
+            def permit(question):
+                cleared = self._allow_decision_recall(question) is True
+                self._check()
+                if cleared and not trace_mode(self._engine):
+                    raise PermissionError('unsafe recorder')
+                return cleared
+
+            host = VerifiedHostReader(self._ledger, self._sources, self._manifest, branch=self._branch,
+                                      time_zone=self._zone, allow_decision_recall=permit)
+            decision = await host.read_decision(query)
+            if decision is not None:
+                self._check()
+                if 'timeout' in decision.get('failures', ()):
+                    raise _RecallTimeout('incomplete decision recall')
+                if decision.get('failures') or decision.get('live_sources') and not trace_mode(self._engine):
+                    raise RuntimeError('incomplete decision recall')
+                return decision
         # A dated decision must not accidentally receive today's remote value.
         dated = read_calendar(self._ledger, query, branch=self._branch, time_zone=self._zone)
         if dated is not None:

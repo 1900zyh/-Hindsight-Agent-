@@ -7,23 +7,29 @@ may consume the provisional snapshot, after a matching revision check.
 """
 from __future__ import annotations
 
-from .calendar_read import read_calendar
+import json
+from time import monotonic
+
+from .calendar_read import DecisionPlan, local_decision, point_answer, read_calendar
+from .history import describe_time
+from .ledger import encode
 from .delivery import deliver
 from .experience import read_experience
 from .hindsight import SourceSpec
-from .reader import _state, read_verified, stream_verified
+from .reader import _short, _state, read_verified, stream_verified
 from .retrieval import RecallGate
 from .task_resume import read_task
+from .verified_history import _DecisionRanks, recall_decision
 
 
 class VerifiedHostReader:
     def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None,
-                 experience_lookup=None, reviewed_diagnostics=None, task_lookup=None):
+                 experience_lookup=None, reviewed_diagnostics=None, task_lookup=None, allow_decision_recall=None):
         """Optionally rank reviewed sources for queries the host clears for search.
 
         The predicate runs before sending any query to the engine, which may
         use an external embedding provider. Only a literal True opts in.
-        Calendar and pinned reads keep their existing verification path.
+        Decision retrieval needs separate consent. Pinned reads never rank.
         """
         self._ledger, self._sources = ledger, sources
         self._scope, self._bank = ledger.scope, sources.bank
@@ -31,27 +37,126 @@ class VerifiedHostReader:
         self._branch, self._zone = branch, time_zone
         self._specs = tuple(specs)
         self._allow_mixed_recall = allow_mixed_recall
+        self._allow_decision_recall = allow_decision_recall
         self._experience_lookup = experience_lookup
         self._task_lookup = task_lookup
         self._busy = False
         self._pending = None
         if (not isinstance(branch, str) or sources.scope != self._scope or
                 (allow_mixed_recall is not None and not callable(allow_mixed_recall)) or
+                (allow_decision_recall is not None and not callable(allow_decision_recall)) or
                 (experience_lookup is not None and not callable(experience_lookup)) or
                 (task_lookup is not None and not callable(task_lookup)) or
                 any(type(s) is not SourceSpec or s.scope != self._scope or s.bank_id != self._bank
                     for s in self._specs) or len({s.source for s in self._specs}) != len(self._specs)):
             raise ValueError('invalid host binding')
+        self._decisions = frozenset(s.claim for s in self._specs if allow_decision_recall is not None
+                                    and s.claim.attribute == 'decision' and s.fact_type == 'world')
         self._recall = (RecallGate(ledger, sources, self._specs, branch=branch,
                                    reviewed_diagnostics=reviewed_diagnostics, include_tasks=task_lookup is None)
                         if allow_mixed_recall is not None or reviewed_diagnostics is not None else None)
 
+    def _calendar(self, query):
+        return read_calendar(self._ledger, query, branch=self._branch, time_zone=self._zone,
+                             budget=1800, task_lookup=self._task_lookup, decision_claims=self._decisions)
+
     def _calendar_or_task(self, query):
-        snapshot = read_calendar(self._ledger, query, branch=self._branch, time_zone=self._zone,
-                                 budget=1800, task_lookup=self._task_lookup)
+        snapshot = self._calendar(query)
         if snapshot is None:
             snapshot = read_task(self._ledger, self._branch, self._task_lookup, query)
         return snapshot
+
+    async def _decision(self, query, plan, budget=1800):
+        # The time expressions and claim are selected locally before exposing a
+        # query to the engine. A denied question cannot fall through to mixed recall.
+        if self._allow_decision_recall(query) is not True:
+            return dict(local_decision(self._ledger, query, plan, budget), decision=(query, plan, False))
+        ranks = _DecisionRanks(self._sources, query, ['world', 'observation'])
+        deadline = monotonic() + 2.5
+        lines, answers, live, injected, failures = [], [], [], [], []
+        single = len(plan.points) == 1
+        method = 'record'
+        now = self._ledger.clock()
+        for claim, when, cutoff in plan.points:
+            if _state(self._ledger) != plan.revision:
+                raise RuntimeError('stale decision plan')
+            # Independently supported local decisions remain usable even when
+            # a different interval requires an external document or times out.
+            at = now if when is None else when
+            known = at if cutoff == '当时' else now
+            with self._ledger.connect() as db:
+                local = self._ledger._for_delivery(db, claim, at, known, now, checked={})
+            if local['status'] == 'verified':
+                item = describe_time(claim, dict(local, until=None), at, known, now, plan.zone)
+                lines.append(encode(item))
+                answers.append(point_answer(item, plan.show_clock, query if single else ''))
+                injected.extend(item['依据'])
+                continue
+            result = await recall_decision(
+                self._ledger, self._sources, self._specs, query, claim, when=when, cutoff=cutoff,
+                branch=self._branch, zone=plan.zone, timeout=max(0, deadline - monotonic()),
+                budget=65536, _ranks=ranks)
+            if result['revision'] != plan.revision:
+                raise RuntimeError('decision changed during read')
+            context = result['context']
+            if result['stage'] in ('timeout', 'unavailable'):
+                failures.append(result['stage'])
+                label = '当前' if when is None else '当时可知' if cutoff else '按现有证据回看'
+                if not single:
+                    context = label + '，' + context
+                answer = context
+                if single:
+                    method = result['stage']
+            elif single and _short(query) and result['method'] != 'context':
+                answer = result['answer']
+                method = result['method']
+            else:
+                answer = point_answer(json.loads(context), plan.show_clock, query if single else '')
+            lines.append(context)
+            answers.append(answer)
+            live.extend(result['live_sources'])
+            injected.extend(result['injected'])
+        context, answer = '\n'.join(lines), ''.join(answers)
+        if max(len(context.encode()), len(answer.encode())) > budget:
+            context = answer = '待核验。历史对照超出预算，请缩小查询范围。'
+            live, injected, method = [], [], 'missing'
+        return dict(context=context, answer=answer, method=method, revision=plan.revision,
+                    injected=list(dict.fromkeys(injected)), failures=failures,
+                    live_sources=tuple(dict.fromkeys(live)), decision=(query, plan, True))
+
+    def _check_decision(self, binding):
+        question, plan, external = binding
+        if (external and self._allow_decision_recall(question) is not True) or self._calendar(question) != plan:
+            raise RuntimeError('decision scope changed before delivery')
+
+    async def _confirm(self, pending):
+        if 'decision' in pending:
+            self._check_decision(pending['decision'])
+        marker = object()
+        checked, = [part async for part in stream_verified(
+            self._ledger, pending, [marker], self._sources, self._specs)]
+        self._check(self._scope.client, self._scope.project, self._branch)
+        if 'decision' in pending:
+            self._check_decision(pending['decision'])
+        if checked is not marker:
+            raise RuntimeError('evidence changed before delivery')
+
+    async def read_decision(self, query):
+        """Finish one decision read inside an authorized host, without client IPC."""
+        if not isinstance(query, str) or len(query) > 4000 or self._busy or self._pending is not None:
+            raise ValueError('invalid host decision read')
+        self._busy = True
+        try:
+            self._check(self._scope.client, self._scope.project, self._branch)
+            plan = self._calendar(query)
+            if not isinstance(plan, DecisionPlan):
+                return None
+            result = await self._decision(query, plan)
+            await self._confirm(result)
+            result.pop('decision')
+            return result
+        finally:
+            self._busy = False
 
     def _check(self, client, project, branch):
         if ((client, project, branch) != (self._scope.client, self._scope.project, self._branch)
@@ -81,17 +186,14 @@ class VerifiedHostReader:
                     current = read_experience(self._ledger, branch, self._experience_lookup, question)
                     if current is None or current['binding'] != stamp:
                         raise RuntimeError('diagnostic environment changed before delivery')
-                marker = object()
-                checked, = [part async for part in stream_verified(
-                    self._ledger, pending, [marker], self._sources, self._specs)]
-                self._check(client, project, branch)
-                if checked is not marker:
-                    raise RuntimeError('evidence changed before delivery')
+                await self._confirm(pending)
                 return dict(revision=pending['revision'], context='')
             if pending is not None or operation != 'context' or not isinstance(query, str) or len(query) > 4000:
                 raise ValueError('invalid host read')
             # Never use current source data to fill a historical gap.
             snapshot = self._calendar_or_task(query)
+            if isinstance(snapshot, DecisionPlan):
+                snapshot = await self._decision(query, snapshot)
             if snapshot is None:
                 snapshot = read_experience(self._ledger, branch, self._experience_lookup, query)
             if (snapshot is None and query.strip() and self._allow_mixed_recall is not None
@@ -114,6 +216,8 @@ class VerifiedHostReader:
             if _state(self._ledger) != snapshot['revision']:
                 raise RuntimeError('stale host read')
             self._pending = dict(revision=snapshot['revision'], live_sources=tuple(snapshot.get('live_sources', ())))
+            if 'decision' in snapshot:
+                self._pending['decision'] = snapshot['decision']
             if 'binding' in snapshot:
                 self._pending['diagnosis'] = query, snapshot['binding']
             if 'task_binding' in snapshot:

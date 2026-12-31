@@ -31,7 +31,14 @@ def synthetic_review():
     report = regression()
     common = dict(scenario='M099', engine='1.4.1', tablesScanned=20)
     tests = report['results']
-    tests['pg_cycle'] = cycles()
+    clients = tests['pg_cycle']
+    tests['pg_cycle'] = cycle = cycles()
+    for key in ('M010', 'M029', 'M035'):
+        index = report['scenarios'][key]['tests']
+        index['pg_cycle'] = [pos + cycle['count'] for pos in index['pg_cycle']]
+    cycle['tests'].extend(clients['tests'])
+    cycle['diagnostics'].extend(clients['diagnostics'])
+    cycle['count'] = len(cycle['tests'])
     for key in ('M017', 'M080', 'M084', 'M085', 'M087'):
         report['scenarios'][key]['tests']['pg_cycle'] = [1, 2]
     # These are synthetic inputs, never a modified production or test report.
@@ -309,6 +316,21 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                     self.trial.start(self.report, self.archive, export=self.export)
                 self.assertEqual(self.trial.status['phase'], 'stopped')
                 self.assertFalse(self.archive.exists())
+                self.export.assert_not_called()
+
+    async def test_incomplete_readbacks_prevent_export_even_with_green_summary(self):
+        for group, stage in (('pg_cycle', 'task-resume'), ('pg_cycle', 'experience-read'),
+                             ('pg_history', 'decision-read')):
+            with self.subTest(stage=stage):
+                self.report = synthetic_review()
+                self.trial = self.controller()
+                self.baseline.reset_mock()
+                row = next(r for r in self.report['results'][group]['diagnostics'] if r.get('stage') == stage)
+                row['readings'][0]['observations'].pop('hook')
+                self.assertFalse(assess_readiness(self.report, pilot_confirmed=True)['pilot']['ready'])
+                self.grant = await self.plan()
+                with self.assertRaises(PermissionError):
+                    self.trial.start(self.report, self.archive, export=self.export)
                 self.export.assert_not_called()
 
     async def test_stale_page_despite_correct_reflection_prevents_export(self):
@@ -626,6 +648,38 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('6', result['answer'])
         self.assertEqual(self.engine.recall_async.await_count, 1)
         self.assertEqual(self.trial.status['phase'], 'stopped')
+
+    async def test_M088_trial_only_retrieves_dated_decisions_after_opt_in_and_rechecks(self):
+        claim = Claim('导航', 'decision')
+        spec = SourceSpec(self.db.scope, 'copy', claim, '甲', 'history', '1', str(uuid4()), kind='decision')
+        self.db.record(claim, source=spec.source, value=spec.value, event_id='old-route', kind='decision',
+                       effective='2001-01-01T00:00:00Z')
+        self.db.record(claim, source='local', value='乙', event_id='new-route', kind='decision',
+                       effective='2001-01-03T00:00:00Z', action='change', expected=self.db.revision)
+        policy = Mock(return_value=False)
+        self.source.resolve = AsyncMock(return_value=dict(status='verified'))
+        self.engine.recall_async.return_value.results = [SimpleNamespace(id=spec.fact_id, fact_type='world')]
+        self.trial = SingleBankTrial(self.db, bank_id='copy', config=self.config, baseline=self.baseline,
+            authorization=lambda: self.grant, pages=[self.page], sources=self.source, manifest=[spec],
+            time_zone='UTC', allow_decision_recall=policy)
+        await self.begin()
+        self.trial.refresh(prepare=self.prepare, commit=self.commit)
+        self.trial.advance()
+        query = '导航 2001 年 1 月 2 日中午采用什么方案？只答方案名。'
+        with patch('memory_guard.trial.trace_mode', return_value='metadata'):
+            denied = await self.trial.read(query)
+            self.assertNotRegex(encode(denied), '甲|乙')
+            self.engine.recall_async.assert_not_called()
+            policy.return_value = True
+            result = await self.trial.read(query)
+            self.assertEqual((result['answer'], result['injected']), ('甲', [spec.source]))
+            self.assertNotIn('乙', result['context'])
+            self.assertEqual(self.source.resolve.await_count, 3)
+            self.engine.recall_async.assert_awaited_once()
+            policy.side_effect = (True, False)
+            lost = await self.trial.read(query)
+            self.assertEqual(self.trial.status['phase'], 'stopped')
+            self.assertNotRegex(encode(lost), '甲|乙')
 
     async def test_timeout_notice_survives_rollback_without_disclosing_provider_text(self):
         await self.begin()

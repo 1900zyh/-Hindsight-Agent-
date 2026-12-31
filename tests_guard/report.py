@@ -15,8 +15,9 @@ import sys
 from .chains import run_drills, validate_drills
 from memory_guard.cycle_evidence import validate_client_cycles
 from .evidence import evaluate_case, read_answers, recall_metrics
-from .experience_receipts import validate_experience_reads
-from .resume_receipts import validate_task_reads
+from memory_guard.experience_receipts import validate_experience_reads
+from memory_guard.resume_receipts import validate_task_reads
+from memory_guard.decision_receipts import validate_decision_reads
 from .unit_receipts import erasure_only
 from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
                                          trace_first_erasure)
@@ -160,6 +161,7 @@ def report(results, answers=None, reviews=None, *, initial=None, drills=None, sk
                   drills=drills, drills_verified=drills_verified, client_cycles_verified=clients_verified,
                   experience_reads_verified=validate_experience_reads(results),
                   task_reads_verified=validate_task_reads(results),
+                  decision_reads_verified=validate_decision_reads(results),
                   scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
     if skip_m099:
         return dict(common, skipped_cases=['M099'], skipped_suites=sorted(ERASURE_SUITES),

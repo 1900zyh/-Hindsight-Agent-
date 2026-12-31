@@ -4,6 +4,7 @@ The bridge accepts only a small, unambiguous grammar. A whole day is eligible
 only when no relevant boundary occurs inside it. Other questions retain the
 ordinary reader, and unsupported historical requests never fall through to it.
 """
+from dataclasses import dataclass
 from datetime import timedelta, timezone
 import json
 import re
@@ -23,6 +24,7 @@ _PAST_RELEASE = re.compile(r'上个?月|上个?季度|上个?星期|[0-9一二�
 _KNOW = re.compile(r'知道|已知|可知|获知|获证|确认|核实|有证据|有记录|入库|掌握')
 _ACTUAL = re.compile(r'实际|真实|回看|用(?:的|了)?(?:哪|什么)|执行的')
 _NOW = re.compile(r'当前|现在|目前|现行|如今')
+_OTHER_DATE = re.compile(r'\d+月|上次|之前|前一次|年前|天前|周前|\d+[./]\d+|[一二三四五六七八九十]+月')
 # Match the whole question after removing exactly one project-local subject.
 # A substring of another component's name must not select its decision.
 _WORDS = re.compile(
@@ -65,32 +67,64 @@ def _claim(db, text, original, branch):
     return None
 
 
-def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task_lookup=None):
+@dataclass(frozen=True)
+class DecisionPlan:
+    """Local interpretation only. Relative dates must still match at delivery."""
+    points: tuple
+    zone: timezone
+    show_clock: bool
+    revision: int
+
+
+def _checked(ledger, revision, result):
+    if revision != result['revision'] or revision != _state(ledger):
+        raise RuntimeError('revision changed during calendar read')
+    return result
+
+
+def _pending(ledger, revision, budget, reason):
+    text = '待核验。' + reason
+    if len(text.encode()) > budget:
+        text = '待核验' if budget >= 9 else ''
+    return _checked(ledger, revision, dict(revision=revision, context=text, answer=text, method='missing',
+                                           retrieved=[], injected=[]))
+
+
+def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task_lookup=None,
+                  decision_claims=()):
     """Return None only for nonhistorical queries. Never load a remote source."""
     if not isinstance(query, str) or not isinstance(branch, str) or type(budget) is not int or budget < 0:
         raise ValueError('invalid calendar request')
     text = ''.join(query.split())
     release_history = (re.search('版本|构建号|部署|上线|哪一?版|运行回执', text) and
                        (_PAST_RELEASE.search(text) or re.search(r'\d+月', text)))
-    if not (_HISTORY.search(text) or release_history or (re.search(r'\d+月|上个月|上月', text) and
-                                                      re.search('方案|决定|策略|采用', text))):
+    decision = re.search('方案|决定|策略|采用|规则', text)
+    historical = (_HISTORY.search(text) or release_history or decision and
+                  (_PAST_RELEASE.search(text) or _OTHER_DATE.search(text)))
+    current = not historical and decision_claims and decision and _NOW.search(text)
+    if not historical and not current:
         return None
     stamp = _state(ledger)
 
     def finish(result):
-        if stamp != result['revision'] or stamp != _state(ledger):
-            raise RuntimeError('revision changed during calendar read')
-        return result
+        return _checked(ledger, stamp, result)
 
     def pending(reason):
-        notice = '待核验。' + reason
-        if len(notice.encode()) > budget:
-            notice = '待核验' if budget >= 9 else ''
-        return finish(dict(revision=stamp, context=notice, answer=notice, method='missing',
-                           retrieved=[], injected=[]))
+        return _pending(ledger, stamp, budget, reason)
 
     dates = list(_DATE.finditer(text))
     zone = _zone(time_zone)
+    if current:
+        with ledger.connect() as db:
+            match = _claim(db, text, query, branch)
+        if not match:
+            return pending('请指定同一项目内唯一的方案名称和适用范围。')
+        claim, _ = match
+        if claim not in decision_claims:
+            return None
+        if not zone:
+            return pending('请核对项目时区。')
+        return DecisionPlan(((claim, None, None),), zone, True, stamp)
     if not zone or len(dates) != 1:
         return pending('请核对项目时区并指定一个明确日期。')
     date, = dates
@@ -164,33 +198,46 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task
         points.append((claim, at, '当时'))
     if _NOW.search(intent):
         points.append((claim, None, None))
+    plan = DecisionPlan(tuple(points), zone, bool(clock), stamp)
+    if claim in decision_claims:
+        return plan
+    return local_decision(ledger, query, plan, budget)
+
+
+def local_decision(ledger, query, plan, budget):
+    points, zone, clock = plan.points, plan.zone, plan.show_clock
+
     try:
         # timeline checks revisions and resolves with checked={} so a local
         # pointer to an online original cannot serve as historical proof.
         snapshot = timeline(ledger, points, zone=zone, budget=budget)
     except ValueError:
-        return pending('历史对照超出预算或日期无法确认。')
+        return _pending(ledger, plan.revision, budget, '历史对照超出预算或日期无法确认。')
     entries, answers = [], []
     for line in snapshot['context'].split('\n')[1:]:
         item = json.loads(line)
         # The end of an interval may come from a different unverified source.
         item.pop('结束', None)
         entries.append(encode(item))
-        label = item['口径']
-        if label != '当前':
-            label += ' ' + item['查询时刻'][:19 if clock else 10]
-        if item['状态'] == '已核验' and item.get('依据'):
-            if _short(query) and len(points) == 1:
-                answers.append(item['值'])
-            else:
-                answers.append(label + '采用' + item['值'] + '（依据 ' + '、'.join(item['依据']) + '）。')
-        else:
-            status = item['状态']
-            if item['口径'] == '当时可知' and status == '待核验':
-                status = '当时无法确认，待核验'
-            answers.append(label + '，' + status + '。')
+        answers.append(point_answer(item, clock, query if len(points) == 1 else ''))
     snapshot.update(context='\n'.join([snapshot['context'].split('\n')[0], *entries]),
                     answer=''.join(answers), method='record')
     if max(len(snapshot[k].encode()) for k in ('context', 'answer')) > budget:
-        return pending('历史对照超出预算。')
-    return finish(snapshot)
+        return _pending(ledger, plan.revision, budget, '历史对照超出预算。')
+    return _checked(ledger, plan.revision, snapshot)
+
+
+def point_answer(item, clock, query):
+    label = item['口径']
+    if label != '当前':
+        label += ' ' + item['查询时刻'][:19 if clock else 10]
+    if item['状态'] == '已核验' and item.get('依据'):
+        if _short(query):
+            if re.search(r'(?:只|仅)(?:答|填|写|输出)(?:来源|依据)(?:编号)?[。？！!?]*$', ''.join(query.split())):
+                return '、'.join(item['依据'])
+            return item['值']
+        return label + '采用' + item['值'] + '（依据 ' + '、'.join(item['依据']) + '）。'
+    status = item['状态']
+    if item['口径'] == '当时可知' and status == '待核验':
+        status = '当时无法确认，待核验'
+    return label + '，' + status + '。'

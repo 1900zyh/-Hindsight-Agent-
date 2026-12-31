@@ -1,5 +1,8 @@
 """Validate the staged clients' M029 readbacks independently of the projection."""
-from .test_experience_chain import ACTION, CHECK, DIRECTION, PROOF
+ACTION = '清理缓存'
+CHECK = 'check-index'
+DIRECTION = '检查缓存索引与组件版本是否匹配'
+PROOF = 'retest-01'
 
 
 _TEST = 'pg_cycle.CorrectionCycle.test_M029_M035_experience'

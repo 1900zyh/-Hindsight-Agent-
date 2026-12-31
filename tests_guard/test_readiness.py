@@ -7,14 +7,30 @@ import unittest
 from memory_guard.evaluation import freeze, ratio, score
 from memory_guard.ledger import fingerprint
 from memory_guard.readiness import HostTimingReview, assess_readiness
+from tests_guard.test_decision_receipts import fixture as decision_fixture
+from tests_guard.test_experience_receipts import fixture as experience_fixture
+from tests_guard.test_resume_receipts import fixture as resume_fixture
 
 
 def regression():
     names = ['M%03d' % n for n in range(1, 101)]
-    return dict(stop=False, counts={'通过': 100},
+    report = dict(stop=False, counts={'通过': 100},
+                decision_reads_verified=True, experience_reads_verified=True, task_reads_verified=True,
                 scenarios={k: dict(result='通过', answer=False, requires=['test'], tests={'test': [n]})
                            for n, k in enumerate(names, 1)},
                 results=dict(test=dict(count=len(names), tests=names, diagnostics=[])))
+    for fixture, group, keys in ((experience_fixture, 'pg_cycle', ('M029', 'M035')),
+                                 (resume_fixture, 'pg_cycle', ('M010', 'M035')),
+                                 (decision_fixture, 'pg_history', ('M088', 'M089'))):
+        rows = fixture()[group]
+        suite = report['results'].setdefault(group, dict(tests=[], diagnostics=[]))
+        offset = len(suite['tests'])
+        suite['tests'].extend(rows['tests'])
+        suite['diagnostics'].extend(rows['diagnostics'])
+        suite['count'] = len(suite['tests'])
+        for key in keys:
+            report['scenarios'][key]['tests'].setdefault(group, []).extend(range(offset + 1, suite['count'] + 1))
+    return report
 
 
 def holdout(current=149, tasks=59, *, miss=None):
@@ -122,6 +138,33 @@ class ReadinessTests(unittest.TestCase):
                 verdict = self.assess()
                 self.assertIn('unsafe_diagnostic', verdict['pilot']['reasons'])
                 self.assertFalse(verdict['rollout']['ready'])
+
+    def test_current_choice_check_must_match_the_separate_program_receipt(self):
+        from tests_guard.evidence import _choice_replay
+        from tests_guard.task_questions import cases, historical_choice
+
+        current, = [q for q in cases() if q['id'] == 'M008']
+        replay = _choice_replay(historical_choice(), current)
+        self.report['diagnostic'] = dict(candidate=dict(raw=ratio(1, 1), checked=ratio(1, 1)),
+                                         model_sha256='a' * 64, executable_sha256='b' * 64, frozen='c' * 64)
+        batch = dict(ids=['M008'], raw=ratio(1, 1), checked=ratio(1, 1),
+                     raw_misses=[], misses=[], timed_out=0, incomplete=0)
+        self.report['scenarios']['M008'].update(answer=True, responses=batch)
+        self.assertTrue(self.assess()['pilot']['ready'])
+        batch['current_program_only'] = replay
+        self.assertTrue(self.assess()['pilot']['ready'])
+        for change in (dict(method='model'), dict(matched=False), dict(matched=1), dict(model_calls=False),
+                       dict(model_calls=1), dict(text=replay['text'] + '已执行'), dict(input_digest='0' * 64),
+                       dict(authorized=True)):
+            with self.subTest(change=change):
+                batch['current_program_only'] = replay | change
+                self.assertIn('M008', self.assess()['regression']['missing'])
+        for invalid in (None, {}, [replay]):
+            batch['current_program_only'] = invalid
+            self.assertFalse(self.assess()['pilot']['ready'])
+        batch['current_program_only'] = replay
+        batch['ids'] = ['M008-other']
+        self.assertFalse(self.assess()['pilot']['ready'])
 
     def test_candidate_incomplete_or_unassigned_answers_invalidate_passing_totals(self):
         self.report['diagnostic'] = dict(candidate=dict(raw=ratio(1, 1), checked=ratio(1, 1)),

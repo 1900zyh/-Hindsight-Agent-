@@ -1,6 +1,6 @@
 import unittest
 
-from tests_guard.resume_receipts import _CLIENTS, _expected, _PHASES, _SURFACES, _TEST, validate_task_reads
+from memory_guard.resume_receipts import _CLIENTS, _expected, _PHASES, _SURFACES, _TEST, validate_task_reads
 
 
 def fixture():
