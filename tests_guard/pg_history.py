@@ -140,6 +140,7 @@ class History(pg_reprocess.Reprocess):
 
         await self.prepare(branch='')
         calls = list(self.script.calls)
+        self.sources.bank_generation = self.generation_reader(self.bank)
         reader = host_reader.VerifiedHostReader(self.ledger, self.sources, self.manifest,
             time_zone='UTC+08:00', allow_decision_recall=lambda query: True)
         root = self.database[0].parent / ('history-host-' + self.client)

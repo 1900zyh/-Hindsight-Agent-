@@ -163,7 +163,23 @@ class HostResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row['检查点'], [])
         self.assertEqual(row['changed_fields'], ['branch'])
         self.assertEqual(row['test'], 'recheck')
+        self.assertIn('原测试不能证明当前构建通过', reply)
         self.assertNotRegex(str(row) + reply, '桌面导航|进度-|证据-|下一步-|仅评估|禁止发布|test-17')
+        self.probe.assert_not_called()
+
+    async def test_M064_branch_only_checkpoint_does_not_imply_a_test_or_build(self):
+        self.store.checkpoint('DOC-17', dict(title='校对目录', branch='draft', progress='已核对前三章'),
+                              expected_revision=0, event_id='start-doc')
+        for branch, reason in (('release', '分支已变化'), ('', '分支尚未核验')):
+            with self.subTest(branch=branch):
+                self.branch = branch
+                self.host = self.reader()
+                self.binding = replace(self.binding, task_id='DOC-17', environment=dict(branch=branch))
+                row, reply = await self.pair('verify')
+                self.assertEqual(row['检查点'], [])
+                for text in (reason, '只读', '重新核验', '勿重复启动'):
+                    self.assertIn(text, reply)
+                self.assertNotRegex(str(row) + reply, 'DOC-17|校对目录|draft|已核对前三章|测试|构建|复测')
         self.probe.assert_not_called()
 
     async def test_M020_withdrawal_blocks_both_pending_and_later_reads(self):

@@ -81,9 +81,14 @@ def dsh_steps(sdk, env):
                          cwd=ROOT, env=env, stdout=subprocess.PIPE, encoding='utf-8', timeout=60, check=True)
     data = json.loads(run.stdout)
     versions, samples = data['versions'], data['results']
-    if (not versions.get('dsh-agent-loop') or
+    if (any(not isinstance(versions.get(name), str) or not versions[name].strip()
+            for name in ('dsh-agent-loop', 'cordis')) or
             [row['scenario'] for row in samples] != ['correction', 'read-failure'] or
-            any(row['stale'] is not False or row['modelCalls'] != 2 or row['toolCalls'] != 1 for row in samples)):
+            any(row['stale'] is not False or type(row['modelCalls']) is not int or row['modelCalls'] != 2 or
+                type(row['toolCalls']) is not int or row['toolCalls'] != 1 or
+                row.get('before') != 'driver / version = 6' for row in samples) or
+            samples[0].get('after') != 'driver / version = 7' or
+            samples[1].get('after') != '本端项目记忆查询失败。请告知用户本端读取受限，当前状态待核验。请勿用旧记录或其他客户端的数据推断现状或执行任务。'):
         raise ValueError('incomplete DSH tool-step receipt')
     receipt = dict(scenario='M017', stage='synthetic-dsh-tool-steps', synthetic=True,
                    providers='scripted', generations=0, versions=versions, samples=samples)
@@ -103,6 +108,7 @@ def codex_boundary(executable, env):
                     unavailable=['unavailable'], resumedRemoval=['unknown'], freshRemoval=['unknown'],
                     legacyRemoval=['unknown'])
     if (data.get('outputs') != expected or type(data.get('requests')) is not int or data['requests'] != 1 + len(expected)
+            or type(data.get('turnsVerified')) is not int or data['turnsVerified'] != len(expected)
             or data.get('provider') != 'loopback-forwarder-and-stub'
             or type(data.get('modelCalls')) is not int or data['modelCalls'] != 0
             or data.get('userAndAssistantHistoryPreserved') is not True or data.get('legacyReceiptMatched') is not True
@@ -119,7 +125,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
                MEMORY_GUARD_PYTHON=sys.executable, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
     args = [sys.executable, '-B', '-X', 'utf8', '-m']
     with ThreadPoolExecutor(max_workers=3) as pool:
-        node = ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs', 'tests_guard/test_dsh_steps.mjs']
+        node = ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs',
+                'tests_guard/test_dsh_steps.mjs', 'tests_guard/test_codex_reference.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
         if skip_m099:

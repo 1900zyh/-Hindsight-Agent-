@@ -98,7 +98,7 @@ export async function readContext(client, cwd, mode, query = '', call = invoke, 
   try {
     if (typeof query !== 'string') throw unavailable()
     target = scope(client, cwd, mode)
-    // A DSH continuation may carry a prompt from before an awaited tool.
+    // Both a DSH continuation and a deferred Codex read can outlive a mapping.
     // Check the selected target before sending that prompt to any reader.
     if (binding?.expected !== undefined && binding.expected !== scopeFingerprint(target)) throw unavailable()
     const prompt = mode === 'prompt' || mode === 'firstPrompt'
@@ -130,4 +130,10 @@ export async function readContext(client, cwd, mode, query = '', call = invoke, 
 function scopeFingerprint({ home, client, project, root, stamp, pinned, branch, zone, auto }) {
   const fields = [home, client, project, root, stamp, pinned, branch, zone, auto]
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex')
+}
+
+// Resolve the same policy as readContext, without dispatching any query.
+export function codexBinding(cwd) {
+  const target = scope('codex', cwd, 'prompt')
+  return { home: target.home, binding: scopeFingerprint(target) }
 }

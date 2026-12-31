@@ -16,12 +16,15 @@ class CodexBoundary(unittest.TestCase):
         outputs = dict(initial=['6'], freshCorrection=['7'], resumedCorrection=['7'], legacyCorrection=['7'],
                        unavailable=['unavailable'], resumedRemoval=['unknown'], freshRemoval=['unknown'],
                        legacyRemoval=['unknown'])
-        valid = dict(cli='0.177.4', package='0.10.1', provider='loopback-forwarder-and-stub', requests=9,
+        valid = dict(cli='0.177.4', package='0.10.1', provider='loopback-forwarder-and-stub', requests=9, turnsVerified=8,
                      modelCalls=0, outputs=outputs, userAndAssistantHistoryPreserved=True, legacyReceiptMatched=True)
-        with (patch('tests_guard.report.suite'), patch('tests_guard.report.subprocess.run') as run,
+        with (patch('tests_guard.report.suite') as groups_mock, patch('tests_guard.report.subprocess.run') as run,
               redirect_stdout(StringIO())):
             run.return_value.stdout = json.dumps(valid)
-            result = run_suites(root, root, skip_m099=True, codex_cli=root)['codex_boundary']
+            groups = run_suites(root, root, skip_m099=True, codex_cli=root)
+            result = groups['codex_boundary']
+            self.assertIn('tests_guard/test_codex_reference.mjs',
+                          next(c.args[1] for c in groups_mock.call_args_list if c.args[0] == 'node'))
             self.assertEqual(result['count'], len(set(result['tests'])))
             self.assertEqual(result['count'], 8)
             self.assertTrue(result['diagnostics'][0]['synthetic'])
@@ -29,6 +32,7 @@ class CodexBoundary(unittest.TestCase):
             for change in (dict(outputs=dict(outputs, resumedCorrection=['6', '7'])),
                            dict(outputs=dict(outputs, legacyRemoval=['7'])), dict(legacyReceiptMatched=False),
                            dict(userAndAssistantHistoryPreserved=False), dict(requests=8), dict(modelCalls=1),
+                           dict(turnsVerified=7), dict(turnsVerified=8.0), dict(turnsVerified=None),
                            dict(requests=9.0), dict(modelCalls=False), dict(cli='old'), dict(package='unverified')):
                 run.return_value.stdout = json.dumps(dict(valid, **change))
                 with self.assertRaisesRegex(ValueError, 'Codex'):
@@ -36,12 +40,13 @@ class CodexBoundary(unittest.TestCase):
 
 
 class DshSteps(unittest.TestCase):
-    samples = [dict(scenario=name, stale=False, modelCalls=2, toolCalls=1)
-               for name in ('correction', 'read-failure')]
+    samples = [dict(scenario=name, stale=False, modelCalls=2, toolCalls=1, before='driver / version = 6', after=after)
+               for name, after in [('correction', 'driver / version = 7'), ('read-failure',
+                   '本端项目记忆查询失败。请告知用户本端读取受限，当前状态待核验。请勿用旧记录或其他客户端的数据推断现状或执行任务。')]]
 
     def output(self, samples):
         return subprocess.CompletedProcess([], 0, json.dumps({
-            'versions': {'dsh-agent-loop': 'fixture'}, 'results': samples}))
+            'versions': {'dsh-agent-loop': '0.4.0-rc.2', 'cordis': '4.3.0'}, 'results': samples}))
 
     def test_required_node_tests_and_optional_offline_sdk_receipt(self):
         root = Path('.').resolve()
@@ -69,7 +74,9 @@ class DshSteps(unittest.TestCase):
 
     def test_incomplete_or_stale_sdk_receipts_fail(self):
         first, last = self.samples
-        for samples in ([first], [first, first], [first, dict(last, stale=True)], [dict(first, toolCalls=0), last]):
+        for samples in ([first], [first, first], [first, dict(last, stale=True)], [dict(first, toolCalls=0), last],
+                        [first, dict(last, toolCalls=True)], [dict(first, after=first['before']), last],
+                        [first, dict(last, after='待核验，driver / version = 6')], [dict(first, before='other'), last]):
             with (self.subTest(samples=samples), patch('tests_guard.report.subprocess.run',
                   return_value=self.output(samples)), self.assertRaisesRegex(ValueError, 'DSH')):
                 dsh_steps(Path('.'), {})

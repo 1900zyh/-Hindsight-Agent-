@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 from uuid import UUID
 
-from memory_guard.codex_input import prepare_request, receipt, reference
+from memory_guard.codex_input import CodexThread, receipt
 from memory_guard.ledger import Scope
 from tests_guard import codex_wire as wire
 from tests_guard.codex_wire import require
@@ -34,7 +34,7 @@ class Forward(BaseHTTPRequestHandler):
             # One trusted binding per invocation. Never accept routing, ledger
             # paths, hook executables or credentials from the HTTP request.
             binding, server.binding = server.binding, None
-            prepared = prepare_request(request, **binding)
+            prepared = binding(request, self.headers)
             server.original = request['input']
             upstream = HTTPConnection('127.0.0.1', server.sink_port, timeout=10)
             try:
@@ -66,17 +66,25 @@ def exercise(codex, package, sink, host, home):
     require(wire.run([codex, '--version'], work, env) == f'codex-cli {wire.VERSION}', 'cli')
     wire.configure(home, work, env, node, package, sink.server_port)
     cmd = [codex, 'exec', '--skip-git-repo-check', '--json', '--dangerously-bypass-hook-trust']
-    threads, history, owners, results = {}, {}, {}, {}
+    threads, history, channels, results = {}, {}, {}, {}
+    turns = set()
+    # Pin independently before starting any thread, including the legacy one.
+    gateway = (wire.BRIDGE / 'gateway.mjs').as_uri()
+    project = wire.run([node, '--input-type=module', '-e',
+                        'import {codexBinding} from ' + json.dumps(gateway) + '; '
+                        'console.log(codexBinding(process.cwd()).binding)'], work, env)
 
-    def read(prompt):
-        output = wire.run([node, '--import', './offline.mjs', './staged/dist/codex-hook.js'], work, env,
+    def read(prompt, binding=None):
+        # Use the clean host environment, never the reference hook's output path.
+        reader = dict(env, MEMORY_GUARD_CODEX_EXPECTED=binding) if binding else env
+        output = wire.run([node, '--import', './offline.mjs', './staged/dist/codex-hook.js'], work, reader,
                           dict(cwd=str(work), hook_event_name='UserPromptSubmit', prompt=prompt))
         return json.loads(output)['hookSpecificOutput']['additionalContext']
 
-    def submit(name, prompt):
+    def submit(name, prompt, cli_env):
         before = len(sink.requests)
         args = ['resume', threads[name]] if name in threads else []
-        events = [json.loads(s) for s in wire.run([*cmd, *args, prompt], work, env).splitlines()]
+        events = [json.loads(s) for s in wire.run([*cmd, *args, prompt], work, cli_env).splitlines()]
         require(events[-1]['type'] == 'turn.completed' and len(sink.requests) == before + 1, 'turn')
         sid, = [str(UUID(e['thread_id'])) for e in events if e['type'] == 'thread.started']
         require(sid == threads[name] if args else sid not in threads.values(), 'thread')
@@ -91,7 +99,7 @@ def exercise(codex, package, sink, host, home):
     # Only a previously attested message ID + exact text digest may be retired.
     wire.record(0, env)
     prompt = wire.PROMPTS[0]
-    expected = submit('legacy', prompt)
+    expected = submit('legacy', prompt, env)
     wire.inspect_request(sink.requests[-1], expected + [('developer', '6')])
     old = sink.requests[-1][-1]
     text = read(prompt)
@@ -102,23 +110,36 @@ def exercise(codex, package, sink, host, home):
     # verified context is injected downstream of the CLI history store.
     config = cli / 'config.toml'
     config.write_text(config.read_text().replace(f':{sink.server_port}/', f':{host.server_port}/'))
-    (work / 'reference.mjs').write_text('console.log(JSON.stringify({hookSpecificOutput: {'
-                                        'hookEventName:"UserPromptSubmit", additionalContext:process.env.WIRE_REF}}))')
-    hooks = {'UserPromptSubmit': [{'hooks': [dict(type='command', command='node reference.mjs')]}]}
-    (cli / 'hooks.json').write_text(json.dumps({'hooks': hooks}))
 
     def turn(name, label, index):
         prompt = wire.PROMPTS[index]
-        owner = owners.setdefault(name, token_hex(16))
-        nonce = token_hex(16)
-        env['WIRE_REF'] = reference(owner, nonce)
-        host.binding = dict(owner=owner, nonce=nonce, prompt=prompt, read=read,
-                            legacy=legacy if name == 'legacy' else None)
-        expected = submit(name, prompt)
+        if name not in channels:
+            channels[name] = CodexThread(str(work), project, thread=threads.get(name),
+                                         legacy=legacy if name == 'legacy' else None)
+        channel = channels[name]
+        marker = channel.begin(prompt)
+        path = home / ('turn-' + token_hex(16) + '.json')
+        cli_env = dict(env, MEMORY_GUARD_CODEX_REFERENCE=marker, MEMORY_GUARD_CODEX_RECEIPT=str(path))
+
+        def bind(request, headers):
+            hook = json.loads(path.read_bytes())
+            path.unlink()
+            require(channel.thread or hook['thread'] not in threads.values(), 'reused thread')
+            require(hook['turn'] not in turns, 'repeated turn')
+            prepared = channel.prepare(request, headers, hook, read)
+            turns.add(hook['turn'])
+            return prepared
+
+        host.binding = bind
+        try:
+            expected = submit(name, prompt, cli_env)
+        finally:
+            channel.finish()
+        require(channel.thread == threads[name], 'CLI and hook thread')
         original = host.original
         forwarded = sink.requests[-1]
-        require(host.binding is None and original[-1]['content'][0]['text'] == env['WIRE_REF'], 'hook')
-        require(owner not in json.dumps(forwarded), 'reference')
+        require(host.binding is None and original[-1]['content'][0]['text'] == marker, 'hook')
+        require('<memory-guard:codex:' not in json.dumps(forwarded), 'reference')
         require(('driver / version' in json.dumps(original)) == (name == 'legacy'), 'native-replay')
         if label == 'unavailable':
             notice = forwarded[-1]['content'][0]['text']
@@ -146,7 +167,7 @@ def exercise(codex, package, sink, host, home):
     turn('freshUnknown', 'freshRemoval', 2)
     turn('legacy', 'legacyRemoval', 2)
     return dict(cli=wire.VERSION, package=wire.PACKAGE_VERSION, provider='loopback-forwarder-and-stub',
-                requests=len(sink.requests), modelCalls=0, outputs=results,
+                requests=len(sink.requests), turnsVerified=len(turns), modelCalls=0, outputs=results,
                 userAndAssistantHistoryPreserved=True, legacyReceiptMatched=True)
 
 

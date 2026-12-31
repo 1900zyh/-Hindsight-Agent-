@@ -683,7 +683,12 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         pinned = await read_verified(self.ledger, self.sources, [self.old])
         self.check_value(pinned, self.old)
         initial = deliver(cached['context'], question).text
-        parts = stream_verified(self.ledger, cached, ['版本 ' + initial, '仍采用 ' + initial], self.sources, [self.old])
+        async def old_answer():
+            yield '版本 ' + initial
+            await asyncio.sleep(0)
+            yield '仍采用 ' + initial
+
+        parts = stream_verified(self.ledger, cached, old_answer(), self.sources, [self.old])
         first = await anext(parts)
         self.assertEqual(first, '版本 6')
         started, release = asyncio.Event(), asyncio.Event()

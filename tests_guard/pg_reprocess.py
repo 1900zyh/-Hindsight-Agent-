@@ -71,6 +71,25 @@ class Reprocess(unittest.IsolatedAsyncioTestCase):
     evidence = []
     client = 'codex'
 
+    def generation_reader(self, bank):
+        # Only for tiny disposable banks. One MVCC snapshot covers all three
+        # tables. Count changes in committed row versions, including removals.
+        db = self.db
+        previous, serial = None, 0
+
+        async def generation():
+            nonlocal previous, serial
+            rows = await db.fetch('''SELECT tableoid, id::text, xmin::text FROM documents WHERE bank_id=$1
+                UNION ALL SELECT tableoid, id::text, xmin::text FROM memory_units WHERE bank_id=$1
+                UNION ALL SELECT tableoid, id::text, xmin::text FROM invalidated_memory_units WHERE bank_id=$1
+                ORDER BY 1,2,3''', bank)
+            if rows != previous:
+                previous = rows
+                serial += 1
+            return serial
+
+        return generation
+
     async def asyncSetUp(self):
         if self.database is None:
             self.skipTest('Run via python -B -m tests_guard.pg_reprocess --pg-bin <directory>')

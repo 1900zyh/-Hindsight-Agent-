@@ -112,6 +112,7 @@ class DecisionFields(pg_reprocess.Reprocess):
             other = sides['dsh' if client == 'codex' else 'codex'][2]
             with self.assertRaises(ValueError):
                 VerifiedHostReader(ledger, sources, [*specs.values(), other['route']])
+            sources.bank_generation = self.generation_reader(sources.bank)
             reader = VerifiedHostReader(ledger, sources, specs.values(), allow_mixed_recall=lambda q: True)
             child = await self.client_host(self.database[0].parent / ('field-host-' + client),
                                            'pg_decision_fields.mjs')

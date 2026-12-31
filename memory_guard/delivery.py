@@ -688,6 +688,11 @@ def _task_safety(item):
             parts.append(f'{unchecked}尚未核验')
         if not parts:
             parts.append('当前构建及运行环境待核验')
+        if item.get('test') != 'recheck':
+            # A changed branch alone says nothing about previous tests.
+            build = any('build' in item.get(field, []) for field in ('changed_fields', 'unchecked_fields'))
+            action = '重新核验当前环境并复测' if build else '重新核验任务范围和当前环境'
+            return (1, '，'.join(parts) + f'。当前只读，请{action}。请勿重复启动。')
         suffix = '请勿重复启动。' if item.get('任务') == 'verify' else ''
         return (1, '，'.join(parts) + '，原测试不能证明当前构建通过。请重新核验当前环境并复测。' + suffix)
     if item.get('run') and item.get('execute') is False:

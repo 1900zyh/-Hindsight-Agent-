@@ -88,10 +88,15 @@ class SourceSpec:
 class HindsightSources:
     """A single trusted client/project/bank binding. Reuse the caller's request context."""
 
-    def __init__(self, engine, request_context, scope: Scope, bank_id: str, *, timeout=10):
+    def __init__(self, engine, request_context, scope: Scope, bank_id: str, *, timeout=10, bank_generation=None):
         self.engine, self.request = engine, request_context
         self.scope, self.bank = scope, identifier(bank_id)
         self.timeout = timeout
+        # Host-bound, monotone commit counter covering both documents and facts.
+        # Never accept a revision supplied by the producer or the model.
+        if bank_generation is not None and not callable(bank_generation):
+            raise ValueError('expected bank generation reader')
+        self.bank_generation = bank_generation
 
     def _metadata(self, metadata, *, spec=None, required=False):
         expected = {'client': self.scope.client, 'project': self.scope.project}

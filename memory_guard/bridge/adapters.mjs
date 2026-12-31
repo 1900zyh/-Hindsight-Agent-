@@ -1,5 +1,8 @@
-import { randomUUID } from 'node:crypto'
-import { QueryFailure, readContext } from './gateway.mjs'
+import { createHash, randomUUID } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { localPath } from './identity.mjs'
+import { codexBinding, QueryFailure, readContext } from './gateway.mjs'
 
 function subagent(meta) {
   if (!meta) return false
@@ -13,6 +16,24 @@ function hookFailure(error) {
   return error instanceof QueryFailure ? { context: error.notice, failed: true } : null
 }
 
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+const digest = text => createHash('sha256').update(text, 'utf8').digest('hex')
+
+function submitReference(input, query, marker, file) {
+  const { session_id: thread, turn_id: turn, cwd } = input
+  if (!/^<memory-guard:codex:v1:[0-9a-f]{32}:[0-9a-f]{32}>$/.test(marker) || !file ||
+      typeof thread !== 'string' || typeof turn !== 'string' || !uuid.test(thread) || !uuid.test(turn) ||
+      input.hook_event_name !== 'UserPromptSubmit') return
+  const { home, binding } = codexBinding(cwd)
+  const name = basename(file)
+  if (localPath(dirname(file)) !== home || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(name)) return
+  // Only the private host directory receives the receipt. Never follow or
+  // overwrite a previous turn's receipt, or save the prompt or evidence here.
+  writeFileSync(join(home, name), JSON.stringify({ thread, turn, binding,
+    promptDigest: digest(query), cwdDigest: digest(cwd) }), { flag: 'wx', mode: 0o600 })
+  return { context: marker }
+}
+
 // Keep the native hook wire format. Nothing is read from a .pending file, the
 // session root cache, the old page roster, or the previous injected answer.
 export async function codex(event, input, read = readContext) {
@@ -21,7 +42,18 @@ export async function codex(event, input, read = readContext) {
   const start = event === 'SessionStart'
   const query = start ? '' : input.prompt ?? input.user_prompt
   if (!start && (typeof query !== 'string' || !query.trim())) return
-  const result = await read('codex', input.cwd, start ? 'start' : 'prompt', query).catch(hookFailure)
+  const { MEMORY_GUARD_CODEX_REFERENCE: marker, MEMORY_GUARD_CODEX_RECEIPT: file,
+    MEMORY_GUARD_CODEX_EXPECTED: expected } = process.env
+  let result
+  if (marker !== undefined || file !== undefined) {
+    if (event !== 'UserPromptSubmit' || expected !== undefined) return
+    try { result = submitReference(input, query, marker, file) } catch { return }
+  } else if (expected !== undefined) {
+    if (event !== 'UserPromptSubmit' || !/^[0-9a-f]{64}$/.test(expected)) return
+    result = await read('codex', input.cwd, 'prompt', query, undefined, { expected }).catch(hookFailure)
+  } else {
+    result = await read('codex', input.cwd, start ? 'start' : 'prompt', query).catch(hookFailure)
+  }
   if (process.env.HINDSIGHT_DISABLE_HOOKS) return
   if (result?.context) process.stdout.write(JSON.stringify({
     hookSpecificOutput: { hookEventName: event, additionalContext: result.context },

@@ -33,7 +33,15 @@ class HostHistory(unittest.IsolatedAsyncioTestCase):
                                       get_document=AsyncMock(side_effect=self.document),
                                       list_memory_units=AsyncMock(side_effect=self.list_units),
                                       recall_async=AsyncMock())
-        self.sources = HindsightSources(self.engine, object(), self.scope, 'bank-a')
+        async def generation():
+            state = json.dumps([self.documents, self.units], sort_keys=True)
+            if state != self.last_state:
+                self.last_state = state
+                self.serial += 1
+            return self.serial
+
+        self.last_state, self.serial = None, 0
+        self.sources = HindsightSources(self.engine, object(), self.scope, 'bank-a', bank_generation=generation)
         self.new = await self.add_source('record-b', '乙', 3, 'change')
         self.now = day(5)
         self.old = await self.add_source('record-a', '甲', 1, 'fact')

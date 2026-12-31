@@ -1,4 +1,5 @@
 """Build bounded evidence projections. Never emit cached page text."""
+import asyncio
 import json
 import re
 import sqlite3
@@ -837,21 +838,74 @@ def stream(ledger, snapshot, chunks):
         yield chunk
 
 
+async def _chunks(chunks):
+    if hasattr(chunks, '__aiter__'):
+        source = aiter(chunks)
+        try:
+            async for chunk in source:
+                yield chunk
+        finally:
+            if hasattr(source, 'aclose'):
+                await source.aclose()
+    else:
+        for chunk in chunks:
+            yield chunk
+
+
 async def stream_verified(ledger, snapshot, chunks, resolver, specs):
-    """Check the exact approved originals at every asynchronous send boundary."""
+    """Verify after receiving each chunk, including chunks from async producers.
+
+    A multi-source read requires a host-owned bank generation. No order of
+    individual reads can detect a change to an already checked source during
+    the last await. The host still owns handoff to the output transport.
+    """
     if resolver.scope != ledger.scope:
         raise ValueError('wrong project')
-    manifest = {s.source: s for s in specs if s.scope == ledger.scope and s.bank_id == resolver.bank}
-    for chunk in chunks:
-        if _state(ledger) != snapshot['revision']:
-            yield '先前内容已变更，请以重新核验的记录为准。'
-            return
-        for key in snapshot.get('live_sources', ()):
-            if (key not in manifest or ledger.excluded_source(key)
-                    or (await resolver.resolve(manifest[key]))['status'] != 'verified'):
+    scope, bank = ledger.scope, resolver.bank
+    generation = getattr(resolver, 'bank_generation', None)
+    manifest = {s.source: s for s in specs if s.scope == scope and s.bank_id == bank}
+    revision = snapshot['revision']
+    keys = tuple(dict.fromkeys(snapshot.get('live_sources', ())))
+
+    async def version():
+        async with asyncio.timeout(resolver.timeout):
+            return await generation()
+
+    async def current():
+        if not keys:
+            return True
+        if len(keys) > 1 and generation is None:
+            return False
+        try:
+            if generation is not None:
+                before = await version()
+                if type(before) is not int or before < 0:
+                    return False
+            for key in keys:
+                if (resolver.scope != scope or resolver.bank != bank or key not in manifest
+                        or ledger.excluded_source(key) or (await resolver.resolve(manifest[key]))['status'] != 'verified'):
+                    return False
+            if generation is not None:
+                after = await version()
+                if type(after) is not int or after != before:
+                    return False
+            return resolver.scope == scope and resolver.bank == bank
+        except Exception:
+            return False
+
+    source = _chunks(chunks)
+    try:
+        async for chunk in source:
+            if _state(ledger) != revision or ledger.scope != scope:
+                yield '先前内容已变更，请以重新核验的记录为准。'
+                return
+            valid = await current()
+            if _state(ledger) != revision or ledger.scope != scope:
+                yield '先前内容已变更，请以重新核验的记录为准。'
+                return
+            if not valid:
                 yield '外部依据无法重新核验，先前内容请暂缓采纳。'
                 return
-        if _state(ledger) != snapshot['revision']:
-            yield '先前内容已变更，请以重新核验的记录为准。'
-            return
-        yield chunk
+            yield chunk
+    finally:
+        await source.aclose()

@@ -42,6 +42,43 @@ CREATE TABLE entities (id uuid PRIMARY KEY, canonical_name text);
 class SourceRoundtrip(unittest.IsolatedAsyncioTestCase):
     database = None
 
+    async def check_stream_generation(self, fixture, backend, resolver, ledger, spec):
+        """Simulate a writer committing after the last external read but before emission."""
+        from memory_guard.reader import read_verified, stream_verified
+
+        await fixture.execute('CREATE TABLE test_generation(bank text PRIMARY KEY, revision bigint)')
+        await fixture.execute('INSERT INTO test_generation VALUES ($1, 0)', resolver.bank)
+        snapshot = await read_verified(ledger, resolver, [spec], 'synthetic 当前版本号是多少？')
+        self.assertEqual(snapshot['live_sources'], [spec.source])
+        observed = []
+
+        async def generation():
+            if len(observed) == 3:
+                async with fixture.transaction():
+                    await fixture.execute("UPDATE documents SET original_text='' WHERE bank_id=$1", resolver.bank)
+                    await fixture.execute('UPDATE test_generation SET revision=revision+1 WHERE bank=$1', resolver.bank)
+            async with backend.acquire() as conn:
+                value = await conn.fetchval('SELECT revision FROM test_generation WHERE bank=$1', resolver.bank)
+            observed.append(value)
+            return value
+
+        async def answer():
+            yield '版本'
+            yield '7'
+            self.fail('stream continued past loss of evidence')
+
+        resolver.bank_generation = generation
+        try:
+            sent = [part async for part in stream_verified(ledger, snapshot, answer(), resolver, [spec])]
+            self.assertEqual(observed, [0, 0, 0, 1])
+            self.assertEqual(sent[0], '版本')
+            self.assertEqual(len(sent), 2)
+            self.assertIn('无法重新核验', sent[1])
+            self.assertNotIn('7', sent[1])
+        finally:
+            resolver.bank_generation = None
+            await fixture.execute('UPDATE documents SET original_text=$1 WHERE bank_id=$2', spec.line, resolver.bank)
+
     async def test_M081_M082_sources_and_renumbering(self):
         if self.database is None:
             self.skipTest('Run via python -B -m tests_guard.pg_sources --pg-bin <directory>')
@@ -105,6 +142,7 @@ class SourceRoundtrip(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((await verify())['context'], spec.line)
         self.assertTrue(pages.current(written)['verified'])
+        await self.check_stream_generation(fixture, backend, resolver, ledger, spec)
         await fixture.execute('''INSERT INTO invalidated_memory_units
             SELECT *,now(),'synthetic retraction' FROM memory_units WHERE id=$1''', fact)
         await fixture.execute('DELETE FROM memory_units WHERE id=$1', fact)
