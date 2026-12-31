@@ -13,11 +13,13 @@ from .evaluation import _VIOLATIONS, _key, freeze, ratio
 from .cycle_evidence import validate_host_dispatch
 from .decision_receipts import validate_decision_reads
 from .experience_receipts import validate_experience_reads
+from .host_timing import _attempt, _opaque
 from .resume_receipts import validate_task_reads
 from .ledger import fingerprint
 
 
 _TARGETS = {'top5': .95, 'current': .98, 'task': .95}
+_SEARCH_KINDS = {'current', 'history', 'fact'}
 _CASES = {'M%03d' % i for i in range(1, 101)}
 
 
@@ -231,6 +233,39 @@ def check_blind_plan(manifest, *, excluded):
     return manifest['digest']
 
 
+def blind_plan_summary(manifest, *, excluded):
+    """Check a proposed draw in private before collecting any answers.
+
+    Return counts and design limits only. No observed results, approval or
+    guarantee of independent sampling can be inferred from these limits.
+    """
+    digest = check_blind_plan(manifest, excluded=excluded)
+    cases = manifest['cases']
+    kinds = Counter(row['kind'] for row in cases)
+    planned = dict(top5=len(cases) - kinds['unknown'],
+                   search_top5=sum(kinds[name] for name in _SEARCH_KINDS),
+                   current=kinds['current'], task=kinds['task'])
+    targets = {}
+    for name, n in planned.items():
+        target = _TARGETS['top5' if name == 'search_top5' else name]
+        # Binary search for the least k with lower95(k, n) >= target. The
+        # sentinel n + 1 means even a perfect run cannot support the target.
+        low, high = 0, n + 1
+        while low < high:
+            k = (low + high) // 2
+            if k and ratio(k, n)['lower95'] >= target:
+                high = k
+            else:
+                low = k + 1
+        targets[name] = dict(planned=n, target=target, minimum_hits=low if low <= n else None,
+                             best_lower95=ratio(n, n)['lower95'])
+    boundary = sum(row['boundary'] for row in cases)
+    return dict(manifest_digest=digest, excluded_digest=fingerprint(excluded), total=len(cases),
+                targets=targets, unknown=kinds['unknown'], boundary=boundary,
+                sufficient_counts=bool(boundary and kinds['unknown'] and
+                                       all(t['minimum_hits'] is not None for t in targets.values())))
+
+
 def _blind_matches(run, manifest, review, files):
     # Only the checked stream from score or score_run is admissible. In
     # particular a replay keeps its original timing, and a synthetic direct
@@ -368,7 +403,7 @@ def _blind(run, manifest, reasons):
                 failures[stage] += 1
             if kind in groups:
                 groups[kind].append(observed)
-            if kind in ('current', 'history', 'fact'):
+            if kind in _SEARCH_KINDS:
                 search.append(observed)
             if expected['boundary']:
                 planned += 1
@@ -437,20 +472,28 @@ def _timing_matches(data, review, files):
             or set(data) != {'split', 'scope', 'complete', 'run_id', 'candidate', 'samples'}
             or data['scope'] != 'prompt-through-injection' or data['complete'] is not True
             or not isinstance(files, dict) or not files or not all(_digest(v) for v in files.values())
-            or not isinstance(review.run_id, str) or not review.run_id.strip() or review.run_id != data['run_id']
+            or not _opaque(review.run_id) or review.run_id != data['run_id']
             or review.candidate != data['candidate'] or review.candidate != fingerprint(files)
             or type(review.attempts) is not tuple or len(review.attempts) != len(data['samples'])):
         return False
     seen = set()
     for planned, row in zip(review.attempts, data['samples'], strict=True):
-        if (type(planned) is not tuple or len(planned) != 4
-                or not all(type(v) is str and v.strip() and v == v.strip() for v in planned)
+        if (not _attempt(planned, synthetic=False)
                 or set(row) != {'id', 'client', 'project', 'phase', 'ms', 'outcome'}
                 or planned != (row['id'], row['client'], row['project'], row['phase'])
-                or row['phase'] not in ('first', 'ordinary', 'expected_empty') or row['id'] in seen):
+                or row['id'] in seen):
             return False
         seen.add(row['id'])
     return bool(seen) and review.receipt_digest == fingerprint(data)
+
+
+def _phase_stats(rows):
+    times = sorted(s['ms'] for s in rows)
+    rank = (95 * len(times) + 99) // 100
+    counts = Counter(s['outcome'] for s in rows)
+    return dict(attempted=len(times), p95_ms=times[rank - 1] if rank else None,
+                hits=counts['hit'], empty=counts['empty'], timeouts=counts['timeout'],
+                failures=counts['failure'], mismatches=counts['mismatch'])
 
 
 def _timing(data, pilot, reasons, *, review=None, files=None):
@@ -462,30 +505,25 @@ def _timing(data, pilot, reasons, *, review=None, files=None):
         raise ValueError('invalid timing inventory')
     if any(isinstance(r, dict) and r.get('outcome') == 'mismatch' for r in samples):
         pilot.append('timing_mismatch')
-    grouped = {'codex': [], 'dsh': []}
+    grouped = {phase: {'codex': [], 'dsh': []} for phase in ('ordinary', 'first', 'expected_empty', 'timeout_probe')}
     for item in samples:
-        if (item['client'] not in grouped or not isinstance(item['phase'], str) or not item['phase']
+        if (item['client'] not in ('codex', 'dsh') or item['phase'] not in grouped
                 or item['outcome'] not in ('hit', 'empty', 'timeout', 'failure', 'mismatch')
                 or type(item['ms']) not in (int, float) or not isfinite(item['ms']) or item['ms'] < 0):
             raise ValueError('invalid timing')
-        if item['phase'] == 'ordinary':
-            grouped[item['client']].append(item)
+        grouped[item['phase']][item['client']].append(item)
     host = _timing_matches(data, review, files)
     if not host:
         reasons.append('host_recall_unmeasured')
     elif any(r['phase'] == 'expected_empty' and r['outcome'] != 'empty' for r in samples):
         reasons.append('empty_probe_failed')
-    stats = {}
-    for client, rows in grouped.items():
-        times = sorted(s['ms'] for s in rows)
-        n = len(times)
+    stats = {phase: {client: _phase_stats(rows) for client, rows in clients.items()}
+             for phase, clients in grouped.items()}
+    for client, rows in grouped['ordinary'].items():
+        n = len(rows)
         rank = (95 * n + 99) // 100
-        p95 = times[rank - 1] if n else None
-        counts = Counter(s['outcome'] for s in rows)
         timely = sum(s['outcome'] == 'hit' and s['ms'] <= 1500 for s in rows)
-        stats[client] = dict(attempted=n, p95_ms=p95, hits=counts['hit'],
-                             empty=counts['empty'], timeouts=counts['timeout'], failures=counts['failure'],
-                             mismatches=counts['mismatch'], timely_hits=ratio(timely, n))
+        stats['ordinary'][client]['timely_hits'] = ratio(timely, n)
         # Report the raw nearest rank over all attempts. For rollout, fast
         # failures cannot substitute for a verified response inside the budget.
         if not n or timely < rank:
@@ -493,7 +531,7 @@ def _timing(data, pilot, reasons, *, review=None, files=None):
         if host and rank == n:
             # Below 20 attempts, nearest-rank P95 is just the sample maximum.
             reasons.append(client + '_latency_sample_small')
-    return dict(host_recall=host, threshold_ms=1500, ordinary=stats)
+    return dict(host_recall=host, threshold_ms=1500, **stats)
 
 
 def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=False, manifest=None, timing_review=None,

@@ -193,3 +193,51 @@ class HistoryPhrasingTests(TestCase):
         self.assertFalse(answer['injected'])
         self.assertNotIn('旧绑索', str(answer))
         self.assertIn('已撤回', answer['answer'])
+
+    def test_M088_M089_missing_effective_interval_is_not_late_knowledge(self):
+        self.add(self.claim, '背扣挂靠', self.stamp(4), known=self.stamp(6))
+        for date in ('4月3日', '4月3日23:59:59', '4月3日晚上'):
+            row = self.ask(date + '幕布固定采用哪个方案？')
+            self.assertEqual(row['method'], 'missing')
+            self.assertIn('生效记录', row['answer'])
+            self.assertFalse(row['injected'])
+            self.assertNotRegex(str(row), '背扣挂靠|history-fixture|04-04|04-06')
+        self.assertEqual(self.ask('4月4日零点幕布固定用什么方案？只答方案名。')['answer'], '背扣挂靠')
+        known = self.ask('4月4日幕布固定当时能确认吗？')
+        self.assertIn('当时无法确认', known['answer'])
+        self.assertNotIn('生效记录', known['answer'])
+        both = self.ask('4月3日和现在幕布固定分别用什么方案？')
+        self.assertRegex(both['answer'], '待核验.*当前采用背扣挂靠')
+        self.add(self.claim, None, self.stamp(7), action='withdraw')
+        self.assertIn('撤回', self.ask('4月3日幕布固定采用哪个方案？')['answer'])
+
+    def test_M088_M091_duration_uses_only_an_exact_scoped_historical_subject(self):
+        claim = Claim('清洗时长', 'decision', branch='west')
+        early = self.add(claim, '四十八分钟', self.stamp(3, '11:00'))
+        later = self.add(claim, '2小时', self.stamp(5), action='change')
+        query = '4月4日西馆那边，清洗时长定了多久？只给时长，没有依据就答待核验。'
+
+        def ask(text):
+            return self.ask(text, branch='west', labels=('西馆',))
+
+        self.assertIn('适用范围', self.ask(query, branch='west')['answer'])
+        self.assertIn('适用范围', self.ask(query.replace('4月4日', '4月2日'), branch='west')['answer'])
+        self.assertIn('生效记录', ask(query.replace('4月4日', '4月2日'))['answer'])
+        self.assertIn('具体时刻', ask(query.replace('4月4日', '4月3日'))['answer'])
+        self.assertEqual(ask(query)['injected'], [early])
+        self.assertEqual(ask(query)['answer'], '四十八分钟')
+        self.assertEqual(ask(query.replace('4月4日', '4月6日'))['injected'], [later])
+        for bad in (query.replace('清洗时长', '清洗方式'), query.replace('西馆', '东馆'),
+                    query.replace('只给时长', '只给材质'), query.replace('待核验', '当前值')):
+            self.assertFalse(ask(bad)['injected'], bad)
+        self.add(Claim('西馆那边，清洗时长', 'decision', branch='west'), '15分钟', self.stamp(1))
+        self.assertFalse(ask(query)['injected'])
+
+    def test_M088_duration_rejects_other_properties_or_malformed_values(self):
+        for n, value in enumerate(('两公斤', '十二点', '每隔十分钟', '三小时或五小时', '30分钟后改用其他规则', '0小时')):
+            name = f'工序{n}时长'
+            self.add(Claim(name, 'decision'), value, self.stamp(2))
+            row = self.ask(f'4月4日{name}定了多久？只给时长。')
+            self.assertIn('所问属性', row['answer'])
+            self.assertNotIn(value, str(row))
+            self.assertFalse(row['injected'])

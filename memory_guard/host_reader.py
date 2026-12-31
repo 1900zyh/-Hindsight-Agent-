@@ -178,6 +178,9 @@ class VerifiedHostReader:
                 answer = context
                 if single:
                     method = result['stage']
+            elif plan.gap_reason and result['stage'] == 'unverified':
+                context = answer = '待核验。' + plan.gap_reason
+                method = 'missing'
             elif plan.field and not plan.accepts(claim, json.loads(context)):
                 return unsupported_property()
             elif plan.alias_source and plan.alias_source not in result['injected']:

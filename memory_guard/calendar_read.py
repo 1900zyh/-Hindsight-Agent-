@@ -46,6 +46,11 @@ _FIELD_OUTPUT = r'(?:只|仅)(?:说|回|报|写|答|填|给)(?P<output>材质|�
 _HISTORY_FIELD = re.compile(r'(?:请问|回看[，,]?)?(?P<subject>[\w-]{2,64}?)'
                             r'(?:当时|实际|真实)?(?:能确认|能核实|已知)?(?:采用|使用|用|选择|选用)?(?:了|的)?是?'
                             r'(?:哪一?[个种款]|什么)(?P<field>材质|符号)[？?。，,]+' + _FIELD_OUTPUT)
+_DURATION_OUTPUT = r'(?:只|仅)(?:说|回|报|写|答|填|给)(?P<output>时长)(?:[，,]没有依据就答待核验)?[。？！!?]*$'
+_HISTORY_DURATION = re.compile(r'(?:请问|回看[，,]?)?(?P<subject>[\w-]{1,62}(?P<field>时长))'
+                               r'(?:当时|实际)?(?:能确认|能核实|已知)?(?:定了|定为|是|为)?多久[？?。，,]+' + _DURATION_OUTPUT)
+_DURATION_VALUE = re.compile(r'(?:[1-9][0-9]{0,4}|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九两])'
+                            r'(?:秒钟?|分钟|小时|天|周)')
 _SHORT_DECISION = re.compile(r'(?:只|仅)(?:回|报|给|要|需|抄|写下)(?:确定的|当前的?)?(?:方案名|决定名|名字|名称)'
                              r'[。？！!?]*$|' + _FIELD_OUTPUT)
 _HISTORY_WORDS = re.compile(r'(?<=方案)叫什么|(?:只|仅)(?:填|回|报|给|要|需|写|答)(?:方案名称?|名字|名称)(?=[。？！!?]*$)|'
@@ -92,6 +97,8 @@ def _historic_subject_text(text, branch, branch_labels):
 def _historical_field_supported(claim, field, value):
     """Check the requested property against the selected interval, never today's value."""
     subject = claim.subject
+    if field == '时长':
+        return subject.endswith(field) and isinstance(value, str) and _DURATION_VALUE.fullmatch(value) is not None
     if not field_value(field, value):
         return False
     if subject.endswith(field):
@@ -138,7 +145,7 @@ def _claim(db, text, original, branch, *, ledger=None, branch_labels=()):
             alias_keys = {key for key, name in aliases if ''.join(name.split()).replace('的', '') in compact}
     else:
         text, has_site = _historic_subject_text(text, branch, branch_labels)
-        historical_field = _HISTORY_FIELD.fullmatch(text)
+        historical_field = _HISTORY_FIELD.fullmatch(text) or _HISTORY_DURATION.fullmatch(text)
     claims, overlaps = [], set()
 
     def overlaps_label(name):
@@ -240,6 +247,7 @@ class DecisionPlan:
     revision: int
     alias_source: str | None = None
     field: str | None = None
+    gap_reason: str = ''
 
     def accepts(self, claim, item):
         if not self.field or item['状态'] != '已核验':
@@ -381,8 +389,9 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task
         # request for the current decision may add the current query point.
         intent = re.sub(_RETROSPECTIVE, '', intent)
         knowledge = known_only or _KNOW.search(intent)
-        field = re.search(_FIELD_OUTPUT, intent)
-        for event in ledger._events(db, claim):
+        field = re.search(_FIELD_OUTPUT, intent) or re.search(_DURATION_OUTPUT, intent)
+        events = ledger._events(db, claim)
+        for event in events:
             if event['action'] == 'withdraw' and at <= event['effective'] <= now:
                 return pending('相关来源不完整。' if event['excluded'] else '相关决定已撤回。')
             if event['action'] == 'correct' and knowledge and at < event['recorded'] <= now:
@@ -404,7 +413,15 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task
         points.append((claim, at, '当时'))
     if _NOW.search(intent):
         points.append((claim, None, None))
-    plan = DecisionPlan(tuple(points), zone, end is None, stamp, field=field['output'] if field else None)
+    # Only describe the local ledger's time coverage. A missing original,
+    # changed source or knowledge cutoff cannot establish an early interval.
+    gap_reason = ''
+    if (not knowledge and len(points) == 1 and events and all(
+            not e['excluded'] and e['action'] in ('fact', 'change') and e['recorded'] <= now
+            and e['effective'] > at for e in events)):
+        gap_reason = '本地未查到适用于该时段的生效记录。'
+    plan = DecisionPlan(tuple(points), zone, end is None, stamp, field=field['output'] if field else None,
+                        gap_reason=gap_reason)
     if claim in decision_claims:
         return plan
     return local_decision(ledger, query, plan, budget)
@@ -412,6 +429,8 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task
 
 def local_decision(ledger, query, plan, budget):
     points, zone, clock = plan.points, plan.zone, plan.show_clock
+    if plan.gap_reason:
+        return _pending(ledger, plan.revision, budget, plan.gap_reason)
 
     try:
         # timeline checks revisions and resolves with checked={} so a local
@@ -444,6 +463,7 @@ def point_answer(item, clock, query):
     if item['状态'] == '已核验' and item.get('依据'):
         if (_short(query) or label == '当前' and field_request(''.join(query.split()))
                 or _SHORT_DECISION.search(''.join(query.split()))
+                or re.search(_DURATION_OUTPUT, ''.join(query.split()))
                 or re.search(r'方案(?:名(?:是什么)?|叫什么)(?:[，,]不用(?:讲|介绍|展开)[\u4e00-\u9fff]{1,12})?[。？！!?]*$',
                              query.strip())):
             if re.search(r'(?:只|仅)(?:答|填|写|输出)(?:来源|依据)(?:编号)?[。？！!?]*$', ''.join(query.split())):

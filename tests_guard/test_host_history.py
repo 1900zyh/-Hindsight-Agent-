@@ -148,6 +148,27 @@ class HostHistory(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(spec.value, result['answer'])
                 self.assertIn(spec.source, result['answer'])
 
+    async def test_M088_M093_early_local_gap_does_not_mask_remote_errors(self):
+        question = PAST.replace('6 月 2 日', '5 月 31 日')
+        for allow in (lambda q: False, lambda q: True):
+            result = await self.ask(self.host(allow=allow), question)
+            self.assertEqual(result['method'], 'missing')
+            self.assertIn('生效记录', result['answer'])
+            self.assertNotRegex(str(result), '甲|乙|hs-')
+        self.engine.recall_async.assert_awaited_once()
+        self.engine.get_document.assert_not_called()
+        for failure, message in ((TimeoutError(), '超时'), (OSError(), '失败')):
+            self.engine.recall_async.side_effect = failure
+            result = await self.ask(self.host(), question)
+            self.assertIn(message, result['answer'])
+            self.assertNotIn('生效记录', str(result))
+
+    async def test_M088_missing_original_is_not_a_gap_before_the_first_interval(self):
+        self.documents.pop('record-a')
+        result = await self.ask(self.host(), PAST)
+        self.assertIn('待核验', result['answer'])
+        self.assertNotIn('生效记录', str(result))
+
     async def test_M088_short_request_distinguishes_source_from_value(self):
         host = self.host()
         for field, expected in (('方案', '甲'), ('来源', self.old.source), ('依据编号', self.old.source)):

@@ -6,7 +6,8 @@ import unittest
 
 from memory_guard.evaluation import freeze, ratio, score
 from memory_guard.ledger import fingerprint
-from memory_guard.readiness import BlindRunReview, HostTimingReview, assess_readiness, check_blind_plan
+from memory_guard.readiness import (BlindRunReview, HostTimingReview, assess_readiness,
+                                    blind_plan_summary, check_blind_plan)
 from tests_guard.test_decision_receipts import fixture as decision_fixture
 from tests_guard.test_cycle_evidence import dispatch_fixture
 from tests_guard.test_experience_receipts import fixture as experience_fixture
@@ -319,6 +320,39 @@ class ReadinessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_blind_plan(key, excluded=())
 
+    def test_blind_planning_uses_exact_bounds_before_collection_without_disclosing_answers(self):
+        before = deepcopy(self.key)
+        prior = self.blind_review.excluded
+        result = blind_plan_summary(self.key, excluded=prior)
+        self.assertTrue(result['sufficient_counts'])
+        self.assertEqual(before, self.key)
+        self.assertEqual(result['manifest_digest'], self.key['digest'])
+        self.assertEqual(result['excluded_digest'], fingerprint(prior))
+        self.assertEqual((result['total'], result['boundary'], result['unknown']), (209, 1, 1))
+        for private in ('previous-project', 'selection', 'evidence', 'previous-intent'):
+            self.assertNotIn(private, json.dumps(result))
+        for name, n, k in [('top5', 208, 203), ('search_top5', 149, 147), ('current', 149, 149), ('task', 59, 59)]:
+            group = result['targets'][name]
+            self.assertEqual((group['planned'], group['minimum_hits']), (n, k))
+            self.assertLess(ratio(k - 1, n)['lower95'], group['target'])
+            self.assertGreaterEqual(ratio(k, n)['lower95'], group['target'])
+        with self.assertRaisesRegex(ValueError, 'source'):
+            blind_plan_summary(self.key, excluded=(('other', 'Ｄ０', 'unused'),))
+
+    def test_insufficient_sample_or_missing_controls_cannot_pass_count_preflight(self):
+        for current, tasks in [(148, 59), (149, 58), (0, 0)]:
+            summary = blind_plan_summary(holdout(current, tasks)[0], excluded=())
+            self.assertFalse(summary['sufficient_counts'])
+            self.assertIsNone(summary['targets']['current' if current < 149 else 'task']['minimum_hits'])
+        self.assertIsNone(summary['targets']['search_top5']['best_lower95'])
+        cases = self.key['cases']
+        for rows in (cases[:-1], [dict(case, boundary=False) for case in cases]):
+            self.assertFalse(blind_plan_summary(freeze(rows), excluded=())['sufficient_counts'])
+        rows = cases + [dict(cases[0], kind='history', id='extra', project='extra', source='extra', semantic='extra')]
+        plan = blind_plan_summary(freeze(rows), excluded=())
+        self.assertEqual(plan['targets']['search_top5']['planned'], 150)
+        self.assertEqual(plan['targets']['current']['planned'], 149)
+
     def test_repeated_project_cannot_supply_independent_trials(self):
         self.key = freeze([dict(case, project='same-project') for case in self.key['cases']])
         self.run['digest'] = self.key['digest']
@@ -488,6 +522,22 @@ class ReadinessTests(unittest.TestCase):
             self.assertFalse(verdict['latency']['host_recall'])
             self.assertFalse(verdict['rollout']['ready'])
 
+    def test_matching_review_does_not_accept_identifiers_rejected_by_the_recorder(self):
+        for field in ('run_id', 'id', 'project'):
+            with self.subTest(field=field):
+                receipt = deepcopy(self.timing)
+                plan = list(self.plan)
+                if field == 'run_id':
+                    receipt[field] = 'local/path'
+                else:
+                    receipt['samples'][0][field] = 'local/path'
+                    plan[0] = tuple(receipt['samples'][0][k] for k in ('id', 'client', 'project', 'phase'))
+                review = replace(self.review, run_id=receipt['run_id'], attempts=tuple(plan),
+                                 receipt_digest=fingerprint(receipt))
+                result = assess_readiness(self.report, latency=receipt, timing_review=review)
+                self.assertFalse(result['latency']['host_recall'])
+                self.assertNotIn('local/path', json.dumps(result))
+
     def test_timing_compares_measured_inventory_with_the_frozen_plan(self):
         original = self.timing
         for change in (lambda s: s.pop(), lambda s: s.append(s[0]), lambda s: s.reverse(),
@@ -538,6 +588,11 @@ class ReadinessTests(unittest.TestCase):
         dsh = verdict['latency']['ordinary']['dsh']
         self.assertEqual((dsh['attempted'], dsh['p95_ms'], dsh['timeouts'], dsh['empty']), (20, 1500, 1, 0))
         self.assertEqual(dsh['timely_hits'], ratio(19, 20))
+        first = verdict['latency']['first']['dsh']
+        empty = verdict['latency']['expected_empty']['dsh']
+        self.assertEqual((first['attempted'], first['hits'], first['p95_ms']), (1, 1, 5000))
+        self.assertEqual((empty['attempted'], empty['empty'], empty['p95_ms']), (1, 1, 4000))
+        self.assertIsNone(verdict['latency']['first']['codex']['p95_ms'])
         rows[-1]['outcome'] = 'hit'
         rows[2].update(ms=1500.001)
         self.review = replace(self.review, receipt_digest=fingerprint(self.timing))
