@@ -39,6 +39,9 @@ class BranchReceipts(IsolatedAsyncioTestCase):
             self.lookup.return_value = replacement
             with self.assertRaises(PermissionError):
                 await host.request('codex', 'logistics', 'revision', branch='west')
+            self.lookup.return_value = self.binding
+            with self.assertRaises(PermissionError):
+                await host.request('codex', 'logistics', 'context', self.prompt, 'west')
         self.assertTrue(all(not call.args and not call.kwargs for call in self.lookup.call_args_list))
 
     async def test_M064_M091_expiry_or_unavailable_registration_stops_the_channel(self):
@@ -47,6 +50,10 @@ class BranchReceipts(IsolatedAsyncioTestCase):
         self.now = 120
         with self.assertRaises(PermissionError):
             await host.request('codex', 'logistics', 'revision', branch='west')
+        self.now = 100
+        with self.assertRaises(PermissionError):
+            await host.request('codex', 'logistics', 'context', self.prompt, 'west')
+        host = self.host()
         self.lookup.side_effect = OSError('private source')
         with self.assertRaises(PermissionError) as caught:
             await host.request('codex', 'logistics', 'context', self.prompt, 'west')
@@ -60,6 +67,9 @@ class BranchReceipts(IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 1)
         self.assertNotRegex(sent[0], '双人校对|抽样校对|registry-proof')
         self.lookup.side_effect = None
+        with self.assertRaises(PermissionError):
+            await host.send_answer('codex', 'logistics', self.prompt, sent.append, 'west')
+        self.assertEqual(len(sent), 1)
         self.assertTrue(await self.host().send_answer('codex', 'logistics', self.prompt, sent.append, 'west'))
         self.assertEqual(sent[-1], '双人校对')
 

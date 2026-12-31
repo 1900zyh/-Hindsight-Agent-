@@ -4,14 +4,15 @@ The local engine runs real retain and mixed recall with scripted vectors and
 extraction. The reviewed host supplies aliases and links. No generation calls.
 """
 import os
+from dataclasses import replace
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
 from memory_guard import Claim, Ledger, Scope
-from memory_guard.hindsight import HindsightSources
-from memory_guard.host_reader import VerifiedHostReader
+from memory_guard.hindsight import HindsightSources, SourceSpec
+from memory_guard.host_reader import BranchLabelBinding, VerifiedHostReader
 from memory_guard.reader import read_verified
 from . import pg_cycle, pg_history, pg_reprocess
 
@@ -29,6 +30,67 @@ class DecisionFields(pg_reprocess.Reprocess):
     source = pg_history.History.source
     client_host = pg_cycle.CorrectionCycle.client_host
     read_host_surfaces = pg_cycle.CorrectionCycle.read_host_surfaces
+
+    async def test_M064_M081_M088_partial_original_and_registration_revocation(self):
+        query = '西库的包装方案叫什么？'
+        claim = Claim('包装', 'decision', branch='west')
+        for client, value in [('codex', '纸封'), ('dsh', '布袋')]:
+            bank = str(uuid4())
+            scope = Scope(client, bank)
+            root = self.database[0].parent / 'guard'
+            ledger = Ledger(root, scope, create=True)
+            sources = HindsightSources(self.engine, self.request, scope, bank,
+                                       bank_generation=self.generation_reader(bank))
+            specs = []
+            for index, doc in enumerate(('receipt', 'duplicate'), 1):
+                line = f'{doc} {claim.label()} = {value}'
+                self.script.lines.append(line)
+                meta = dict(client=client, project=bank, revision=doc)
+                [[key]] = await self.engine.retain_batch_async(bank, [dict(document_id=doc, content=line,
+                    metadata=meta)], request_context=self.request)
+                spec = SourceSpec(scope, bank, claim, value, doc, doc, key, kind='decision', fragment=line)
+                original = await sources.resolve(spec)
+                self.assertEqual(original['status'], 'verified')
+                ledger.record(event_id=doc, effective=index, **original['record'])
+                specs.append(spec)
+            binding = BranchLabelBinding(scope, bank, 'west', ('西库',), 'registry', 1, ledger.clock() + 120)
+            live = binding
+
+            def channel():
+                return VerifiedHostReader(Ledger(root, scope), sources, specs, branch='west',
+                                          branch_label_lookup=lambda: live)
+
+            async def invalidate(spec):
+                changed, = await self.engine.invalidate_memory_units(bank, [spec.fact_id], reason='fixture',
+                                                                      request_context=self.request)
+                self.assertEqual(changed.status, 'invalidated')
+
+            await invalidate(specs[1])
+            host = channel()
+            old = await host.request(client, bank, 'context', query, 'west')
+            self.assertEqual(old['answer'], value)
+            self.assertIn(specs[0].source, old['context'])
+            self.assertNotIn(specs[1].source, old['context'])
+            live = replace(binding, revision=2)
+            with self.assertRaises(PermissionError):
+                await host.request(client, bank, 'revision', branch='west')
+            live = binding
+            with self.assertRaises(PermissionError):
+                await host.request(client, bank, 'context', query, 'west')
+            live = replace(binding, revision=2)
+            restored = channel()
+            fresh = await restored.read_decision(query)
+            self.assertEqual((fresh['answer'], fresh['injected']), (value, [specs[0].source]))
+            await restored.request(client, bank, 'context', query, 'west')
+            await invalidate(specs[0])
+            with self.assertRaises(RuntimeError):
+                await restored.request(client, bank, 'revision', branch='west')
+            missing = await channel().read_decision(query)
+            self.assertFalse(missing['injected'])
+            self.assertIn('待核验', missing['answer'])
+            self.assertNotIn(value, missing['context'])
+            self.evidence.append(dict(scenario='M081', stage='partial-original', client=client,
+                                      survivor=True, oldChannelRejected=True, lastSourceLossBlocked=True))
 
     async def seed(self, client):
         if client == 'dsh':

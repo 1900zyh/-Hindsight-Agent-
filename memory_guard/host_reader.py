@@ -82,6 +82,7 @@ class VerifiedHostReader:
         self._branch, self._zone = branch, time_zone
         self._branch_labels = reviewed_labels(branch, branch_labels)
         self._label_lookup = branch_label_lookup
+        self._labels_revoked = False
         if branch_label_lookup is not None:
             if self._branch_labels or not branch or not callable(branch_label_lookup):
                 raise ValueError('expected a single branch label authority')
@@ -340,8 +341,17 @@ class VerifiedHostReader:
                 or self._sources.bank != self._bank or self._sources.engine is not self._engine
                 or self._sources.request is not self._request):
             raise PermissionError('host scope changed')
-        if self._label_lookup is not None and self._live_labels() != self._label_binding:
-            raise PermissionError('branch label registration changed')
+        if self._label_lookup is not None:
+            # Once invalidation is observed, a stale registry replica or a
+            # clock rollback cannot make this channel valid again.
+            if self._labels_revoked:
+                raise PermissionError('branch label registration expired')
+            try:
+                if self._live_labels() != self._label_binding:
+                    raise PermissionError('branch label registration changed')
+            except PermissionError:
+                self._labels_revoked = True
+                raise
 
     def _check_pending(self, pending):
         if 'task' in pending:
