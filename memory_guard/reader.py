@@ -9,6 +9,7 @@ from dataclasses import asdict
 
 from .ledger import Claim, encode, fingerprint
 from .answers import diagnostic_lead, present
+from .decision_intent import parse_request, select_request
 
 LABELS = {'initiative': '立项', 'deployment': '部署', 'acceptance': '验收',
           'decision': '决定', 'configuration': '配置', 'code': '代码', 'risk': '风险',
@@ -484,6 +485,13 @@ def search(ledger, query='', *, branch='', limit=5, kinds=None, timeout=False, _
             for link in item.get('links', []):
                 if link in items and (not review or items[link][0]):
                     selected[link] = items[link][2]
+        projection = None
+        if at is None and known is None and _short(query) and not _environment(query):
+            request = parse_request(_MISSING_FORMAT.sub('', query))
+            if request:
+                projection = select_request(request, items, lambda c: ledger._for_delivery(db, c, now, now, now),
+                                            _diagnostics or {})
+                selected = projection
         # A result limit or byte cap must never make an ambiguous version or
         # acceptance look unique. Resolve ambiguity before either truncation.
         attributes = [r['claim']['attribute'] for r in selected.values()]
@@ -496,17 +504,17 @@ def search(ledger, query='', *, branch='', limit=5, kinds=None, timeout=False, _
             groups.append(BUILD_FIELDS)
         if _asks_test(query) or '测试和' in query:
             groups.append({'acceptance'})
-        if _short(query) and _CHOICE_TOPIC.search(query):
+        if projection is not None or _short(query) and _CHOICE_TOPIC.search(query):
             groups.append({'decision'})
         ambiguous = any(sum(attr in g for attr in attributes) > 1 for g in groups)
         if review:
             # Do not present a truncated view as a complete environment comparison.
             ambiguous = True
         limited = len(selected) > limit
-        if at is None and known is None and not limited:
+        if at is None and known is None and not limited and projection is None:
             if _decision_projection(ledger, db, now, query, items, selected, _diagnostics or {}):
                 ambiguous = limited = True
-        results = list(selected.values())[:limit]
+        results = [] if limited and projection is not None else list(selected.values())[:limit]
         evidence = list(dict.fromkeys(s for r in results for s in r['evidence']))
         return dict(status='ok' if results else 'empty', results=results, evidence=evidence,
                     ambiguous=ambiguous, limited=limited,
