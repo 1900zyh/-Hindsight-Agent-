@@ -27,6 +27,7 @@ from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import fingerprint
 from memory_guard.privacy import PrivacyStore
 from memory_guard.reader import read_verified, stream_verified
+from memory_guard.recovery import recover_project
 from memory_guard.tasks import TaskStore
 from memory_guard.trace_cleanup import apply_review, review_traces
 from memory_guard.trace_first import apply_trace_first, review_trace_first
@@ -53,7 +54,7 @@ async def _interrupt_fixture():
     case.assertRegex(config['database'], '^test_[a-f0-9]{32}$')
     case.database = root.parent / 'cluster', config
     case.bank = root.name
-    case.scope = Scope('codex', case.bank)
+    case.scope = Scope('dsh' if setup.get('trace_first') and setup['linked'] else 'codex', case.bank)
     case.ledger = Ledger(root.parent / 'guard', case.scope)
     case.linked = setup['linked']
     await case.reopen()
@@ -117,6 +118,7 @@ class DeleteRestore(pg_erasure.OnlineErasure):
             self.skipTest('use pg_fixture to provide a new cluster')
         self.legacy = self._testMethodName.startswith('test_M099_legacy')
         self.linked = self._testMethodName == 'test_M099_legacy_linked'
+        self.client = 'dsh' if self.trace_first and self.linked else 'codex'
         self.enterContext(patch.dict(os.environ, {
             'HINDSIGHT_API_LLM_TRACE_ENABLED': 'true',
             'HINDSIGHT_API_LLM_TRACE_DETAIL': 'full' if self.legacy else 'metadata',
@@ -206,7 +208,21 @@ class DeleteRestore(pg_erasure.OnlineErasure):
             self.assertTrue(self.copies.put(layer, layer + name, turn.text, sources=[name]))
         self.auth.manual(name, value, turn_id=key)
         self.tasks.checkpoint(name, dict(goal=turn.text), expected_revision=0, event_id=name, turn_ref=ref)
+        if self.trace_first:
+            saved = self.record_experience(name, turn.text, ref)
+            self.assertIs(type(saved), int)
+            self.check_experience(name, turn.text)
         return spec
+
+    def record_experience(self, name, line, ref):
+        return self.tasks.record_experience(name, component='ui', version='v1', direction=line, attempt='reset',
+            result='success', verification='command', origin='test', evidence='checked', turn_ref=ref)
+
+    def check_experience(self, name, line):
+        entries = self.tasks.experiences(name, component='ui', version='v1')
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['direction'], line)
+        self.assertIs(entries[0]['applicable'], True)
 
     async def traces(self):
         return {r['id']: json.loads(r['body']) for r in await self.db.fetch(
@@ -260,6 +276,10 @@ class DeleteRestore(pg_erasure.OnlineErasure):
                          'async_operations'} <= self.before.keys())
         self.assertEqual(self.before.get('llm_requests', 0), len(self.keys | self.cascade))
         self.copies.backup()
+        if self.trace_first:
+            self.ledger_dump = self.root / 'ledger.before.sqlite3'
+            self.ledger.backup(self.ledger_dump)
+            self.ledger_digest = hashlib.sha256(self.ledger_dump.read_bytes()).hexdigest()
         await self.engine.close()
         await self.db.close()
         self.digest = await self.backup_tool()
@@ -453,6 +473,8 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         warning, = [s async for s in stream_verified(self.ledger, self.cached, [self.target.line],
                                                      self.sources, [self.target, self.keep])]
         self.assertNotIn(self.target.value, warning)
+        if self.trace_first and restored:
+            await self.tools.read(self, 'restored')
         await self.engine.close()
         tables, final = await self.marker_counts(self.target.value)
         self.assertEqual((tables, final), (self.count, {}))
@@ -479,14 +501,39 @@ class DeleteRestore(pg_erasure.OnlineErasure):
 
     async def exercise_delete(self):
         await self.seed()
+        if self.trace_first:
+            from .erasure_clients import ErasureClients
+            self.tools = await ErasureClients.start(self)
+            await self.tools.read(self, 'initial')
         initial = await self.remove(False)
         local = self.copies.erase('driver', authorized=True)
         project = erase_project(self.ledger, 'driver', authorized=True)
         self.assertEqual((project['events'], project['tasks'], project['status']), (1, 1, 'cleared'))
+        if self.trace_first:
+            self.assertEqual((project['experiences'], project['pending_experiences'],
+                              project['unattributed_experiences']), (1, 0, 0))
+            ref = self.auth.turn_ref(turn_key(self.scope.project, 'driver'))
+            self.assertIsNone(self.record_experience('driver', self.target.line, ref))
+            self.assertEqual(self.tasks.experiences('driver', component='ui', version='v1'), [])
+            self.check_experience('panel', self.turn('panel', self.keep.value).text)
         self.assertEqual(self.auth.preferences(), {'panel': self.keep.value})
         for p in (self.policy, self.ledger.path, self.tasks.path):
             self.assertNotIn(self.target.value.encode(), p.read_bytes())
             self.assertIn(self.keep.value.encode(), p.read_bytes())
+        if self.trace_first:
+            destination = self.root / 'filtered-ledger'
+            with self.assertRaisesRegex(ValueError, 'divergent backup'):
+                recover_project(self.ledger, self.ledger_dump, destination, expected=self.ledger.revision)
+            self.assertFalse(destination.exists())
+            recovered = recover_project(self.ledger, self.ledger_dump, destination, expected=self.ledger.revision,
+                                         erased_backup_sha256=self.ledger_digest)
+            self.assertTrue(recovered.excluded_source(self.target.source))
+            self.assertFalse(recovered.excluded_source(self.keep.source))
+            self.assertIn(self.target.value.encode(), self.ledger_dump.read_bytes())
+            self.assertEqual(hashlib.sha256(self.ledger_dump.read_bytes()).hexdigest(), self.ledger_digest)
+            self.assertNotIn(self.target.value.encode(), recovered.path.read_bytes())
+            self.assertIn(self.keep.value.encode(), recovered.path.read_bytes())
+            self.assertFalse((recovered.path.parent / 'tasks.sqlite3').exists())
         manifest = self.copies.restore_manifest()
         self.assertEqual(manifest['excluded'], dict.fromkeys(LAYERS, 1))
         self.assertEqual(manifest['backup_days'], 14)
@@ -499,24 +546,38 @@ class DeleteRestore(pg_erasure.OnlineErasure):
                 self.assertIn(self.keep.value.encode(), file.read_bytes())
         progress = local_progress(local, project, manifest, restored=True)
         self.assertFalse(progress['stop'])
+        if self.trace_first:
+            await self.reopen()
+            await self.tools.read(self, 'deleted')
+            await self.engine.close()
+            self.assertEqual(await self.marker_counts(self.target.value), (self.count, {}))
+            await self.db.close()
         self.assertEqual(hashlib.sha256(self.dump.read_bytes()).hexdigest(), self.digest)
         await self.blank()
         self.assertEqual(await self.backup_tool(restore=True), self.digest)
         await self.reopen()
         self.assertEqual(await self.marker_counts(self.target.value), (self.count, self.before))
         self.assertTrue(self.ledger.excluded_source(self.target.source))
+        if self.trace_first:
+            await self.tools.read(self, 'quarantined')
         restored = await self.remove(True)
         policy = 'legacy_reviewed' if self.legacy else 'guarded_new'
         if self.linked:
             policy = 'legacy_linked_reviewed'
         if self.trace_first:
             policy = 'trace_first_linked' if self.linked else 'trace_first_default'
+        clients = dict(clientErasure=self.tools.receipt(), attributedExperience=dict(removed=project['experiences'],
+            pending=project['pending_experiences'], unattributed=project['unattributed_experiences'],
+            replayBlocked=True, retainedIndependent=True, localFileChecked=True), ledgerBackup=dict(
+                digest=self.ledger_digest, defaultRejected=True, oldBodyRemainsInBackup=True,
+                filteredRestore=True, exclusionsReplayed=True, taskStoreNotImported=True)) if self.trace_first else {}
         self.evidence.append(dict(scenario='M099', engine='1.4.1', providers='scripted',
             policy=policy, stop=False,
             initial=initial, restored=restored, progress=progress, excluded=manifest['excluded'],
             pgBackup=dict(format='pg_dump custom', beforeDeletion=True, digest=self.digest,
                           restoreIntoNewDatabase=True, oldApprovalRejected=True, retained='temporary test only'),
-            scope='One controlled original, known descendants, mixed observation, local and engine copies.'))
+            scope='One controlled original, known descendants, mixed observation, local and engine copies.',
+            **clients))
 
     async def test_M099_protected(self):
         await self.exercise_delete()

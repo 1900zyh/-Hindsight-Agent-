@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from memory_guard.drill_evidence import _EXPECTED, drill_receipt, validate_drills
-from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, summarize_erasure,
+from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
                                          trace_first_erasure)
 from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import Claim, Ledger, Scope, encode, fingerprint
@@ -23,7 +23,7 @@ from memory_guard.turns import turn_key
 from tests_guard.test_readiness import regression
 from tests_guard.test_cycle_evidence import cycles
 from tests_guard import test_erasure_status
-from tests_guard.test_erasure_status import controlled_receipts, receipts, trace_first_receipts
+from tests_guard.test_erasure_status import controlled_receipts, integrated_receipts, receipts
 
 
 def synthetic_review():
@@ -50,7 +50,9 @@ def synthetic_review():
     tests['pg_cleanup'] = receipts()['pg_cleanup']
     tests['pg_linked_cleanup'] = receipts()['pg_linked_cleanup']
     tests.update(controlled_receipts())
-    tests['pg_trace_first'] = trace_first_receipts()['pg_trace_first']
+    delivery = integrated_receipts()
+    for group in ('pg_trace_first', 'pg_session_erasure'):
+        tests[group] = delivery[group]
     tests['pg_trace_policy'] = test_erasure_status.ErasureStatusTests.trace_database()['pg_trace_policy']
     drills = [drill_receipt(k, deepcopy(v)) for k, v in _EXPECTED.items()]
     tests['pg_expiry'] = dict(diagnostics=[dict(common, policy='default_trace_expiry', traceRetentionDays=1,
@@ -65,6 +67,7 @@ def synthetic_review():
     return dict(report, source_checked=True, files=_file_set(), erasure=summarize_erasure(tests),
                 drills=drills, drills_verified=validate_drills(drills), client_cycles_verified=True,
                 database_trace_prevention=database_trace_prevention(tests),
+                integrated_erasure=integrated_erasure(tests),
                 controlled_erasure=controlled_erasure(tests), trace_first_erasure=trace_first_erasure(tests))
 
 
@@ -291,7 +294,10 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                  lambda r: policies(r)[0]['restored'].update(directInsertVerified=1),
                  lambda r: policies(r)[1]['initial'].update(afterDocumentCommit={'llm_requests': 1}),
                  lambda r: r.pop('database_trace_prevention'),
-                 lambda r: r['database_trace_prevention'].update(verified=1)]
+                 lambda r: r['database_trace_prevention'].update(verified=1),
+                 lambda r: r.pop('integrated_erasure'),
+                 lambda r: r['results'].pop('pg_session_erasure'),
+                 lambda r: r['results']['pg_trace_first']['diagnostics'][0].pop('clientErasure')]
         for i, edit in enumerate(cases):
             with self.subTest(index=i):
                 self.report = synthetic_review()
@@ -299,7 +305,7 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                 self.baseline.reset_mock()
                 edit(self.report)
                 self.grant = await self.plan()
-                with self.assertRaisesRegex(PermissionError, 'drill|database trace'):
+                with self.assertRaisesRegex(PermissionError, 'drill|database trace|integrated erasure'):
                     self.trial.start(self.report, self.archive, export=self.export)
                 self.assertEqual(self.trial.status['phase'], 'stopped')
                 self.assertFalse(self.archive.exists())
@@ -387,6 +393,19 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.archive.exists())
         self.assertEqual(self.trial.status['phase'], 'stopped')
         self.assertEqual(self.db.resolve(self.claim)['value'], '6')
+
+    async def test_M099_recovery_replays_sealed_archive_over_an_erasure(self):
+        from memory_guard.erase_project import erase_project
+        await self.begin()
+        self.trial.stop()
+        with PrivacyStore(self.privacy, 'codex') as privacy:
+            privacy.block(self.turn)
+        self.assertEqual(erase_project(self.db, 'one', authorized=True)['events'], 1)
+        copy = self.trial.recover(self.root / 'filtered')
+        self.assertTrue(copy.excluded_source('base'))
+        self.assertEqual(copy.resolve(self.claim)['status'], 'unverified')
+        self.assertEqual(copy.resolve(Claim('other', 'version'))['value'], 'u')
+        self.assertEqual(self.trial.status['phase'], 'stopped')
 
     async def test_recovery_replays_restrictions_and_rejects_backup_changes(self):
         await self.begin()

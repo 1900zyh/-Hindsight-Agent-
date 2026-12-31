@@ -11,7 +11,7 @@ from memory_guard.answers import ANSWER_RULES, present
 from memory_guard.cycle_evidence import validate_client_cycles, validate_engine_cycle
 from memory_guard.delivery import deliver
 from memory_guard.evaluation import ratio
-from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, summarize_erasure,
+from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
                                          trace_first_erasure)
 from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import Scope, fingerprint
@@ -353,7 +353,10 @@ def evaluate_case(case, row, results, answers, reviews):
         controlled = controlled_erasure(results)
         row['controlled'] = controlled
         row['trace_first'] = trace_first_erasure(results)
+        row['integrated_erasure'] = integrated_erasure(results)
         row['database_trace_prevention'] = database_trace_prevention(results)
+        if not row['integrated_erasure']['verified']:
+            gaps.append('缺少会话删除对照、关联经验清理或实际备份恢复期间双端读回的完整回执。')
         if not row['database_trace_prevention']['verified']:
             gaps.append('缺少数据库在首次写入前拦截追踪正文并在备份恢复后复验的完整回执。')
         if not row['trace_first']['verified']:

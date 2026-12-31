@@ -27,7 +27,8 @@ from .calendar_read import read_calendar
 from .cycle_evidence import validate_client_cycles
 from .delivery import deliver, respond
 from .drill_evidence import validate_drills
-from .erasure_status import controlled_erasure, database_trace_prevention, summarize_erasure, trace_first_erasure
+from .erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
+                             trace_first_erasure)
 from .guarded_retain import trace_mode
 from .ledger import Ledger, Scope, encode, fingerprint, identifier
 from .maintenance import CrossProjectPublication, Maintenance
@@ -120,6 +121,9 @@ def _require_evidence(report):
     prevention = database_trace_prevention(suites)
     if not prevention['verified'] or encode(report.get('database_trace_prevention')) != encode(prevention):
         raise PermissionError('incomplete database trace evidence')
+    integrated = integrated_erasure(suites)
+    if not integrated['verified'] or encode(report.get('integrated_erasure')) != encode(integrated):
+        raise PermissionError('incomplete integrated erasure evidence')
     if report.get('drills_verified') is not True or not validate_drills(report.get('drills')):
         raise PermissionError('incomplete supplemental drill evidence')
     if report.get('client_cycles_verified') is not True or not validate_client_cycles(suites):
@@ -393,7 +397,9 @@ class SingleBankTrial:
         self._recovery_check()
         backup = self._verify_backup()
         self._recovery_check()
+        sealed_digest = json.loads(self._archive[1])['files']['ledger.sqlite3']
         return recover_project(self._ledger, backup, destination, expected=self._ledger.revision,
+                               erased_backup_sha256=sealed_digest,
                                _before_publish=self._recovery_check)
 
     def _local(self, query, *, budget=1800):

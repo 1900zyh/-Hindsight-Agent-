@@ -16,9 +16,13 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import TimeoutExpired
+
+from .checkpoint_time import _identity
+from .ledger import Scope, encode, fingerprint
 
 
 _SCHEMA = """
@@ -119,6 +123,14 @@ def _known(value):
     if isinstance(value, list):
         return bool(value) and all(_known(v) for v in value)
     return type(value) in (int, float)
+
+
+def _experience_proof(origin, verification, evidence, result):
+    return origin in ('test', 'user') and _known(verification) and _known(evidence) and result != 'unknown'
+
+
+def _experience_stamp(identity, ref, row_id):
+    return fingerprint([identity, ref, row_id])
 
 
 def _environment_changes(saved, live):
@@ -381,9 +393,9 @@ def _run_status(run, probe):
 class TaskStore:
     """Each operation owns its connection. Different scopes may share one file.
 
-    Checkpoints with a turn_ref use the same client privacy authority as Ledger,
-    one level above the project directory. Unattributed standalone tasks do not
-    require a privacy database.
+    Checkpoints and experiences with a turn_ref use the client privacy authority
+    one level above the project directory. Attributed experiences also require
+    a local project ledger. Independent standalone records need neither.
     """
 
     def __init__(self, path, client, project):
@@ -423,7 +435,7 @@ class TaskStore:
             return blocked is not None and blocked.isdisjoint(refs)
 
     @contextmanager
-    def _db(self, *, write=False, create=True, turn_ref=None, timeout=3):
+    def _db(self, *, write=False, create=True, turn_ref=None, timeout=3, experiences=False):
         if write and create:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         mode = ('rwc' if create else 'rw') if write else 'ro'
@@ -436,6 +448,8 @@ class TaskStore:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             linked = turn_ref is not None or db.execute(
                 'SELECT 1 FROM task_origins WHERE scope=? LIMIT 1', (self.scope,)).fetchone()
+            if experiences and not linked:
+                linked = 'turn_ref' in {r['name'] for r in db.execute('PRAGMA table_info(task_experiences)')}
             with self._privacy(write=write) if linked else nullcontext(None) as blocked:
                 db.create_function('excluded', 1, lambda ref: blocked is None or ref in blocked)
                 yield db
@@ -529,7 +543,6 @@ class TaskStore:
                 raise sqlite3.DatabaseError('checkpoint readback failed')
             if saved and self.path.name == 'tasks.sqlite3' and (self.path.parent / 'ledger.sqlite3').is_file():
                 from .checkpoint_time import save
-                from .ledger import Scope
                 scope = Scope(self.client, self.project)
                 if self.path.parent == scope.directory(self.path.parent.parent.parent):
                     origins = db.execute('SELECT event,ref FROM task_origins WHERE scope=? AND task=?', key).fetchall()
@@ -875,20 +888,74 @@ class TaskStore:
                             notice='执行回执未能核验，请核对原操作后再继续。')
             return dict(_degraded(), executed=False)
 
+    def _experience_authority(self, db, *, write=False):
+        scope = Scope(self.client, self.project)
+        directory = scope.directory(self.path.parent.parent.parent)
+        if self.path != directory / 'tasks.sqlite3':
+            raise ValueError('expected the project task store')
+        identity = _identity(scope, directory, True, tasks=True)
+        project = directory / 'ledger.sqlite3'
+        db.execute('ATTACH DATABASE ? AS project', (project.as_uri() + ('?mode=rw' if write else '?mode=ro'),))
+        if [r[0] for r in db.execute('SELECT scope FROM project.identity')] != [encode(asdict(scope))]:
+            raise ValueError('experience scope mismatch')
+        if write:
+            if any(db.execute('PRAGMA ' + name + '.journal_mode').fetchone()[0] != 'delete'
+                   for name in ('main', 'project')):
+                raise ValueError('attributed experience requires rollback journals')
+            db.execute('''CREATE TABLE IF NOT EXISTS project.experience_sources(
+                ref TEXT NOT NULL, experience INTEGER PRIMARY KEY, stamp TEXT NOT NULL,
+                erased INTEGER NOT NULL DEFAULT 0 CHECK(erased IN (0,1)))''')
+            db.execute('CREATE INDEX IF NOT EXISTS project.experience_refs ON experience_sources(ref)')
+        return identity
+
     def record_experience(self, issue, *, component, version, direction, attempt, result,
-                          verification='', evidence='', origin='suggestion', environment=None, invalid_when=''):
-        """Store one technical observation. Only tests or user confirmation count as proof."""
+                          verification='', evidence='', origin='suggestion', environment=None, invalid_when='',
+                          turn_ref=None):
+        """Save a technical observation, returning its ID or None for an excluded source.
+
+        For a turn or a derived result, pass the privacy authority's opaque
+        reference after registering its parents. Only independently supplied
+        technical records may omit it. Old unlinked observations stay unlinked.
+        """
         _check(issue, component, version, direction, attempt)
+        if turn_ref is not None and (not isinstance(turn_ref, str) or not re.fullmatch('[a-f0-9]{64}', turn_ref)):
+            raise ValueError('expected an opaque turn reference')
         if environment is not None and not isinstance(environment, dict):
             raise ValueError('environment requires a mapping')
         if result not in ('success', 'failure', 'unknown'):
             raise ValueError('invalid result')
-        with self._db(write=True) as db:
-            return db.execute('''INSERT INTO task_experiences
+        env = _json(environment or {})
+        with self._db(write=True, turn_ref=turn_ref) as db:
+            if turn_ref is not None:
+                if db.execute('SELECT excluded(?)', (turn_ref,)).fetchone()[0]:
+                    return None
+                identity = self._experience_authority(db, write=True)
+                prior = db.execute('SELECT ref,experience,stamp FROM project.experience_sources LIMIT 1').fetchone()
+                if prior and _experience_stamp(identity, prior['ref'], prior['experience']) != prior['stamp']:
+                    return None  # Never silently adopt a replacement store or privacy authority.
+                if db.execute('SELECT 1 FROM project.experience_sources WHERE ref=? AND erased=1',
+                              (turn_ref,)).fetchone():
+                    return None
+                if 'turn_ref' not in {r['name'] for r in db.execute('PRAGMA table_info(task_experiences)')}:
+                    db.execute('ALTER TABLE task_experiences ADD COLUMN turn_ref TEXT')
+                    db.execute('ALTER TABLE task_experiences ADD COLUMN stamp TEXT')
+                    db.execute('ALTER TABLE task_experiences ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0')
+                if _experience_proof(origin, verification, evidence, result):
+                    # Retraction of this retest must not reactivate an older fix.
+                    db.execute('''UPDATE task_experiences SET superseded=1 WHERE scope=? AND issue=?
+                        AND component=? AND version=? AND environment=? AND attempt=?''',
+                               (self.scope, issue, component, version, env, attempt))
+            key = db.execute('''INSERT INTO task_experiences
                 (scope,issue,component,version,environment,direction,attempt,result,
                  verification,evidence,origin,invalid_when) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
-                              (self.scope, issue, component, version, _json(environment or {}), direction,
-                               attempt, result, verification, evidence, origin, invalid_when)).lastrowid
+                             (self.scope, issue, component, version, env, direction,
+                              attempt, result, verification, evidence, origin, invalid_when)).lastrowid
+            if turn_ref is not None:
+                stamp = _experience_stamp(identity, turn_ref, key)
+                db.execute('UPDATE task_experiences SET turn_ref=?,stamp=? WHERE id=?', (turn_ref, stamp, key))
+                db.execute('INSERT INTO project.experience_sources(ref,experience,stamp) VALUES (?,?,?)',
+                           (turn_ref, key, stamp))
+            return key
 
     def experiences(self, issue, *, component='', version='', environment=None, limit=5):
         """Match the entire recorded scope, including any build and retry constraints."""
@@ -898,16 +965,29 @@ class TaskStore:
             return []
         env = _json(environment or {})
         known = _known(component) and _known(version) and all(_known(v) for v in (environment or {}).values())
-        with self._db() as db:
+        with self._db(experiences=True) as db:
             rows = db.execute('''SELECT * FROM task_experiences WHERE scope=? AND issue=?
                 ORDER BY id DESC''', (self.scope, issue))
             found, seen = [], set()
+            identity = None
             for r in rows:
+                if 'turn_ref' in r.keys() and (r['turn_ref'] is not None or r['stamp'] is not None):
+                    ref = r['turn_ref']
+                    if not ref or db.execute('SELECT excluded(?)', (ref,)).fetchone()[0]:
+                        continue
+                    try:
+                        if identity is None:
+                            identity = self._experience_authority(db)
+                        stamp = _experience_stamp(identity, ref, r['id'])
+                        if stamp != r['stamp'] or not db.execute('''SELECT 1 FROM project.experience_sources
+                                WHERE ref=? AND experience=? AND stamp=? AND erased=0''', (ref, r['id'], stamp)).fetchone():
+                            continue
+                    except (ValueError, OSError, sqlite3.Error):
+                        continue  # A missing or replaced authority cannot establish permission.
                 exact = known and (component, version, env) == (r['component'], r['version'], r['environment'])
-                proof = (r['origin'] in ('test', 'user') and _known(r['verification']) and _known(r['evidence'])
-                         and r['result'] != 'unknown')
+                proof = _experience_proof(r['origin'], r['verification'], r['evidence'], r['result'])
                 key = (r['component'], r['version'], r['environment'], r['attempt'])
-                latest = key not in seen
+                latest = key not in seen and ('superseded' not in r.keys() or r['superseded'] == 0)
                 if proof:
                     seen.add(key)
                 applicable = exact and proof and latest and r['result'] == 'success'

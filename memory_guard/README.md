@@ -112,6 +112,7 @@ $report.erasure.policies
 $report.controlled_erasure.policies
 $report.trace_first_erasure.policies
 $report.database_trace_prevention.policies
+$report.integrated_erasure
 $report.drills_verified
 $report.client_cycles_verified
 ~~~
@@ -263,6 +264,15 @@ print(status['pilot'], status['rollout'])
 | `legacy_linked_reviewed` | 同样的旧库另开启随文档删除。引擎删除 2 条，核对实际编号，再另行处理剩余 4 条。两条混合记录内的其他来源内容应保留。 |
 
 三组均用 `pg_dump` 生成删除前的备份，核对摘要后用 `pg_restore` 还原到新数据库，再次清理并复查所有应用表。PostgreSQL 备份只在本次临时演练中存在。14 天是此次本地六层文件备份的测试保留策略。正式环境需按各存储端的实际策略核实。`controlled_erasure.verified` 只针对这三组隔离演练，不会授权试点。
+
+### 查看删除与恢复后的读回结果
+
+`integrated_erasure` 分别核查两端读回、操作经验、账本恢复和会话补交。试点入口重新计算各项结果。原始删除对照仍是独立的停止条件。
+
+- 在 `pg_trace_first` 中，Codex 入口副本使用默认删除，DSH 入口副本使用随文档删除。两份独立的单库分别测试删除前、授权删除后、恢复旧 PostgreSQL 备份但仍处于隔离时、重新核实并清理后四个阶段。每阶段原会话和新会话各读七次，覆盖钩子、列页、读页、搜页、召回及两个对象的反思回答。每个阶段均检查无关资料可读，删除后目标答待核验。隔离期间只有探针能访问副本。正式入口和宿主的外部副本仍需另查。
+- 双端读取沿用当前权威账本。另用 `recover_project` 对删除前的本地账本做过滤恢复。默认拒绝与当前事件前缀不符的备份。受信宿主可传入封存时独立保存的 `erased_backup_sha256`，程序在内存中检查独立 SQLite 快照，只容许已封禁事件与对应的空记录间的正文差异。写入新账本的内容取自当前权威数据，保留后续撤回所需的来源关系。`trial.recover` 使用封存清单的摘要，恢复后仍停用。原始备份在保留期内仍含旧内容，应单独管理。
+- 宿主登记操作经验的来源关系后，向 `TaskStore.record_experience` 传入 `turn_ref`。撤回后禁止读取和再次保存。获得清理授权后，`erase_project` 清除可归属正文，另报待核查和无归属的数量。无来源的旧记录不会按相似文字猜测归属，仍可能可读。联测要求两项数量均为零。
+- `pg_session_erasure` 单独使用只记元数据的隔离库，复现删除会话后文档、分块和事实仍在，原样追加可重建会话。测试宿主先持久化禁用记录，另删会话、文档和已完成的后台任务，拦截原消息和两种派生补交，同时核对无关会话及新消息。此处未接入正式写入端，也未覆盖该端的全量追踪或备份。
 
 ### 在删除原件前清理旧追踪
 

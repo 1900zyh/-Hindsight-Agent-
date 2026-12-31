@@ -5,19 +5,19 @@ and its descendants, and have already excluded them through PrivacyStore.
 Keep stable, non-content IDs for scope, event replay, claims, source checks,
 operation deduplication and grants. Do not use personal text as an ID.
 
-An old backup with different payloads fails Ledger.restore's prefix check.
-Use a fresh backup after erasure and keep the independent exclusion authority.
+By default a changed payload fails Ledger.restore's prefix check. Only an
+independently sealed snapshot can be reconciled with authorized tombstones.
+Keep the current exclusion authority separate from the backup.
 This is neither a backup retention service nor media sanitization.
 """
-import json
 import os
 import time
 
-from .checkpoint_time import pending_erasure
-from .ledger import Ledger, encode, fingerprint
+from .checkpoint_time import _identity, pending_erasure
+from .ledger import Ledger, erased_payload, fingerprint
 from .pages import Pages
 from .privacy import PrivacyStore
-from .tasks import TaskStore
+from .tasks import TaskStore, _experience_stamp
 from .turns import turn_key
 
 
@@ -33,10 +33,7 @@ def _events(db, ledger):
     rows = db.execute('''SELECT rev, effective, payload FROM main.events
         WHERE json_extract(payload,'$.turn_ref') IN (SELECT ref FROM erasing)''').fetchall()
     for rev, start, data in rows:
-        original = json.loads(data)
-        tombstone = dict(source=original['source'], turn_ref=original['turn_ref'], kind=original['kind'],
-                         value=None, fragment='', aliases=[], via='', reason=None, links=[], until=start)
-        db.execute('UPDATE main.events SET payload=? WHERE rev=?', (encode(tombstone), rev))
+        db.execute('UPDATE main.events SET payload=? WHERE rev=?', (erased_payload(data, start), rev))
     # Only invalidate a changed projection. A retry must leave independently
     # refreshed pages alone even when they use the same claim key.
     pages = Pages(ledger)
@@ -82,10 +79,51 @@ def _tasks(db, scope):
     return done, mixed, pending
 
 
+def _experiences(db, ledger, scope):
+    """Reconcile both sides of the saved link before clearing an observation.
+
+    Retain a tombstone so retries can still prove the row existed, and SQLite
+    cannot assign its ID to an unrelated experience. Never infer a link from
+    an issue, command or evidence label shared with another turn.
+    """
+    required = set()
+    if db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='experience_sources'").fetchone():
+        required.update(map(tuple, db.execute('''SELECT ref,experience,stamp FROM main.experience_sources
+            JOIN erasing USING(ref)''')))
+    if scope is None:
+        return 0, len(required), 0
+    columns = {r['name'] for r in db.execute('PRAGMA work.table_info(task_experiences)')}
+    if not columns:
+        return 0, len(required), 0
+    if 'turn_ref' not in columns:
+        count = db.execute('SELECT count(*) FROM work.task_experiences WHERE scope=?', (scope,)).fetchone()[0]
+        return 0, len(required), count
+    unlinked = db.execute('SELECT count(*) FROM work.task_experiences WHERE scope=? AND turn_ref IS NULL',
+                          (scope,)).fetchone()[0]
+    matches = set(map(tuple, db.execute('''SELECT turn_ref,id,stamp FROM work.task_experiences
+        JOIN erasing ON ref=turn_ref WHERE scope=?''', (scope,))))
+    if not required and not matches:
+        return 0, 0, unlinked
+    identity = _identity(ledger.scope, ledger.directory, True, tasks=True)
+    if matches != required or any(_experience_stamp(identity, ref, key) != stamp for ref, key, stamp in matches):
+        return 0, len(required | matches), unlinked
+    cleared = db.execute('''UPDATE work.task_experiences SET issue=NULL,component=NULL,version=NULL,
+        environment=NULL,direction=NULL,attempt=NULL,result=NULL,verification=NULL,evidence=NULL,
+        origin=NULL,invalid_when=NULL,superseded=1 WHERE scope=? AND turn_ref IN (SELECT ref FROM erasing)''',
+                         (scope,)).rowcount
+    # An in-place restore of the previous task file must not reactivate the
+    # result, even if the privacy file has also been rolled back.
+    marked = db.execute('UPDATE main.experience_sources SET erased=1 WHERE ref IN (SELECT ref FROM erasing)').rowcount
+    if cleared != len(required) or marked != cleared:
+        raise RuntimeError('inconsistent experience erasure')
+    return cleared, 0, unlinked
+
+
 def erase_project(ledger: Ledger, turn_id: str, *, authorized: bool = False) -> dict:
     """Redact one already blocked project turn and its attributed descendants.
 
-    Only the project's own ledger and checkpoint DB participate. Counts include
+    Only the project's ledger and task DB participate. Unattributed experiences
+    remain outside this deletion, even if their text matches. Counts include
     already redacted rows on retry. A partial result must remain under review.
     No command-line, tool, raw path, SQL or remote deletion interface is exposed.
     """
@@ -125,11 +163,14 @@ def erase_project(ledger: Ledger, turn_id: str, *, authorized: bool = False) -> 
             raise RuntimeError('stop the active refresh before erasing')
         task_scope = TaskStore(work, scope.client, scope.project).scope if has_tasks else None
         pending = pending_erasure(db, ledger, task_scope)
+        experiences, unresolved, unlinked = _experiences(db, ledger, task_scope)
         count = _events(db, ledger)
         done = mixed = 0
         if has_tasks and not pending:
             done, mixed, pending = _tasks(db, task_scope)
     return dict(events=count, tasks=done, mixed_tasks=mixed, pending_tasks=pending,
-                status='partial' if mixed or pending else 'cleared' if count or done else 'unverified',
-                outside_control=['technical_ids', 'unattributed_data', 'task_experiences', 'process_memory',
+                experiences=experiences, pending_experiences=unresolved, unattributed_experiences=unlinked,
+                status='partial' if mixed or pending or unresolved else (
+                    'cleared' if count or done or experiences else 'unverified'),
+                outside_control=['technical_ids', 'unattributed_data', 'unattributed_task_experiences', 'process_memory',
                                  'backups', 'external_stores', 'media_recovery'])

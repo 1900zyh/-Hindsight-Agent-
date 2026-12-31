@@ -703,6 +703,13 @@ def deliver(context, query, draft=''):
         return Delivery(DEPLOYMENT_MISSING, 'missing')
     if not records and _asks_test(query):
         return Delivery(_test_result(query, []) + ('' if _verdict_only(query) else '。'), 'missing')
+    # A surviving preference can keep the context nonempty after the only
+    # version fact was erased. It cannot corroborate a cached model answer.
+    if (records and all('偏好参考' in row for row in records)
+            and re.search(r'版本|哪一?版|构建号|\b(?:build|version)\b', query, re.I)
+            and not re.search(r'(?:偏好|喜欢)(?:的|使用|用)?(?:哪一?个|哪种)?版本|版本偏好|\bpreferred version\b',
+                              query, re.I)):
+        return Delivery('待核验' if _short(query) else '缺少所问版本的直接依据，待核验。', 'missing')
     if not context.strip() or not records and any('暂无可核验' in n for n in notices):
         if _short(query):
             return Delivery('待核验', 'missing')

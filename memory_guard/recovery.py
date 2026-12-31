@@ -17,6 +17,7 @@ import argparse
 from contextlib import closing, contextmanager
 from itertools import zip_longest
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -29,7 +30,6 @@ from .privacy import PrivacyStore
 # Revision alone does not change for a quarantined source, a new page binding,
 # or a charged/uncertain refresh. These must also match at publication time.
 _REPLAY = (
-    'SELECT * FROM events ORDER BY rev',
     'SELECT * FROM source_holds ORDER BY source',
     'SELECT * FROM bindings ORDER BY page,claim',
     'SELECT * FROM usage ORDER BY day,job',
@@ -74,12 +74,35 @@ def _exclusions(path, client):
         return privacy.tombstones()
 
 
-def _check_copy(current, restored, expected):
+def _lineage(db):
+    # The privacy store covers the whole client. Retain only the ancestor
+    # edges needed to propagate future blocks to this project's facts or
+    # known checkpoint and experience sources. Never replay the tasks.
+    seeds = "SELECT json_extract(payload,'$.turn_ref') FROM main.events"
+    for table in ('checkpoint_sources', 'experience_sources', 'replay_sources'):
+        if db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            seeds += ' UNION SELECT ref FROM main.' + table
+    rows = tuple(map(tuple, db.execute(f'''WITH RECURSIVE needed(ref) AS (
+        {seeds}
+        UNION SELECT parent FROM privacy.lineage JOIN needed ON child=ref
+    ) SELECT parent,child FROM privacy.lineage JOIN needed ON child=ref ORDER BY parent,child''')))
+    if any(not isinstance(ref, str) or not re.fullmatch('[a-f0-9]{64}', ref) for edge in rows for ref in edge):
+        raise ValueError('invalid source ancestry')
+    return rows
+
+
+def _check_copy(current, restored, expected, lineage):
     with restored.connect() as db:
         if Ledger._revision(current) != expected or Ledger._revision(db) != expected:
             raise ValueError('changed recovery head')
         if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise ValueError('damaged staged database')
+        archived = tuple(map(tuple, db.execute('SELECT parent,child FROM privacy.lineage ORDER BY parent,child')))
+        if _lineage(current) != lineage or archived != lineage or _lineage(db) != lineage:
+            raise ValueError('source ancestry changed during recovery')
+        events = map(tuple, db.execute('SELECT * FROM events ORDER BY rev'))
+        if any(a != b for a, b in zip_longest(Ledger._replay_events(current), events)):
+            raise ValueError('event history changed during recovery')
         for query in _REPLAY:
             if any(a != b for a, b in zip_longest(current.execute(query), db.execute(query))):
                 raise ValueError('authority changed during recovery')
@@ -90,12 +113,17 @@ def _check_copy(current, restored, expected):
             raise ValueError('invalid restored page state')
 
 
-def recover_project(authority: Ledger, backup, destination, *, expected: int, _before_publish=None) -> Ledger:
+def recover_project(authority: Ledger, backup, destination, *, expected: int, erased_backup_sha256=None,
+                    _before_publish=None) -> Ledger:
     """Publish a new project root only after checking both current authorities.
 
     destination must be a new sibling or other unused directory outside the
     authority's storage. No files are replaced. A changed head or uncertainty
     aborts publication, leaving both the authority and backup intact.
+
+    Use erased_backup_sha256 only with the independent digest sealed at
+    backup creation. It permits replay over authorized payload tombstones
+    while retaining strict prefix checks on all other fields and events.
     """
     if type(expected) is not int or expected < 0:
         raise ValueError('expected an authoritative revision')
@@ -114,25 +142,40 @@ def recover_project(authority: Ledger, backup, destination, *, expected: int, _b
     scope = authority.scope
     privacy_file = authority.directory.parent / 'privacy.sqlite3'
     exclusions = _exclusions(privacy_file, scope.client)
+    with authority.connect() as current:
+        lineage = _lineage(current)
+    blocked = set(exclusions['blocked'])
+    if any(parent in blocked and child not in blocked for parent, child in lineage):
+        raise ValueError('incomplete source exclusions')
     with tempfile.TemporaryDirectory(prefix='.recovery-', dir=target.parent) as private:
         stage = Path(private) / 'staged'
         client_dir = scope.directory(stage).parent
         client_dir.mkdir(parents=True)
         # No usable project identity exists here until after exclusions commit.
-        with PrivacyStore(client_dir / 'privacy.sqlite3', scope.client, tombstones=exclusions) as filtered:
+        staged_policy = client_dir / 'privacy.sqlite3'
+        with PrivacyStore(staged_policy, scope.client, tombstones=exclusions) as filtered:
             filtered.configure(learning=False)
+            with filtered._write():
+                filtered._db.executemany('INSERT INTO lineage(parent,child) VALUES(?,?)', lineage)
             if filtered.tombstones() != exclusions:
                 raise ValueError('incomplete exclusion replay')
-        restored = authority.restore(backup, stage, expected=expected)
+        restored = authority.restore(backup, stage, expected=expected, erased_backup_sha256=erased_backup_sha256)
+        if lineage:
+            # The copy deliberately omits task stores and their receipts. Keep
+            # the opaque project seeds so a second restore retains that ancestry.
+            with restored.connect(write=True) as db:
+                db.execute('CREATE TABLE replay_sources(ref TEXT PRIMARY KEY)')
+                db.executemany('INSERT OR IGNORE INTO replay_sources VALUES(?)', ((child,) for _, child in lineage))
         # Seal the short comparison + rename interval against writers, including
         # in WAL mode. BEGIN IMMEDIATE reserves the writer slot without mutating
         # the privacy database. Close all staged handles before moving on Windows.
         with closing(sqlite3.connect(privacy_file.as_uri() + '?mode=rw', uri=True, timeout=2)) as guard:
             guard.execute('BEGIN IMMEDIATE')
             with authority.connect(write=True) as current:
-                if _exclusions(privacy_file, scope.client) != exclusions:
+                if (_exclusions(privacy_file, scope.client) != exclusions
+                        or _exclusions(staged_policy, scope.client) != exclusions):
                     raise ValueError('privacy changed during recovery')
-                _check_copy(current, restored, expected)
+                _check_copy(current, restored, expected, lineage)
                 if _before_publish is not None:
                     _before_publish()
                 with _publication_lock(authority.directory):

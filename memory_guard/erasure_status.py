@@ -9,6 +9,8 @@ from collections.abc import Mapping
 import re
 
 from .erasure import _RESTORE
+from .erasure_clients import validate_erasure_clients
+from .ledger import encode
 from .privacy import _LAYERS
 
 
@@ -20,7 +22,7 @@ _TRACE_FIRST_POLICIES = {'trace_first_default': 'full_trace_default',
                          'trace_first_linked': 'full_trace_delete_linked'}
 _DATABASE_POLICIES = {'db_default': False, 'db_linked': True}
 _OUTSIDE = ('host_transcript', 'external_inference', 'attachments', 'other_processes',
-            'unattributed_copies', 'other_banks', 'backups', 'task_experiences', 'physical_media')
+            'unattributed_copies', 'other_banks', 'backups', 'unattributed_task_experiences', 'physical_media')
 # Fixed by the independent M099 seed observations, never by a submitted edit count.
 _NAMED, _MIXED, _LINKED = 4, 2, 2
 _TRACE_ROWS = _NAMED + _MIXED
@@ -64,9 +66,11 @@ def local_progress(local, project, backup, *, restored=False):
     checks = dict(
         local_layers=local.get('online_complete') is True and _count(local.get('affected'), 1)
                      and _removed(local.get('layers')),
-        ledger=project.get('status') == 'cleared' and _count(project.get('events')) and _count(project.get('tasks'))
-               and project['events'] + project['tasks'] > 0
-               and all(_count(project.get(k)) and project[k] == 0 for k in ('mixed_tasks', 'pending_tasks')),
+        ledger=project.get('status') == 'cleared' and all(_count(project.get(k)) for k in (
+                   'events', 'tasks', 'experiences', 'unattributed_experiences'))
+               and project['events'] + project['tasks'] + project['experiences'] > 0
+               and all(_count(project.get(k)) and project[k] == 0 for k in (
+                   'mixed_tasks', 'pending_tasks', 'pending_experiences')),
         backup=_count(days, 1) and _count(local.get('backup_days')) and local['backup_days'] == days
                and backup.get('expired') is False and local.get('restore') == backup.get('restore') == _RESTORE
                and backup.get('layers') == list(_LAYERS) and _excluded(backup.get('excluded')),
@@ -272,6 +276,73 @@ def trace_first_erasure(results):
                 and all(v['verified'] for v in outcomes.values()))
     return dict(verified=verified, policies=outcomes, scope='isolated_single_bank_only',
                 outside_control=list(_OUTSIDE), authorizes_trial=False)
+
+
+def _exact(value, expected):
+    # For nested counts, Python equality alone accepts True or 1.0 as 1.
+    try:
+        return encode(value) == encode(expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def _session_checks(results, tables):
+    entries = _mapping(results.get('pg_session_erasure')).get('diagnostics')
+    row = _mapping(entries[0]) if isinstance(entries, list) and len(entries) == 1 else {}
+    before = dict.fromkeys(('sessions', 'turns', 'documents', 'chunks', 'facts'), 1)
+    after = dict(before, sessions=0, turns=0)
+    cleared = dict.fromkeys(before, 0)
+    guarded = dict(before=before, beforeMarkers=dict.fromkeys(
+        ('async_operations', 'chunks', 'documents', 'memory_units', 'session_turns'), 1),
+        afterSession=after, afterDocument=cleared, afterDocumentMarkers={'async_operations': 1},
+        terminalJobsRemoved=2, afterReplay=cleared, finalMarkers={},
+        blockedReplay=dict(original=True, knownDerivative=True, newDerivative=True),
+        engineCallsForReplay=dict(append=0, retain=0), exclusionsCommittedBeforeDelete=2,
+        unrelatedPreserved=True, newTurnAccepted=True)
+    return dict(inventory=(row.get('scenario') == 'M099' and row.get('providers') == 'scripted'
+                           and row.get('traceMode') == 'metadata' and _count(tables, len(_SOURCE_TABLES) + 2)
+                           and _count(row.get('tablesScanned')) and row['tablesScanned'] == tables),
+                native_control=_exact(row.get('sessionDeletionOnly'), dict(before=before, after=after,
+                                                                            nativeReplayAccepted=True)),
+                guarded_replay=_exact(row.get('guardedSessionDeletion'), guarded))
+
+
+def integrated_erasure(results):
+    """Combine the two client lifecycles and the separate Sessions control.
+
+    This supplements the original native traces contrast. It never overrides a
+    stop, trusts a standalone pass flag, or treats an archive as destroyed.
+    """
+    results = _mapping(results)
+    tables = _record(results, 'pg_erasure', 'metadata_from_ingestion').get('tablesScanned')
+    lifecycle = trace_first_erasure(results)
+    session = _session_checks(results, tables)
+    clients, refs, archives = {}, [], []
+    for policy, client in zip(_TRACE_FIRST_POLICIES, ('codex', 'dsh'), strict=True):
+        row = _record(results, 'pg_trace_first', policy)
+        reads = _mapping(row.get('clientErasure'))
+        backup = _mapping(row.get('ledgerBackup'))
+        digest = backup.get('digest')
+        valid_digest = isinstance(digest, str) and bool(re.fullmatch('[a-f0-9]{64}', digest))
+        if valid_digest:
+            archives.append(digest)
+        readback = validate_erasure_clients(reads, client)
+        if readback:
+            refs.extend((reads['removedSource'], reads['retainedSource']))
+        clients[client] = dict(
+            lifecycle=lifecycle['policies'][policy]['verified'], readback=readback,
+            experience=_exact(row.get('attributedExperience'), dict(removed=1, pending=0, unattributed=0,
+                               replayBlocked=True, retainedIndependent=True, localFileChecked=True)),
+            ledger_restore=valid_digest and _exact(backup, dict(digest=digest, defaultRejected=True,
+                                oldBodyRemainsInBackup=True, filteredRestore=True, exclusionsReplayed=True,
+                                taskStoreNotImported=True)),
+        )
+    independent = len(set(refs)) == 4 and len(set(archives)) == 2
+    verified = (lifecycle['verified'] and all(session.values()) and independent
+                and all(all(checks.values()) for checks in clients.values()))
+    return dict(verified=verified, clients=clients, sessions=session, independent_copies=independent,
+                scope='isolated_copied_clients_and_session_ingress', outside_control=list(_OUTSIDE),
+                authorizes_trial=False)
 
 
 def _database_scan(scan, *, linked, restored, tables):

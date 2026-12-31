@@ -69,13 +69,14 @@ class FixtureReplies:
 class Reprocess(unittest.IsolatedAsyncioTestCase):
     database = None
     evidence = []
+    client = 'codex'
 
     async def asyncSetUp(self):
         if self.database is None:
             self.skipTest('Run via python -B -m tests_guard.pg_reprocess --pg-bin <directory>')
         asyncio.get_running_loop().slow_callback_duration = 30
         self.bank = str(uuid4())
-        self.scope = Scope('codex', self.bank)
+        self.scope = Scope(self.client, self.bank)
         self.ledger = Ledger(self.database[0].parent / 'guard', self.scope, create=True)
         await self.open_engine()
 

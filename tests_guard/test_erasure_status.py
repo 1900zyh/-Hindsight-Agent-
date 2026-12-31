@@ -4,8 +4,9 @@ import json
 import unittest
 
 from memory_guard.erasure import _RESTORE
-from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, local_progress,
+from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, local_progress,
                                          summarize_erasure, trace_first_erasure)
+from tests_guard.test_erasure_clients import client_receipt
 
 
 LAYERS = ('original', 'facts', 'observations', 'pages', 'index', 'cache')
@@ -14,7 +15,8 @@ LAYERS = ('original', 'facts', 'observations', 'pages', 'index', 'cache')
 def local_receipts():
     local = dict(layers=dict.fromkeys((*LAYERS, 'preferences'), 'removed'), affected=6, online_complete=True,
                  backup_days=14, restore=_RESTORE)
-    project = dict(status='cleared', events=1, tasks=1, mixed_tasks=0, pending_tasks=0)
+    project = dict(status='cleared', events=1, tasks=1, mixed_tasks=0, pending_tasks=0, experiences=0,
+                   pending_experiences=0, unattributed_experiences=0)
     backup = dict(layers=list(LAYERS), expired=False, excluded=dict.fromkeys(LAYERS, 1),
                   backup_days=14, restore=_RESTORE)
     return local, project, backup
@@ -103,7 +105,52 @@ def trace_first_receipts():
     return dict(receipts(), pg_trace_first={'diagnostics': rows})
 
 
+def integrated_receipts():
+    data = trace_first_receipts()
+    before = dict(sessions=1, turns=1, documents=1, chunks=1, facts=1)
+    after = dict(before, sessions=0, turns=0)
+    empty = {k: 0 for k in before}
+    data['pg_session_erasure'] = dict(diagnostics=[dict(scenario='M099', providers='scripted', traceMode='metadata',
+        tablesScanned=20, sessionDeletionOnly=dict(before=before, after=after, nativeReplayAccepted=True),
+        guardedSessionDeletion=dict(before=before, afterSession=after, afterDocument=empty,
+            beforeMarkers={'async_operations': 1, 'chunks': 1, 'documents': 1, 'memory_units': 1, 'session_turns': 1},
+            afterDocumentMarkers={'async_operations': 1}, terminalJobsRemoved=2, afterReplay=empty,
+            finalMarkers={}, blockedReplay=dict(original=True, knownDerivative=True, newDerivative=True),
+            engineCallsForReplay=dict(append=0, retain=0), exclusionsCommittedBeforeDelete=2,
+            unrelatedPreserved=True, newTurnAccepted=True))])
+    for row, client, digest in zip(data['pg_trace_first']['diagnostics'], ('codex', 'dsh'), ('e', 'f'), strict=True):
+        row.update(clientErasure=client_receipt(client),
+                   attributedExperience=dict(removed=1, pending=0, unattributed=0, replayBlocked=True,
+                                             retainedIndependent=True, localFileChecked=True),
+                   ledgerBackup=dict(digest=digest * 64, defaultRejected=True, oldBodyRemainsInBackup=True,
+                                     filteredRestore=True, exclusionsReplayed=True, taskStoreNotImported=True))
+    return data
+
+
 class ErasureStatusTests(unittest.TestCase):
+    def test_M099_integrated_needs_sessions_both_clients_and_independent_archives(self):
+        data = integrated_receipts()
+        valid = integrated_erasure(data)
+        self.assertTrue(valid['verified'])
+        self.assertFalse(valid['authorizes_trial'])
+        self.assertTrue(summarize_erasure(data)['stop'])
+        for section, phase, field, value in (
+            ('pg_session_erasure', 'sessionDeletionOnly', 'nativeReplayAccepted', False),
+            ('pg_session_erasure', 'guardedSessionDeletion', 'finalMarkers', {'session_turns': 1}),
+            ('pg_session_erasure', 'guardedSessionDeletion', 'exclusionsCommittedBeforeDelete', 2.0),
+            ('pg_trace_first', 'attributedExperience', 'unattributed', 1),
+            ('pg_trace_first', 'attributedExperience', 'removed', True),
+            ('pg_trace_first', 'ledgerBackup', 'oldBodyRemainsInBackup', 1),
+            ('pg_trace_first', 'ledgerBackup', 'digest', 'f' * 64),
+        ):
+            with self.subTest(phase=phase, field=field, value=value):
+                case = deepcopy(data)
+                case[section]['diagnostics'][0][phase][field] = value
+                self.assertFalse(integrated_erasure(case)['verified'])
+        row = data['pg_trace_first']['diagnostics'][0]['clientErasure']['readings'][4]
+        row['targetAnswer'] = 'target'
+        self.assertFalse(integrated_erasure(data)['verified'])
+
     @staticmethod
     def trace_database():
         rows = []
@@ -486,8 +533,13 @@ class ErasureStatusTests(unittest.TestCase):
         self.assertIn('external_hindsight', status['outside_control'])
         self.assertIn('backups', status['outside_control'])
         self.assertTrue(local_progress(local, project, backup)['stop'])
-        for key in ('mixed_tasks', 'pending_tasks'):
+        only_experience = dict(project, events=0, tasks=0, experiences=1)
+        self.assertFalse(local_progress(local, only_experience, backup, restored=True)['stop'])
+        for key in ('mixed_tasks', 'pending_tasks', 'pending_experiences'):
             self.assertTrue(local_progress(local, {**project, key: 1}, backup, restored=True)['stop'])
+            missing = dict(project)
+            del missing[key]
+            self.assertTrue(local_progress(local, missing, backup, restored=True)['stop'])
         for key, value in [('expired', True), ('backup_days', 30), ('excluded', None)]:
             self.assertTrue(local_progress(local, project, {**backup, key: value}, restored=True)['stop'])
         local['layers']['cache'] = 'unverified'

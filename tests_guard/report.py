@@ -15,7 +15,7 @@ import sys
 from .chains import run_drills, validate_drills
 from memory_guard.cycle_evidence import validate_client_cycles
 from .evidence import evaluate_case, read_answers, recall_metrics
-from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, summarize_erasure,
+from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
                                          trace_first_erasure)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -75,7 +75,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None):
         modules = ('pg_refresh', 'pg_sources', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
                    'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_guarded',
                    'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
-                   'pg_trace_policy_catalog')
+                   'pg_trace_policy_catalog', 'pg_session_erasure')
         def exercise(module):
             return suite(module, args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())], env)
         # Each module owns a different ephemeral cluster. Avoid overlapping the
@@ -137,15 +137,17 @@ def report(results, answers=None, reviews=None, *, initial=None, drills=None):
     controlled = controlled_erasure(results)
     trace_first = trace_first_erasure(results)
     trace_policy = database_trace_prevention(results)
+    integrated = integrated_erasure(results)
     drills_verified = validate_drills(drills)
     clients_verified = validate_client_cycles(results)
     return dict(timestamp=datetime.now(timezone.utc).isoformat(), results=results, counts=dict(counts),
                 diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
                 recall=recall_metrics(results), erasure=erasure, source_checked=initial is not None,
                 controlled_erasure=controlled, trace_first_erasure=trace_first, database_trace_prevention=trace_policy,
+                integrated_erasure=integrated,
                 drills=drills, drills_verified=drills_verified, client_cycles_verified=clients_verified,
                 stop=(erasure['stop'] or not controlled['verified'] or not trace_first['verified'] or
-                      not trace_policy['verified'] or not drills_verified or not clients_verified or
+                      not trace_policy['verified'] or not integrated['verified'] or not drills_verified or not clients_verified or
                       any(r['result'] != '通过' for r in notes.values())),
                 scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
 

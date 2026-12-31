@@ -753,7 +753,7 @@
     "answer": false
   },
   "M099": {
-    "scope": "本地六层副本、账本和任务已清。测试文件备份保留 14 天，恢复前排除已删内容。另查受控新写入与旧库清理、进程中断及数据库备份恢复。",
+    "scope": "隔离演练核对本地六层副本、有来源的经验、账本和任务。旧 PostgreSQL 备份恢复后重新审批并清理，双端副本在删除前、删除后、隔离恢复时及重新清理后读回。另查会话删除与补交对照。测试文件备份保留 14 天。",
     "requires": [
       "python",
       "pg_erasure",
@@ -762,6 +762,7 @@
       "pg_linked_cleanup",
       "pg_trace_first",
       "pg_trace_policy",
+      "pg_session_erasure",
       "pg_guarded",
       "pg_delete"
     ],

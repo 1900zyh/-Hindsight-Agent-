@@ -27,7 +27,14 @@ def restrict_network(port):
 def run_isolated(case, description, *, metadata=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--pg-bin', required=True, type=Path)
+    if getattr(case, 'trace_first', False):
+        parser.add_argument('--package', type=Path, default=os.environ.get('MEMORY_GUARD_TEST_PACKAGE'),
+                            help='local coding-agents package for the isolated client readback')
     options = parser.parse_args()
+    if getattr(case, 'trace_first', False):
+        if options.package is None:
+            parser.error('--package is required for client readback')
+        case.package = options.package.resolve(strict=True)
     keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'COMSPEC', 'TEMP', 'TMP', 'LANG', 'LC_ALL'}
     environment = {k: v for k, v in os.environ.items() if k.upper() in keep}
     environment.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei', HINDSIGHT_API_RERANKER_PROVIDER='rrf',

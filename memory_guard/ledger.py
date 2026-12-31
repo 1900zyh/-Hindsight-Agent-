@@ -22,6 +22,13 @@ def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+def erased_payload(data, start):
+    """Retain opaque provenance and an expired revision barrier, never the body."""
+    original = json.loads(data)
+    return encode(dict(source=original['source'], turn_ref=original['turn_ref'], kind=original['kind'],
+                       value=None, fragment='', aliases=[], via='', reason=None, links=[], until=start))
+
+
 def instant(value):
     if isinstance(value, str):
         dt = datetime.fromisoformat(value)
@@ -368,16 +375,56 @@ class Ledger:
         finally:
             dest.close()
 
-    def restore(self, backup, new_home, *, expected):
+    @staticmethod
+    def _replay_events(current, archive=None, *, allow_erased=False):
+        """Yield only current, privacy-filtered rows. The archive proves the prefix.
+
+        A pre-erasure snapshot may differ only where the current event is an
+        approved, excluded tombstone. Never import a replacement from backup.
+        """
+        query = "SELECT *, blocked(json_extract(payload,'$.turn_ref')) FROM events ORDER BY rev"
+        old = archive.execute('SELECT * FROM events ORDER BY rev') if archive is not None else iter(())
+        for index, row in enumerate(current.execute(query), 1):
+            if row['rev'] != index:
+                raise ValueError('noncontiguous event history')
+            event, blocked = tuple(row[:-1]), row[-1]
+            rev, key, claim, action, payload, start, stamp, request = event
+            filtered = erased_payload(payload, start) if blocked else payload
+            prior = next(old, None)
+            if prior is not None and prior != event:
+                if not (allow_erased and blocked and payload == filtered and len(prior) == len(event)
+                        and prior[:4] == event[:4] and prior[5:] == event[5:]
+                        and erased_payload(prior[4], start) == filtered):
+                    raise ValueError('divergent backup')
+            yield rev, key, claim, action, filtered, start, stamp, request
+        if next(old, None) is not None:
+            raise ValueError('divergent backup')
+
+    def restore(self, backup, new_home, *, expected, erased_backup_sha256=None):
         """Recover into a new bank only. Publish identity last in the same
         transaction as replay, using this independent authoritative ledger.
+
+        For a pre-erasure backup the host must supply the byte digest recorded
+        when the backup was sealed. Default recovery requires exact equality.
         """
         directory = self.scope.directory(new_home)
         directory.mkdir(parents=True, exist_ok=False)
         target = directory / 'ledger.sqlite3'
-        old = sqlite3.connect(Path(backup).resolve().as_uri() + '?mode=ro', uri=True)
+        path = Path(backup).resolve(strict=True)
+        if erased_backup_sha256 is not None:
+            # Inspect exactly the sealed bytes, not a later file replacement
+            # or records from a sidecar WAL. Keep the old bodies off disk.
+            data = path.read_bytes()
+            if type(erased_backup_sha256) is not str or hashlib.sha256(data).hexdigest() != erased_backup_sha256:
+                raise ValueError('unverified backup digest')
+            old = sqlite3.connect(':memory:')
+        else:
+            old = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
         dest = sqlite3.connect(target)
         try:
+            if erased_backup_sha256 is not None:
+                old.deserialize(data)
+                old.execute('PRAGMA query_only=ON')
             dest.executescript(SCHEMA)
             with self.connect(write=True) as db, old, dest:
                 old.execute('BEGIN')
@@ -385,13 +432,8 @@ class Ledger:
                 if expected != self._revision(db) or self._revision(old) > expected:
                     raise ValueError('unknown recovery head')
                 dest.execute('BEGIN IMMEDIATE')
-                prefix = list(old.execute('SELECT * FROM events ORDER BY rev'))
-                if prefix != [tuple(row) for row in db.execute(
-                        'SELECT * FROM events WHERE rev<=? ORDER BY rev', (len(prefix),))]:
-                    raise ValueError('divergent backup')
-                dest.executemany('INSERT INTO events VALUES (?,?,?,?,?,?,?,?)', prefix)
-                dest.executemany('INSERT INTO events VALUES (?,?,?,?,?,?,?,?)', db.execute(
-                    'SELECT * FROM events WHERE rev>? ORDER BY rev', (len(prefix),)))
+                dest.executemany('INSERT INTO events VALUES (?,?,?,?,?,?,?,?)', self._replay_events(
+                    db, old, allow_erased=erased_backup_sha256 is not None))
                 dest.executemany('INSERT INTO source_holds VALUES (?,?)', db.execute('SELECT * FROM source_holds'))
                 dest.executemany('INSERT INTO usage VALUES (?,?,?,?)', db.execute('SELECT * FROM usage'))
                 dest.executemany('INSERT INTO worker VALUES (?,?,?)', db.execute('SELECT * FROM worker WHERE slot=0'))
