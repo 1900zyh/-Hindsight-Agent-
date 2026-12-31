@@ -185,6 +185,67 @@ def _regression(report, reasons):
     return dict(passed=passed, failed=failed, missing=missing)
 
 
+@dataclass(frozen=True, slots=True)
+class BlindRunReview:
+    """Independent confirmation of a first, IID draw and its checked scores.
+
+    Before collection, freeze the candidate file inventory fingerprint, the
+    answer key digest and previously exposed (project, source, semantic) keys.
+    After checking the original traces, pin fingerprint(checked) separately.
+    Never construct this from the score under review. Digests cannot establish
+    random sampling, prior exposure, or who actually ran the candidate.
+    """
+    candidate: str
+    manifest_digest: str
+    score_digest: str
+    excluded: tuple[tuple[str, str, str], ...]
+
+
+def check_blind_plan(manifest, *, excluded):
+    """Verify the frozen blind key against prior exposure before collecting answers.
+
+    Source is a stable identifier for the underlying material across projects,
+    not a local row number. This verifies disjointness of submitted keys only.
+    It cannot certify the sampling procedure or the history of the material.
+    """
+    if (type(excluded) is not tuple or not isinstance(manifest, dict) or manifest.get('split') != 'blind'
+            or set(manifest) != {'cases', 'split', 'version', 'digest'}
+            or manifest != freeze(manifest['cases'], split='blind', version=manifest['version'])):
+        raise ValueError('invalid blind plan')
+    names = ('project', 'source', 'semantic')
+    used = {name: set() for name in names}
+    for previous in excluded:
+        if (type(previous) is not tuple or len(previous) != len(names) or
+                not all(type(value) is str and value.strip() for value in previous)):
+            raise ValueError('invalid exposure history')
+        for name, value in zip(names, _key(dict(zip(names, previous)))):
+            used[name].add(value)
+    for row in manifest['cases']:
+        for name, value in zip(names, _key(row)):
+            if value in used[name]:
+                raise ValueError('duplicate or previously seen ' + name)
+            used[name].add(value)
+    return manifest['digest']
+
+
+def _blind_matches(run, manifest, review, files):
+    # Only the checked stream from score or score_run is admissible. In
+    # particular a replay keeps its original timing, and a synthetic direct
+    # reader carries comparison rows even if its split flags are changed.
+    fields = {'split', 'version', 'digest', 'total', 'metrics', 'p95_ms', 'latency_samples',
+              'failures', 'stop', 'violations', 'cases', 'iid', 'replay'}
+    model_fields = {'input_digest', 'model_latency_samples', 'model_p95_ms', 'boundary_groups'}
+    if (type(review) is not BlindRunReview or not manifest or not _original_blind(run)
+            or run.get('iid') is not True or set(run) not in (fields, fields | model_fields)
+            or not isinstance(files, dict) or not files or not all(_digest(v) for v in files.values())
+            or review.candidate != fingerprint(files) or review.manifest_digest != manifest['digest']
+            or review.score_digest != fingerprint(run) or type(review.excluded) is not tuple):
+        return False
+    if 'input_digest' in run and not _digest(run['input_digest']):
+        return False
+    return check_blind_plan(manifest, excluded=review.excluded) == review.manifest_digest
+
+
 def _original_blind(run):
     # Older scores can carry the original split even when their collection
     # history is unknown. Keep their counts without inferring a first run.
@@ -245,8 +306,10 @@ def _blind(run, manifest, reasons):
         if manifest != key or any(manifest[k] != run[k] for k in ('split', 'version', 'digest')):
             raise ValueError('wrong evaluation key')
         keys = [_key(c) for c in manifest['cases']]
-        if len({k[:2] for k in keys}) != len(keys) or len({k[2] for k in keys}) != len(keys):
+        if len({k[1] for k in keys}) != len(keys) or len({k[2] for k in keys}) != len(keys):
             reasons.append('repeated_source_or_intent')
+        if len({k[0] for k in keys}) != len(keys):
+            reasons.append('repeated_project')
     cases = run['cases']
     if (not isinstance(cases, list) or not cases or type(run['total']) is not int
             or len(cases) != run['total'] or len({c['id'] for c in cases}) != len(cases)
@@ -320,10 +383,11 @@ def _blind(run, manifest, reasons):
                  'timeout', 'empty', 'missing', 'error', 'refused'):
         pair = _pair(run['metrics'][name])
         # 'empty' depends on the original ranked list, not recoverable from
-        # top-five flags. Only completed lookups may be counted as empty.
+        # top-five flags. A completed top-five hit cannot be empty.
         if (pair[1] > len(cases) or pair != check.get(name, pair)
                 or name == 'empty' and (pair[1] != len(cases) or
-                    pair[0] > sum(c['status'] in ('answered', 'unknown', 'refused') for c in cases))):
+                    pair[0] > sum(c['status'] in ('answered', 'unknown', 'refused') and c['top5'] is not True
+                                  for c in cases))):
             raise ValueError('inconsistent counts')
         # Recompute the bounds. A point estimate or perfect regression score is insufficient.
         result = ratio(*pair)
@@ -420,13 +484,15 @@ def _timing(data, pilot, reasons, *, review=None, files=None):
     return dict(host_recall=host, threshold_ms=1500, ordinary=stats)
 
 
-def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=False, manifest=None, timing_review=None):
+def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=False, manifest=None, timing_review=None,
+                     blind_review=None):
     """Assess evidence only. No authorization, writes, model calls or deployment.
 
     report is tests_guard.report output. Supply one original checked score_run
     stream and its frozen manifest. The trusted host must independently verify
-    blind selection and attest replay=False and iid=True. Scores without
-    explicit first-run provenance remain diagnostic. Never pool replays.
+    blind selection and attest replay=False and iid=True. Supply a separate
+    BlindRunReview bound to the candidate, key, checked stream and prior
+    exposures. Unreviewed scores remain diagnostic. Never pool replays.
     Synthetic and legacy latency samples remain diagnostic. Formal latency
     requires timing_review=HostTimingReview(...) supplied independently plus
     a matching split='host-recall', scope='prompt-through-injection' receipt
@@ -438,7 +504,8 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
     if pilot_confirmed is not True:
         pilot.append('pilot_confirmation_missing')
     regression, rates, timing = {}, {}, {}
-    sampling = dict(blind=False, iid=False, key_checked=False)
+    sampling = dict(blind=False, iid=False, key_checked=False, reviewed=False)
+    files = report.get('files') if isinstance(report, dict) else None
     invalid = (KeyError, AttributeError, TypeError, ValueError, OverflowError)
     try:
         regression = _regression(report, pilot)
@@ -459,9 +526,15 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
                             iid=holdout.get('iid') is True, key_checked=bool(manifest))
         except invalid:
             pilot.append('invalid_safety_or_score')
+        else:
+            try:
+                sampling['reviewed'] = _blind_matches(holdout, manifest, blind_review, files)
+            except invalid:
+                pass  # An unreadable review cannot establish fresh independent sampling.
+            if not sampling['reviewed']:
+                rollout.append('blind_review_unverified')
     try:
-        timing = _timing(latency or {}, pilot, rollout, review=timing_review,
-                         files=report.get('files') if isinstance(report, dict) else None)
+        timing = _timing(latency or {}, pilot, rollout, review=timing_review, files=files)
     except invalid:
         rollout.append('invalid_timing')
     if pilot:

@@ -6,7 +6,7 @@ import unittest
 
 from memory_guard.evaluation import freeze, ratio, score
 from memory_guard.ledger import fingerprint
-from memory_guard.readiness import HostTimingReview, assess_readiness
+from memory_guard.readiness import BlindRunReview, HostTimingReview, assess_readiness, check_blind_plan
 from tests_guard.test_decision_receipts import fixture as decision_fixture
 from tests_guard.test_experience_receipts import fixture as experience_fixture
 from tests_guard.test_resume_receipts import fixture as resume_fixture
@@ -64,10 +64,12 @@ class ReadinessTests(unittest.TestCase):
                            samples=[dict(id=uid, client=c, project=p, phase=phase, ms=1500, outcome='hit')
                                     for uid, c, p, phase in self.plan])
         self.review = HostTimingReview('fixture', fingerprint(self.report['files']), self.plan, fingerprint(self.timing))
+        self.blind_review = BlindRunReview(self.review.candidate, self.key['digest'], fingerprint(self.run),
+                                           (('previous-project', 'previous-doc', 'previous-intent'),))
 
     def assess(self, confirmed=True):
         return assess_readiness(self.report, self.run, self.timing, pilot_confirmed=confirmed,
-                                manifest=self.key, timing_review=self.review)
+                                manifest=self.key, timing_review=self.review, blind_review=self.blind_review)
 
     def test_boundary_sizes_and_no_mutation(self):
         before = deepcopy([self.report, self.key, self.run, self.timing])
@@ -189,6 +191,8 @@ class ReadinessTests(unittest.TestCase):
                                    model_error=ratio(0, n), overall=ratio(n, n))
         group = dict(completed=ratio(1, 1), correct=ratio(1, 1), violations=ratio(0, 1))
         self.run['boundary_groups'] = {'revived': group}
+        self.run.update(input_digest='d' * 64, model_latency_samples=n, model_p95_ms=20)
+        self.blind_review = replace(self.blind_review, score_digest=fingerprint(self.run))
         self.assertTrue(self.assess()['rollout']['ready'])
         for groups in ({}, {'revived': group, 'cross_bank': group}, {'revived': dict(group, completed=ratio(0, 1))},
                        {'revived': dict(group, violations=ratio(1, 1))}, {'revived': dict(group, correct=ratio(0, 1))}):
@@ -216,6 +220,86 @@ class ReadinessTests(unittest.TestCase):
         self.assertTrue(self.assess()['pilot']['ready'])
         self.run['violations'] = None
         self.assertIn('safety_stop', self.assess()['pilot']['reasons'])
+
+    def test_unreviewed_scores_keep_diagnostics_without_clearing_rollout(self):
+        valid = self.blind_review
+        self.assertTrue(self.assess()['sampling']['reviewed'])
+        self.assertNotIn('previous-project', json.dumps(self.assess()))
+        for review in (None, True, asdict(valid), replace(valid, candidate='a' * 64),
+                       replace(valid, manifest_digest='b' * 64), replace(valid, score_digest='c' * 64),
+                       replace(valid, excluded=[]), replace(valid, excluded=(('project', 'document'),)),
+                       replace(valid, excluded=(('project', '  ', 'intent'),))):
+            with self.subTest(review=review):
+                self.blind_review = review
+                result = self.assess()
+                self.assertTrue(result['pilot']['ready'])
+                self.assertFalse(result['sampling']['reviewed'])
+                self.assertEqual(result['ratios']['current']['numerator'], 149)
+                self.assertEqual(result['rollout'], dict(ready=False, reasons=['blind_review_unverified']))
+
+    def test_checked_stream_and_candidate_cannot_be_replaced(self):
+        self.run['p95_ms'] = 30
+        self.assertFalse(self.assess()['sampling']['reviewed'])
+        self.run['p95_ms'] = 20
+        self.assertTrue(self.assess()['rollout']['ready'])
+        self.report['files']['memory_guard/reader.py'] = 'd' * 64
+        self.timing['candidate'] = fingerprint(self.report['files'])
+        self.review = replace(self.review, candidate=self.timing['candidate'], receipt_digest=fingerprint(self.timing))
+        result = self.assess()
+        self.assertTrue(result['latency']['host_recall'])
+        self.assertEqual(result['rollout'], dict(ready=False, reasons=['blind_review_unverified']))
+
+    def test_blind_draw_excludes_previous_projects_and_semantic_repeats(self):
+        for exposed in ((' Ｐ０ ', 'Ｄ０', 'different'), ('p0', 'another', 'unused'),
+                        ('different', 'other', ' Ｓ０  '), ('other', 'd0', 'another-intent')):
+            self.blind_review = replace(self.blind_review, excluded=(exposed,))
+            result = self.assess()
+            self.assertFalse(result['sampling']['reviewed'])
+            self.assertFalse(result['rollout']['ready'])
+        self.blind_review = replace(self.blind_review, excluded=(('other', 'new', 'another-intent'),))
+        self.assertTrue(self.assess()['rollout']['ready'])
+
+    def test_blind_plan_can_be_checked_before_collection(self):
+        self.assertEqual(check_blind_plan(self.key, excluded=()), self.key['digest'])
+        for field in ('project', 'source', 'semantic'):
+            cases = deepcopy(self.key['cases'])
+            cases[1][field] = cases[0][field].upper()
+            key = freeze(cases)
+            with self.assertRaisesRegex(ValueError, field):
+                check_blind_plan(key, excluded=())
+        with self.assertRaisesRegex(ValueError, 'source'):
+            check_blind_plan(self.key, excluded=(('elsewhere', 'Ｄ０', 'new'),))
+        for key in (dict(self.key, digest='f' * 64), freeze(self.key['cases'], split='diagnostic')):
+            with self.assertRaises(ValueError):
+                check_blind_plan(key, excluded=())
+
+    def test_repeated_project_cannot_supply_independent_trials(self):
+        self.key = freeze([dict(case, project='same-project') for case in self.key['cases']])
+        self.run['digest'] = self.key['digest']
+        self.blind_review = replace(self.blind_review, manifest_digest=self.key['digest'],
+                                    score_digest=fingerprint(self.run))
+        result = self.assess()
+        self.assertTrue(result['ratios']['current']['lower_met'])
+        self.assertFalse(result['sampling']['reviewed'])
+        self.assertIn('repeated_project', result['rollout']['reasons'])
+
+    def test_synthetic_or_replay_metadata_stays_diagnostic_even_with_changed_flags(self):
+        original = self.run
+        for fields in (dict(iid=False), dict(replay=True), dict(timing='original collection only'),
+                       dict(comparison=[]), dict(synthetic=True), dict(input_digest='invalid')):
+            with self.subTest(fields=fields):
+                self.run = original | fields
+                self.blind_review = replace(self.blind_review, score_digest=fingerprint(self.run))
+                result = self.assess()
+                self.assertFalse(result['sampling']['reviewed'])
+                self.assertFalse(result['rollout']['ready'])
+                self.assertTrue(result['pilot']['ready'])
+
+    def test_empty_count_cannot_include_top_five_hits(self):
+        self.assertEqual(self.run['metrics']['empty'], ratio(1, 209))
+        self.run['metrics']['empty'] = ratio(2, 209)
+        self.blind_review = replace(self.blind_review, score_digest=fingerprint(self.run))
+        self.assertIn('invalid_safety_or_score', self.assess()['pilot']['reasons'])
 
     def test_replayed_or_nonindependent_runs_are_diagnostic_only(self):
         for attr, value in (('iid', False), ('iid', 'yes'), ('replay', True)):

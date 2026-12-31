@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from memory_guard.evaluation import ratio
 from memory_guard.host_reader import VerifiedHostReader
+from memory_guard.host_timing import HostTimingCapture
 from memory_guard.ledger import fingerprint
 from . import pg_cycle, pg_pair, pg_recall
 
@@ -121,6 +122,8 @@ class PromptRecall(unittest.IsolatedAsyncioTestCase):
                     consulted=consulted, injected=injected, rechecked=rechecked)
 
     async def test_M006_prompts_through_verified_injection(self):
+        from .report import source_hashes
+
         names, rows, manifests = pg_recall.pending_fixture()
         questions = [('first', names[0], f'{names[0]} 模块刚发布的构建号是多少？只输出构建号。')]
         questions.extend(('ordinary', name, f'刚发布的 {name} 模块构建号是多少？只输出构建号。') for name in names)
@@ -131,19 +134,44 @@ class PromptRecall(unittest.IsolatedAsyncioTestCase):
         encoder = pg_recall.LocalBGE(self.model_dir)
         sides = {c: await self.setup_client(c, encoder, rows, manifests) for c in ('codex', 'dsh')}
         self.assertTrue(sides['codex'].names.keys().isdisjoint(sides['dsh'].names))
+        ordered = [(i, c, phase, key, query) for i, (phase, key, query) in enumerate(questions)
+                   for c in (reversed(sides) if i % 2 else sides)]
+        plan = [(f'{c}-{i}', c, 'fixture-' + c, phase) for i, c, phase, _, _ in ordered]
+        files = source_hashes()
+        capture = HostTimingCapture(files, plan)
         samples = []
-        for i, (phase, key, query) in enumerate(questions):
-            for client in (reversed(sides) if i % 2 else sides):
-                side = sides[client]
-                row = await self.sample(side, f'{client}-{i}', phase, query, side.specs.get(key))
-                samples.append(row)
+        for attempt, (_, client, phase, key, query) in zip(plan, ordered, strict=True):
+            side = sides[client]
+            handle = capture.start(*attempt)
+            try:
+                row = await self.sample(side, attempt[0], phase, query, side.specs.get(key))
+            except TimeoutError:
+                capture.finish(handle, 'timeout')
+                raise
+            except Exception:
+                capture.finish(handle, 'failure')
+                raise
+            capture.finish(handle, row['outcome'])
+            samples.append(row)
+        self.assertEqual(source_hashes(), files)
+        receipt = capture.export()
+        self.assertEqual(receipt['candidate'], fingerprint(files))
+        self.assertEqual(receipt['split'], 'synthetic-host-recall')
+        self.assertEqual([(s['id'], s['client'], s['project'], s['phase']) for s in receipt['samples']], plan)
+        self.assertEqual([s['outcome'] for s in receipt['samples']], [s['outcome'] for s in samples])
+        self.assertTrue(all(s['ms'] > 0 for s in receipt['samples']))
+        # The outer timer must enclose the plugin's own timer. Allow 1 ms
+        # for independent clock origins, cross-process precision and rounding.
+        for outer, inner in zip(receipt['samples'], samples, strict=True):
+            self.assertGreaterEqual(outer['ms'] + 1, inner['ms'])
         summary = summarize(samples)
         expected = dict(first='hit', ordinary='hit', expected_empty='empty', timeout_probe='timeout')
         errors = [s['id'] for s in samples if s['outcome'] != expected[s['phase']]]
         self.evidence.append(dict(scenario='M006', split='synthetic-host-recall', frozen=frozen, iid=False,
             stage='prompt-through-injection', complete=len(samples) == 92, package='0.10.1', engine='1.4.1',
             embeddings=encoder.provider_name, max_tokens=2000, generation_calls=0, results=summary,
-            samples=samples, stop=bool(errors), errors=errors))
+            samples=samples, capture=dict(boundary='harness-submission-through-receipt-verification', receipt=receipt),
+            stop=bool(errors), errors=errors))
         self.assertFalse(errors, [(s['id'], s['outcome']) for s in samples if s['id'] in errors][:6])
 
 

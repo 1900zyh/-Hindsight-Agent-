@@ -59,6 +59,12 @@ def _generate(local, requests, stage, messages, clock):
         row['elapsed_ms'] = round((clock() - start) * 1000, 3)
 
 
+def _first_messages(context):
+    return [dict(role='system', content=ANSWER_RULES), dict(role='user', content=QUERY),
+            dict(role='assistant', content=EVENTS[0][2]),
+            dict(role='user', content='本轮记录\n' + context + '\n问题\n' + QUERY)]
+
+
 def trial(home, arm, local, *, clock=perf_counter, wait=sleep):
     from memory_guard import validator  # Load the optional hook before timing.
     delay = {'A': 0, 'B': 5}[arm]
@@ -96,9 +102,7 @@ def trial(home, arm, local, *, clock=perf_counter, wait=sleep):
             row['events'].append(event)
             if action == 'correct':
                 context = read(db, QUERY)
-                messages = [dict(role='system', content=ANSWER_RULES), dict(role='user', content=QUERY),
-                            dict(role='assistant', content=EVENTS[0][2]),
-                            dict(role='user', content='本轮记录\n' + context['context'] + '\n问题\n' + QUERY)]
+                messages = _first_messages(context['context'])
                 row.update(retrieved=context['retrieved'][:5], injected=context['injected'])
                 if context['injected'] != [f'doc-{at}']:
                     raise RuntimeError('correction evidence missing')
