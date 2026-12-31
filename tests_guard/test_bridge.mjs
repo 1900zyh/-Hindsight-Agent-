@@ -8,7 +8,8 @@ import { join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { readTools } from '../memory_guard/bridge/adapters.mjs'
+import { dsh, readTools } from '../memory_guard/bridge/adapters.mjs'
+import { checkInput } from './pg_dsh_sdk.mjs'
 import { QueryFailure, currentQuery, readContext } from '../memory_guard/bridge/gateway.mjs'
 import { identity } from '../memory_guard/bridge/identity.mjs'
 import { stage } from '../memory_guard/bridge/stage.mjs'
@@ -19,6 +20,71 @@ const upstream = process.env.MEMORY_GUARD_TEST_PACKAGE
 const report = (t, scenario, evidence) => t.diagnostic('guard-receipt ' +
   Buffer.from(JSON.stringify({ scenario, ...evidence })).toString('base64'))
 const followup = '现在是多少？'
+
+function stagedStep(session) {
+  let hook
+  const ctx = { on(name, callback) { assert.equal(name, 'agent/pre-step'); hook = callback }, inject() {} }
+  dsh(ctx, { promptOf: () => '' }, () => assert.fail('no lookup expected'))
+  const step = { agent: { session }, signal: { aborted: false }, turn: 3, step: 1 }
+  return messages => hook(step, async () => ({ kind: 'enter', messages }))
+}
+
+test('M017 DSH removes only active recalled evidence, even without a replacement', async () => {
+  const make = (kind, form, text) => ({ role: 'user', source: { kind, form }, content: [{ type: 'text', text }] })
+  const user = make('user', 'recall', 'user text')
+  const sibling = make('plugin:other', 'recall', 'other text')
+  const separate = make('plugin:hindsight', 'note', 'note')
+  const old = make('plugin:hindsight', 'recall', 'stale')
+  const events = [old, user, old, sibling, old, separate].map((data, seq) => ({ type: 'user/message', seq, data }))
+  const active = [1, 2, 3, 4, 5]
+  let written
+  const session = {
+    surface: { nodes: active }, seq: events.length,
+    deriveMessages: () => active.map(i => events[i].data),
+    readEvents: async (start, end) => events.slice(start, end),
+    append(batch) {
+      written = batch
+      for (const [, , { surfaceOp }] of batch) active.splice(active.indexOf(surfaceOp.startSeq), 1)
+    },
+  }
+  const result = await stagedStep(session)([user, old, sibling, separate])
+  assert.deepEqual(result, { kind: 'enter', messages: [user, sibling, separate] })
+  assert.deepEqual(session.deriveMessages(), result.messages)
+  assert.deepEqual(written.map(([type, data, opts]) => [type, data.message.content, opts]),
+    [2, 4].map(seq => ['developer/message', [], {
+      surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
+    }]))
+  assert.ok(!JSON.stringify(written).includes('stale'))
+})
+
+test('M017 DSH blocks dispatch on changed, unreadable or still stale history', async () => {
+  const data = { role: 'user', source: { kind: 'plugin:hindsight', form: 'recall' } }
+  for (const mode of ['changed', 'failed', 'ignored', 'missing']) {
+    let writes = 0
+    const session = {
+      surface: { nodes: [0] }, seq: 1, deriveMessages: () => [data],
+      async readEvents() {
+        if (mode === 'changed') this.seq++
+        if (mode === 'missing') return []
+        return [{ type: 'user/message', data, seq: 0 }]
+      },
+      append() { writes++; if (mode === 'failed') throw new Error('read only') },
+    }
+    assert.equal((await stagedStep(session)([])).kind, 'reject')
+    assert.equal(writes, ['failed', 'ignored'].includes(mode) ? 1 : 0)
+  }
+})
+
+test('M017 SDK check rejects duplicates and out-of-order or mismatched messages', () => {
+  const user = { source: { kind: 'user', rpcId: 'a' }, content: [{ type: 'text', text: 'prompt' }] }
+  const recall = { source: { kind: 'plugin:hindsight', form: 'recall' }, role: 'user',
+    content: [{ type: 'text', text: 'current' }] }
+  assert.equal(checkInput([user, recall], 'a', 'prompt'), 'current')
+  for (const invalid of [[user], [recall, user, recall], [recall, user], [user, { ...recall, content: [] }]]) {
+    assert.throws(() => checkInput(invalid, 'a', 'prompt'))
+  }
+  assert.throws(() => checkInput([user, recall], 'b', 'prompt'))
+})
 const archive = '旧对话里曾经提到发布和部署，旧答案是 6。\n'.repeat(300)
 
 function restartRead(env, cwd, query = '版本') {

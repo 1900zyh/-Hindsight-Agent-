@@ -36,6 +36,7 @@ def summarize(samples):
 
 class PromptRecall(unittest.IsolatedAsyncioTestCase):
     database = model_dir = package = None
+    dsh_sdk_root = sdk_versions = None
     evidence = []
 
     async def asyncSetUp(self):
@@ -48,7 +49,8 @@ class PromptRecall(unittest.IsolatedAsyncioTestCase):
         side = await pg_pair.PairedRecall.copy(self, client, encoder, rows, manifests,
             client=client, bank=str(uuid4()), home=root / ('ledger-' + client))
         side.package, side.client = self.package, client
-        side.child = await pg_cycle.CorrectionCycle.client_host(side, root / ('hooks-' + client), helper='pg_prompt.mjs')
+        args = [str(self.dsh_sdk_root)] if client == 'dsh' and self.dsh_sdk_root else []
+        side.child = await pg_cycle.CorrectionCycle.client_host(side, root / ('hooks-' + client), 'pg_prompt.mjs', *args)
         side.reader = VerifiedHostReader(side.ledger, side.sources, side.specs.values(),
                                          allow_mixed_recall=lambda query: query in self.approved_queries)
         return side
@@ -95,6 +97,13 @@ class PromptRecall(unittest.IsolatedAsyncioTestCase):
             reply = json.loads(await child.stdout.readline())
         self.assertEqual(reply['type'], 'reading')
         receipt = reply['receipt']
+        if side.client == 'dsh' and self.dsh_sdk_root:
+            self.assertTrue(receipt['versions']['dsh-agent-loop'])
+            if self.sdk_versions is None:
+                self.sdk_versions = receipt['versions']
+            self.assertEqual(receipt['versions'], self.sdk_versions)
+        else:
+            self.assertNotIn('versions', receipt)
         self.assertEqual(receipt['id'], uid)
         ms = receipt['ms']
         self.assertTrue(type(ms) in (float, int) and math.isfinite(ms) and ms > 0)
@@ -169,6 +178,8 @@ class PromptRecall(unittest.IsolatedAsyncioTestCase):
         errors = [s['id'] for s in samples if s['outcome'] != expected[s['phase']]]
         self.evidence.append(dict(scenario='M006', split='synthetic-host-recall', frozen=frozen, iid=False,
             stage='prompt-through-injection', complete=len(samples) == 92, package='0.10.1', engine='1.4.1',
+            boundaries=dict(codex='staged-hook-output', dsh='sdk-controller-to-mock-model-input'
+                            if self.sdk_versions else 'staged-hook-output'), sdk_versions=self.sdk_versions,
             embeddings=encoder.provider_name, max_tokens=2000, generation_calls=0, results=summary,
             samples=samples, capture=dict(boundary='harness-submission-through-receipt-verification', receipt=receipt),
             stop=bool(errors), errors=errors))

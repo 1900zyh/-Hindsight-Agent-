@@ -6,6 +6,7 @@ const oldSource = process.argv[7]
 
 async function readCycle({ phase, session, expected, source, authority }) {
   const { hook, call } = await readSession({ phase, session })
+  if (process.argv[8]) assert.ok(hook.versions['dsh-agent-loop'] && hook.ms > 0)
   const args = { query: question }
   const recall = await call('recall', args)
   const page = await call('read_page', { page_id: pageId })
@@ -34,7 +35,8 @@ async function readCycle({ phase, session, expected, source, authority }) {
   }
   const [observed] = reflection.answer.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
   return { phase, session, answer: reflection.verified_answer, evidence: observed.依据 ?? [],
+    ...(hook.versions ? { sdk: hook.versions } : {}),
     authority: observed.修订 ?? null, revision: reflection.revision, surfaces: Object.keys(values), observations }
 }
 
-await serve(readCycle, { localControl: true })
+await serve(readCycle, { localControl: true, sdkRoot: process.argv[8] })

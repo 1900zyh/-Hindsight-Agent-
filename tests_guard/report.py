@@ -75,7 +75,7 @@ def suite(name, args, env, *, node=False):
     return dict(count=len(tests), tests=tests, diagnostics=diagnostics)
 
 
-def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=False):
+def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=False, dsh_sdk_root=None):
     env = dict(os.environ, MEMORY_GUARD_TEST_PACKAGE=str(package.resolve()),
                MEMORY_GUARD_PYTHON=sys.executable, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
     args = [sys.executable, '-B', '-X', 'utf8', '-m']
@@ -93,7 +93,10 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         if skip_m099:
             modules = tuple(name for name in modules if name not in ERASURE_SUITES)
         def exercise(module):
-            return suite(module, args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())], env)
+            cmd = args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())]
+            if dsh_sdk_root and module in ('pg_cycle', 'pg_prompt'):
+                cmd += ['--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))]
+            return suite(module, cmd, env)
         # Each module owns a different ephemeral cluster. Avoid overlapping the
         # timed semantic comparison with migrations on the other clusters.
         timed = ('pg_recall', 'pg_pair', 'pg_prompt')
@@ -188,6 +191,7 @@ if __name__ == '__main__':
                         help='run 99 cases without M099-only tests, always ineligible for a pilot')
     parser.add_argument('--ui-root', type=Path)
     parser.add_argument('--ui-python', type=Path)
+    parser.add_argument('--dsh-sdk-root', type=Path, help='reviewed local @deepseek-ai SDK directory (offline tests)')
     parser.add_argument('--answer-receipt', type=Path, help='unchanged suite used to freeze local inputs')
     parser.add_argument('--answers', type=Path, help='local_eval .jsonl plus sibling .inputs.json')
     parser.add_argument('--joint', type=Path, help='pg_local results for the same model and runner')
@@ -202,7 +206,8 @@ if __name__ == '__main__':
     answers = read_answers(args.answer_receipt, args.answers, args.joint) if args.answers else None
     reviews = json.loads(args.reviews.read_bytes()) if args.reviews else None
     data = report(run_suites(args.package, args.pg_bin, ui_root=args.ui_root, ui_python=args.ui_python,
-                             skip_m099=args.skip_m099), answers, reviews, initial=initial, drills=run_drills(),
+                             skip_m099=args.skip_m099, dsh_sdk_root=args.dsh_sdk_root),
+                  answers, reviews, initial=initial, drills=run_drills(),
                   skip_m099=args.skip_m099)
     args.output.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     print(data['counts'])

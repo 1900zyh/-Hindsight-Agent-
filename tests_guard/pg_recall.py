@@ -471,7 +471,11 @@ def run_isolated(case, description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--pg-bin', required=True, type=Path)
     parser.add_argument('--model-dir', type=Path, default=Path(sys.prefix).parent / 'personal_prefs' / 'model')
+    if hasattr(case, 'dsh_sdk_root'):
+        parser.add_argument('--dsh-sdk-root', type=Path)
     options = parser.parse_args()
+    if getattr(options, 'dsh_sdk_root', None):
+        case.dsh_sdk_root = options.dsh_sdk_root.resolve(strict=True)
     keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'COMSPEC', 'TEMP', 'TMP', 'LANG', 'LC_ALL'}
     environment = {k: v for k, v in os.environ.items() if k.upper() in keep}
     environment.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei', HINDSIGHT_API_RERANKER_PROVIDER='rrf',

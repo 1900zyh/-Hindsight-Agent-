@@ -690,7 +690,9 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         sequence = ['first_chunk']
         readings = []
         self.manifest = [self.old]
-        child = await self.client_host(root / ('client-host-' + self.client), 'pg_cycle_clients.mjs', self.old.source)
+        sdk = getattr(self, 'dsh_sdk_root', None) if self.client == 'dsh' else None
+        args = [str(sdk)] if sdk else []
+        child = await self.client_host(root / ('client-host-' + self.client), 'pg_cycle_clients.mjs', self.old.source, *args)
         client_readings = await self.client_read(child, 'initial', self.old)
 
         async def held(**kwargs):
@@ -833,6 +835,15 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         with self.ledger.connect() as db:
             holds = db.execute('SELECT source,reason FROM source_holds').fetchall()
             self.assertEqual([tuple(r) for r in holds], [(fixed.source, 'missing_document')])
+        if sdk:
+            versions = client_readings[0]['sdk']
+            self.assertTrue(versions['dsh-agent-loop'])
+            for row in client_readings:
+                self.assertEqual(row.pop('sdk'), versions)
+            observed = [dict(phase=row['phase'], session=row['session'], **row['observations']['hook'])
+                        for row in client_readings]
+            self.evidence.append(dict(scenario='M017', stage='synthetic-dsh-model-input', versions=versions,
+                                      generations=0, samples=observed))
         self.evidence.append(dict(scenario='M017', stage='client-tool-cycle', client=self.client,
                                   package='0.10.1', providers='scripted', modelCalls=0,
                                   transport='mcp-stdio' if self.client == 'codex' else 'dsh-native',
@@ -860,7 +871,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pg-bin', required=True, type=Path)
     parser.add_argument('--package', type=Path, default=os.environ.get('MEMORY_GUARD_TEST_PACKAGE'))
+    parser.add_argument('--dsh-sdk-root', type=Path)
     options = parser.parse_args()
+    if options.dsh_sdk_root:
+        CorrectionCycle.dsh_sdk_root = options.dsh_sdk_root.resolve(strict=True)
     if options.package is None:
         parser.error('supply the reviewed 0.10.1 coding-agents directory via --package')
     CorrectionCycle.package = options.package.resolve(strict=True)

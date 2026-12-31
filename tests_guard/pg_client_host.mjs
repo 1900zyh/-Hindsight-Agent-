@@ -31,7 +31,7 @@ globalThis.fetch = Socket.prototype.connect = () => { denied++; throw new Error(
 export const question = 'driver 当前版本号是多少？只答版本号。'
 export const pageId = 'memory-guard-current'
 const names = ['hindsight_list_pages', 'hindsight_read_page', 'hindsight_recall', 'hindsight_reflect', 'hindsight_search_pages']
-let home, child, request, plugin, defaultControl
+let home, child, request, plugin, defaultControl, sdkSession
 const sessions = new Map()
 const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
 let pending = false
@@ -95,7 +95,7 @@ async function mcp(live) {
   assert.ok(tools.every(t => t.annotations.readOnlyHint && !t.annotations.destructiveHint && !t.annotations.openWorldHint))
 }
 
-async function bind(nextHome, localControl) {
+async function bind(nextHome, localControl, sdkRoot) {
   const canonical = realpathSync(nextHome)
   // Both authority paths must stay in the Python fixture's ephemeral root.
   const sibling = relative(realpathSync(join(root, '..')), canonical)
@@ -126,6 +126,10 @@ async function bind(nextHome, localControl) {
     const { bind } = await import('../memory_guard/bridge/host.mjs')
     bind(gatewayCall)
     plugin = await dsh(true)
+    if (sdkRoot) {
+      const { createSession } = await import('./pg_dsh_sdk.mjs')
+      sdkSession = await createSession(sdkRoot, entry('dsh'), cwd)
+    }
   }
 }
 
@@ -176,6 +180,7 @@ async function readHook(phase, session, exec, previous, prompt, prior) {
       ...(start ? {} : { prompt: '<hindsight_memory>' + prior + '</hindsight_memory>\n' + prompt }) }
     return { context: await hookProcess(start ? 'codex-sessionstart-hook' : 'codex-hook', event) }
   }
+  if (sdkSession) return sdkSession.submit(phase + '-' + session, prompt, session === 'new')
   const result = await plugin.hooks['agent/pre-step'](exec, async () => ({ kind: 'enter', messages: [
     ...(previous ? [previous] : []), { source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] },
   ] }))
@@ -201,17 +206,19 @@ export async function readSession({ phase, session, promptAfterStart = false }, 
   return { hook, call: (name, args) => call(name, args, exec) }
 }
 
-export async function serve(read, { localControl = false } = {}) {
+export async function serve(read, { localControl = false, sdkRoot } = {}) {
+  if (sdkRoot) assert.equal(client, 'dsh')
   try {
     for (let line = await input.next(); !line.done; line = await input.next()) {
       const row = JSON.parse(line.value)
       assert.equal(row.type, 'read')
-      await bind(row.home, localControl)
+      await bind(row.home, localControl, sdkRoot)
       const receipt = await read(row)
       assert.equal(denied, 0, 'Unexpected network attempt')
       console.log(JSON.stringify({ type: 'reading', receipt }))
     }
   } finally {
+    await sdkSession?.close()
     await closeMcp()
   }
 }

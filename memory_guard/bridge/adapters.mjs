@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { QueryFailure, readContext } from './gateway.mjs'
 
 function subagent(meta) {
@@ -74,16 +75,52 @@ function workspace(step) {
   return child ? undefined : header?.cwd
 }
 
+function isRecall(message) {
+  return message?.source?.kind === 'plugin:hindsight' && message.source.form === 'recall'
+}
+
+// DSH assembles model input from the active session surface *after* pre-step.
+// The pending inbox alone does not include old recalls. Replace only active
+// plugin recall nodes with contentless events. DSH keeps the original audit
+// log and derives no model message from an empty developer event.
+async function retireRecalls(step) {
+  const { agent, turn, step: index } = step
+  const session = agent.session
+  if (!session?.surface && !session?.deriveMessages) return true // inbox-only hosts
+  if (!session.surface || typeof session.deriveMessages !== 'function') return false
+  if (!session.deriveMessages().some(isRecall)) return true
+  const end = session.seq
+  if (!Number.isSafeInteger(end) || end <= 0) return false
+  const events = await session.readEvents(0, end)
+  if (step.agent !== agent || agent.session !== session || session.seq !== end || step.signal.aborted) return false
+  const changes = []
+  for (const seq of session.surface.nodes) {
+    const event = events[seq]
+    if (event?.seq !== seq) return false
+    if (event.type !== 'user/message' || event.data.role !== 'user' || !isRecall(event.data)) continue
+    const message = { id: randomUUID(), role: 'developer', source: { kind: 'plugin:hindsight' }, content: [] }
+    changes.push(['developer/message', { turn, step: index, message }, {
+      surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
+    }])
+  }
+  if (!changes.length) return false
+  session.append(changes)
+  return !session.deriveMessages().some(isRecall)
+}
+
 export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }, read = readContext) {
   // Bind each call to the executing agent, never to a template or the launch cwd.
   const started = new WeakMap()
   ctx.on('agent/pre-step', async (step, next) => {
     const { agent, signal } = step
+    const session = agent?.session
     const pending = await next()
     if (pending.kind !== 'enter') return pending
+    if (step.agent !== agent || agent?.session !== session ||
+        !await retireRecalls(step).catch(() => false)) return { kind: 'reject' }
     // Some hosts include an earlier injection in the next batch. Remove only
     // our own messages, even when this step cannot deliver a replacement.
-    const messages = pending.messages.filter(message => message?.source?.kind !== 'plugin:hindsight')
+    const messages = pending.messages.filter(message => !isRecall(message))
     const decision = messages.length === pending.messages.length ? pending : { ...pending, messages }
     if (process.env.HINDSIGHT_DISABLE_HOOKS || signal.aborted) return decision
     const cwd = workspace(step)
@@ -94,6 +131,7 @@ export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }, r
     const previous = started.get(agent)
     const mode = previous?.id === sid && previous?.cwd === cwd ? 'prompt' : 'firstPrompt'
     const result = await read('dsh', cwd, mode, prompt).catch(hookFailure)
+    if (agent.session !== session || session.deriveMessages?.().some(isRecall)) return { kind: 'reject' }
     if (!result?.context || signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS ||
         step.agent !== agent || cwd !== workspace(step) || sid !== agent.session.header.id) return decision
     if (!result.failed) started.set(agent, { id: sid, cwd })
