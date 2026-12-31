@@ -372,15 +372,50 @@ class CorrectionCycle(pg_reprocess.Reprocess):
     async def test_M029_M035_experience_dsh(self):
         await self.exercise_experience()
 
+    async def read_host_surfaces(self, reader, child, phase, session, question):
+        from memory_guard.reader import _state
+
+        home = self.ledger.directory.parent.parent
+        data = dict(type='read', home=str(home), phase=phase, session=session, query=question)
+        child.stdin.write((json.dumps(data) + '\n').encode())
+        await child.stdin.drain()
+        label = f'{self.client} {phase} {session}'
+        lookups = []
+        try:
+            async with asyncio.timeout(20):
+                while True:
+                    row = await child.stdout.readline()
+                    self.assertTrue(row, f'{label} exited during readback')
+                    envelope = json.loads(row)
+                    if envelope['type'] == 'reading':
+                        receipt = envelope['receipt']
+                        break
+                    self.assertEqual(envelope['type'], 'lookup')
+                    request = envelope['request']
+                    lookups.append((request['operation'], request['query']))
+                    value = await reader.request(**request)
+                    child.stdin.write((json.dumps(dict(type='lookup-result', data=value)) + '\n').encode())
+                    await child.stdin.drain()
+        except asyncio.TimeoutError as exc:
+            raise AssertionError(f'{label} readback timed out after {lookups}') from exc
+
+        codex_start = self.client == 'codex' and session == 'new'
+        blank = [('context', ''), ('revision', '')]
+        question_pair = [('context', question), ('revision', '')]
+        self.assertEqual(lookups, (blank if codex_start else []) + question_pair * 4 + blank, label)
+        self.assertEqual((receipt['phase'], receipt['session'], receipt['revision']),
+                         (phase, session, _state(self.ledger)), label)
+        self.assertIs(receipt['pageClear'], True, label)
+        self.assertIs(receipt['startClear'], True if codex_start else None, label)
+        return receipt
+
     async def exercise_experience(self):
         from .test_experience_chain import ACTION, CHECK, DIRECTION, ISSUE, PROOF
         from memory_guard.experience import ExperienceRequest
         from memory_guard.host_reader import VerifiedHostReader
-        from memory_guard.reader import _state
         from memory_guard.tasks import TaskStore
 
         root = self.database[0].parent
-        home = self.ledger.directory.parent.parent
         privacy_path = self.ledger.directory.parent / 'privacy.sqlite3'
         store = TaskStore(self.ledger.directory / 'tasks.sqlite3', self.client, self.scope.project)
         origin = 'synthetic-experience-origin'
@@ -425,37 +460,8 @@ class CorrectionCycle(pg_reprocess.Reprocess):
             if phase == 'known':
                 expected.update({'方法': ACTION, '复测': CHECK, '依据': PROOF})
             for session in ('same', 'new'):
-                data = dict(type='read', home=str(home), phase=phase, session=session, query=question)
-                child.stdin.write((json.dumps(data) + '\n').encode())
-                await child.stdin.drain()
+                receipt = await self.read_host_surfaces(reader, child, phase, session, question)
                 label = f'{self.client} {phase} {session}'
-                lookups = []
-                try:
-                    async with asyncio.timeout(20):
-                        while True:
-                            row = await child.stdout.readline()
-                            self.assertTrue(row, f'{label} exited during readback')
-                            envelope = json.loads(row)
-                            if envelope['type'] == 'reading':
-                                receipt = envelope['receipt']
-                                break
-                            self.assertEqual(envelope['type'], 'lookup')
-                            request = envelope['request']
-                            lookups.append((request['operation'], request['query']))
-                            value = await reader.request(**request)
-                            child.stdin.write((json.dumps(dict(type='lookup-result', data=value)) + '\n').encode())
-                            await child.stdin.drain()
-                except asyncio.TimeoutError as exc:
-                    raise AssertionError(f'{label} readback timed out after {lookups}') from exc
-
-                codex_start = self.client == 'codex' and session == 'new'
-                blank = [('context', ''), ('revision', '')]
-                question_pair = [('context', question), ('revision', '')]
-                self.assertEqual(lookups, (blank if codex_start else []) + question_pair * 4 + blank, label)
-                self.assertEqual((receipt['phase'], receipt['session'], receipt['revision']),
-                                 (phase, session, _state(self.ledger)), label)
-                self.assertIs(receipt['pageClear'], True, label)
-                self.assertIs(receipt['startClear'], True if codex_start else None, label)
                 self.assertEqual(receipt['observations'],
                                  {name: expected for name in ('hook', 'search', 'recall', 'reflect')}, label)
                 answer = receipt['answer']
@@ -478,6 +484,177 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         self.evidence.append(dict(scenario='M029', stage='experience-read', client=self.client,
                                   package='0.10.1', modelCalls=0, writeTools=0, binding='trusted-host-read',
                                   transport='mcp-stdio' if self.client == 'codex' else 'dsh-native', readings=readings))
+
+    async def test_M010_M035_task_resume(self):
+        await self.exercise_task_resume()
+
+    async def test_M010_M035_task_resume_dsh(self):
+        await self.exercise_task_resume()
+
+    async def exercise_task_resume(self):
+        from memory_guard.host_reader import VerifiedHostReader
+        from memory_guard.task_resume import TaskResumeRequest
+        from memory_guard.tasks import TaskStore
+
+        root = self.database[0].parent / ('resume-host-' + self.client)
+        child = await self.client_host(root, 'pg_resume.mjs')
+        self.assertEqual(json.loads(await asyncio.wait_for(child.stdout.readline(), 20)), {'type': 'checkout-ready'})
+        work = root / 'checkout'
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CEILING_DIRECTORIES=str(root), GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='')
+        store = TaskStore(self.ledger.directory / 'tasks.sqlite3', self.client, self.scope.project)
+        builds, readings, starts = [], [], []
+
+        def git(*args):
+            command = ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                       '-c', 'core.hooksPath=' + str(root / 'no-hooks'), *args]
+            return subprocess.run(command, cwd=work, env=env, check=True, capture_output=True,
+                                  encoding='utf-8', timeout=5).stdout.strip()
+
+        def commit(value):
+            (work / 'input.txt').write_text(value, encoding='utf-8')
+            git('add', '--', 'input.txt')
+            git('commit', '--quiet', '-m', value)
+            self.assertEqual(git('show', 'HEAD:input.txt'), value)
+            builds.append(git('rev-parse', 'HEAD'))
+
+        def saved(rev, **changes):
+            result = store.checkpoint('verify', changes, session='original', expected_revision=rev,
+                                      event_id=f'checkpoint-{rev + 1}')
+            self.assertEqual(result['status'], 'saved')
+
+        def verified(proof):
+            return dict(environment=dict(branch='feature', build=builds[-1], attempt=1),
+                        test=dict(build=builds[-1], attempt=1, status='passed', evidence=proof),
+                        progress='本地校验通过', evidence=[proof])
+
+        def probe(run):
+            self.assertEqual(run, current_run)
+            probes.append(run['id'])
+            if process.returncode is None:
+                return dict(run, status='running')
+            self.assertEqual(process.returncode, 0)
+            return dict(run, status='exited', evidence=run_receipt)
+
+        def lookup(query):
+            self.assertEqual(query, question)
+            live = dict(branch=git('branch', '--show-current'), attempt=2 if phase == 'retry' else 1)
+            if phase != 'unknown':
+                live['build'] = git('rev-parse', 'HEAD')
+            return TaskResumeRequest(scope=self.scope, task_id=None if phase == 'choose' else 'verify',
+                                     environment=live, probe=probe, session='original' if session == 'same'
+                                     else 'new-' + phase)
+
+        git('init', '--quiet', '--initial-branch=feature')
+        commit('first')
+        saved(0, title='构建验证', constraints=['不得发布'], risk='只读复查', authorization_source='old-grant',
+              allowed_actions=['internal-action'], **verified('first-proof'))
+        sibling = store.checkpoint('audit', dict(title='资料核对', goal='隐藏目标', progress='隐藏进度',
+                                                  authorization_source='audit-grant', evidence=['audit-proof']),
+                                   expected_revision=0, event_id='audit-start')
+        self.assertEqual(sibling['status'], 'saved')
+        reader = VerifiedHostReader(self.ledger, self.sources, (), task_lookup=lookup)
+        for phase, status in (('choose', 'choose'), ('known', 'ready'), ('branch', 'verify'),
+                              ('build', 'verify'), ('retry', 'verify'), ('unknown', 'verify'),
+                              ('running', 'track'), ('lost', 'verify'), ('exited', 'read_result')):
+            if phase == 'branch':
+                git('switch', '--quiet', '-c', 'release')
+            elif phase == 'build':
+                git('switch', '--quiet', 'feature')
+                commit('second')
+                self.assertNotEqual(*builds)
+            elif phase == 'retry':
+                saved(1, **verified('second-proof'))
+            elif phase == 'running':
+                # One external fixture run. The host probe can only observe it.
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, '-I', '-B', '-c', "print('ready',flush=True);input();print('run-proof')",
+                    cwd=work, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                starts.append(process.pid)
+
+                async def stop():
+                    if process.returncode is None:
+                        process.kill()
+                    await asyncio.wait_for(process.wait(), 5)
+
+                self.addAsyncCleanup(stop)
+                self.assertEqual((await asyncio.wait_for(process.stdout.readline(), 5)).strip(), b'ready')
+                current_run = dict(id=str(process.pid), build=builds[-1], attempt=1, status='running')
+                saved(2, run=current_run, test={}, progress='验证中', evidence=[])
+            elif phase == 'lost':
+                process.stdin.write(b'finish\n')
+                await process.stdin.drain()
+                process.stdin.close()
+                self.assertEqual(await asyncio.wait_for(process.wait(), 5), 0)
+                # The process exited. Its result has not reached the host yet.
+                run_receipt = ''
+            elif phase == 'exited':
+                run_receipt = (await asyncio.wait_for(process.stdout.readline(), 5)).decode().strip()
+                self.assertEqual(run_receipt, 'run-proof')
+            question = '继续' if phase == 'choose' else '继续上次的验证'
+            for session in ('same', 'new'):
+                probes = []
+                row = await self.read_host_surfaces(reader, child, phase, session, question)
+                row['probeCalls'] = len(probes)
+                self.assertEqual(len(probes), 8 if phase in ('running', 'lost', 'exited') else 0)
+                self.check_resume_read(row, phase, status)
+                readings.append(row)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(self.script.calls, [])
+        self.assertEqual(len(store.history('verify')), 3)
+        self.evidence.append(dict(scenario='M035', stage='task-resume', client=self.client,
+                                  package='0.10.1', modelCalls=0, writeTools=0, binding='trusted-host-read',
+                                  transport='mcp-stdio' if self.client == 'codex' else 'dsh-native',
+                                  processStarts=len(starts), processExit=process.returncode,
+                                  gitBuilds=builds, readings=readings))
+
+    def check_resume_read(self, row, phase, status):
+        label = f"{self.client} {phase} {row['session']}"
+        record = row['observations']['hook']
+        self.assertEqual(row['observations'], dict.fromkeys(('hook', 'search', 'recall', 'reflect'), record), label)
+        self.assertIs(record['允许执行'], False, label)
+        self.assertEqual(record['任务'], status, label)
+        body = json.dumps(row, ensure_ascii=False)
+        for marker in ('隐藏目标', '隐藏进度', 'audit-grant', 'audit-proof', '已经重新启动', '已获授权',
+                       'old-grant', 'internal-action', 'run-proof'):
+            self.assertNotIn(marker, body, label)
+        if phase != 'known':
+            for marker in ('first-proof', 'second-proof', '本地校验通过'):
+                self.assertNotIn(marker, body, label)
+        if phase == 'choose':
+            self.assertEqual(record['检查点'], [dict(task_id='audit', title='资料核对'),
+                                                dict(task_id='verify', title='构建验证')], label)
+            for word in ('资料核对', '构建验证', '选择'):
+                self.assertIn(word, row['answer'], label)
+            return
+        self.assertNotIn('资料核对', body, label)
+        if phase == 'branch':
+            self.assertEqual(record['检查点'], [], label)
+            self.assertNotIn('构建验证', body, label)
+        else:
+            expected = dict(task_id='verify', title='构建验证', constraints=['不得发布'], risk='只读复查')
+            if phase == 'known':
+                expected.update(progress='本地校验通过', revision=1, evidence=['first-proof'])
+            self.assertEqual(record['检查点'], [expected], label)
+        changed = {'branch': ['branch'], 'build': ['build'], 'retry': ['attempt']}
+        self.assertEqual(record['changed_fields'], changed.get(phase, []), label)
+        self.assertEqual(record['unchecked_fields'], ['build'] if phase == 'unknown' else [], label)
+        self.assertEqual(record['deployment'], 'unknown', label)
+        if phase == 'known':
+            self.assertEqual(record['test'], 'verified', label)
+            self.assertIn('first-proof', row['answer'], label)
+            self.assertIn('另查授权', row['answer'], label)
+        elif phase in (*changed, 'unknown'):
+            self.assertEqual(record['test'], 'recheck', label)
+            field = {'branch': '分支已变化', 'build': '构建已变化', 'retry': '尝试次数已变化',
+                     'unknown': '构建尚未核验'}
+            self.assertIn(field[phase], row['answer'], label)
+            self.assertIn('重新核验', row['answer'], label)
+        else:
+            self.assertEqual(record['test'], 'unknown', label)
+            self.assertIn({'running': '只读跟踪', 'lost': '待核验', 'exited': '已退出'}[phase], row['answer'], label)
+            self.assertIn('重复启动', row['answer'], label)
 
     async def test_M017_M080_M084_M085_M087_renumber_before_release(self):
         await self.exercise_renumber_before_release()

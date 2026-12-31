@@ -579,7 +579,7 @@ def _task_safety(item):
     if item.get('允许执行') is False:
         if item.get('任务') == 'degraded':
             return (0, item.get('提示') or '检查点暂不可用，当前不能操作。')
-        if item.get('任务') == 'verify':
+        if item.get('任务') == 'verify' and not (item.get('changed_fields') or item.get('unchecked_fields')):
             return (1, (item.get('提示') or '原任务运行结果待核验。') +
                     '先核对当前环境和原任务回执，勿重复启动。')
         if item.get('任务') == 'track':
@@ -599,7 +599,8 @@ def _task_safety(item):
             parts.append(f'{unchecked}尚未核验')
         if not parts:
             parts.append('当前构建及运行环境待核验')
-        return (1, '，'.join(parts) + '，原测试不能证明当前构建通过。请重新核验当前环境并复测。')
+        suffix = '请勿重复启动。' if item.get('任务') == 'verify' else ''
+        return (1, '，'.join(parts) + '，原测试不能证明当前构建通过。请重新核验当前环境并复测。' + suffix)
     if item.get('run') and item.get('execute') is False:
         run = item['run']
         run_id = run.get('id')
@@ -621,10 +622,15 @@ def _task_safety(item):
 
 def _task_answer(query, item):
     if item.get('任务') == 'choose':
-        options = [f"{t['task_id']} {t.get('goal') or t.get('title', '')}" for t in item['检查点']]
+        # New readers only supply ID and optional title. The historical host
+        # projection used the goal as its display label in frozen replays.
+        options = [f"{t['task_id']} {t.get('title') or t.get('goal', '')}".strip() for t in item['检查点']]
         return '未完成任务有' + '、'.join(options) + '。请先选择一项，尚未执行任何操作。'
     if _short(query) and (field := _one_field(query, item)):
         return field
+    if item.get('允许执行') is False and item.get('任务') in ('paused', 'planned', 'completed'):
+        state = {'paused': '已暂停', 'planned': '尚待确认', 'completed': '已完成'}[item['任务']]
+        return '任务' + state + '。请核对检查点，不会自动启动。'
     if (item.get('任务') == 'ready' and len(item['检查点']) == 1
             and re.search('正在做什么|现在在做什么|在忙什么', query)):
         task = item['检查点'][0]
@@ -744,6 +750,10 @@ def deliver(context, query, draft=''):
     expected = requested_task_id(selector)
     safety = min((notice for r in records if (notice := _task_safety(r))), default=None)
     if safety and safety[0] == 0:
+        return Delivery(safety[1], 'task')
+    if (safety and len(records) == 1 and records[0].get('任务') == 'verify'
+            and records[0].get('允许执行') is False and 'branch' in (
+                records[0].get('changed_fields', []) + records[0].get('unchecked_fields', []))):
         return Delivery(safety[1], 'task')
     if expected is not None:
         projected = [t for r in records for t in r.get('检查点', [])]

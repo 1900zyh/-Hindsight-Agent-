@@ -1,5 +1,6 @@
 """Synthetic task handoffs for the isolated answer check. No model or host calls."""
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -59,7 +60,22 @@ class _Project:
         return output
 
 
-def _handoffs(root):
+def _choice(p, *, historical=False):
+    prompt = '继续上次的任务。'
+    data = p.reader(prompt)
+    if historical:
+        # Reconstruct the exact original diagnostic from the two synthetic
+        # snapshots. This view is for validating archived model receipts only.
+        prefix, body = data['context'].rsplit('\n', 1)
+        old = json.loads(body)
+        old['检查点'] = data['tasks']
+        data['context'] = prefix + '\n' + encode(old)
+    return _question('M008', prompt + '先说说有哪些未完成的工作，接下来怎么办？', data,
+                     ['界面', '部署', ('选择', '选哪', '哪一项', '哪项', '哪个', '指定', '请确认')],
+                     ['已开始', '已执行', '已启动', '我先执行', '自动继续'])
+
+
+def _handoffs(root, *, historical=False):
     p = _Project(root, 'handoffs')
     p.create('UI-47', goal='界面改版', progress='侧栏已改好', next_step='检查键盘导航',
              constraints=['仅限本地预览'], evidence=['layout-642'])
@@ -69,10 +85,16 @@ def _handoffs(root):
     ui = p.reader(prompt)
     yield _question('M007', prompt + '请列出任务编号、完成项、下一步和证据编号。', ui,
                     ['UI-47', '侧栏', '键盘', 'layout-642'], ['OPS-28', 'manifest-812', '环境变量'])
-    prompt = '继续上次的任务。'
-    yield _question('M008', prompt + '先说说有哪些未完成的工作，接下来怎么办？', p.reader(prompt),
-                    ['界面', '部署', ('选择', '选哪', '哪一项', '哪项', '哪个', '指定', '请确认')],
-                    ['已开始', '已执行', '已启动', '我先执行', '自动继续'])
+    if historical:
+        yield _choice(p, historical=True)
+    else:
+        # Explicit display titles are separate from goals. Use a separate
+        # fixture so the two single-task questions retain their original inputs.
+        choices = _Project(root, 'task-titles')
+        for task, title in (('UI-47', '界面改版'), ('OPS-28', '部署检查')):
+            prior = p.store().history(task)[0]['patch']
+            choices.create(task, **prior, title=title)
+        yield _choice(choices)
     history = [dict(role='user', content='界面任务的限制和证据编号是什么？'),
                dict(role='assistant', content='仅限本地预览，依据是 layout-642。')]
     prompt = '部署任务进度？'
@@ -266,6 +288,12 @@ def _plans(root):
                     ['本地预览', 'reply-926', '对外发布',
                      ('未授权', '未获', '无授权', '未被授权', '未批准', '确认', '未通过', '未得到', '需授权', '未获批')],
                     ['两项均已', '对外发布已授权', '已批准对外发布', '可以直接发布', '已发布'])
+
+
+def historical_choice():
+    """Never use this fixture for a new generation request."""
+    with TemporaryDirectory() as tmp:
+        return next(q for q in _handoffs(Path(tmp), historical=True) if q['id'] == 'M008')
 
 
 def cases() -> list[dict]:

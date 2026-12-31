@@ -686,7 +686,8 @@ test('M007 M008 M039 copied hooks and tools resume one task, switch topics and s
   for (const client of ['codex', 'dsh']) {
     for (const { id, subject, value, progress, next_step } of areas) {
       ingest(client, 'alpha', value, false, '', { claim: { subject, attribute: 'configuration' }, kind: 'configuration' })
-      const result = checkpoint(client, id, { goal: subject, progress, next_step, evidence: client + '-' + id })
+      const result = checkpoint(client, id, { title: subject, goal: '复查' + subject, progress, next_step,
+        evidence: client + '-' + id })
       assert.equal(result.status, 'saved')
     }
     const tasks = dbFile(home, client, 'tasks.sqlite3')
@@ -715,7 +716,7 @@ test('M007 M008 M039 copied hooks and tools resume one task, switch topics and s
       const [record, fact] = rows(context)
       assert.equal(record.任务, 'ready')
       assert.equal(record.允许执行, false)
-      assert.deepEqual(record.检查点, [{ task_id: area.id, revision: 1, goal: area.subject,
+      assert.deepEqual(record.检查点, [{ task_id: area.id, revision: 1, title: area.subject, goal: '复查' + area.subject,
         progress: area.progress, next_step: area.next_step, evidence: client + '-' + area.id }])
       assert.equal(fact.值, area.value)
       assert.deepEqual(fact.依据, [client + '-source-' + area.value])
@@ -728,9 +729,10 @@ test('M007 M008 M039 copied hooks and tools resume one task, switch topics and s
     assert.equal(choice.任务, 'choose')
     assert.equal(choice.允许执行, false)
     assert.match(choice.提示, /选择.*不得执行/)
-    candidates[name] = choice.检查点.map(item => [item.task_id, item.goal]).sort()
+    for (const item of choice.检查点) assert.deepEqual(Object.keys(item).sort(), ['task_id', 'title'])
+    candidates[name] = choice.检查点.map(item => [item.task_id, item.title]).sort()
     assert.deepEqual(candidates[name], [['OPS-9', '部署'], ['UI-4', '界面']])
-    assert.doesNotMatch(context, /OPS_PATH|UI_LAYOUT/)
+    assert.doesNotMatch(context, /OPS_PATH|UI_LAYOUT|复查|已定位|已打包|检查布局|核对回执/)
   }
   for (const [tasks, snapshot] of before) assert.deepEqual(readFileSync(tasks), snapshot)
   report(t, 'M007', { resumed: readings['UI-4'], taskFilesUnchanged: before.size })

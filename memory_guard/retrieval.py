@@ -74,7 +74,8 @@ class _RankedSources:
 class RecallGate:
     """One authorized bank. No write, automatic retry or fallback to another client."""
 
-    def __init__(self, ledger: Ledger, sources: HindsightSources, manifest, *, branch='', reviewed_diagnostics=None):
+    def __init__(self, ledger: Ledger, sources: HindsightSources, manifest, *, branch='', reviewed_diagnostics=None,
+                 include_tasks=True):
         """Bind optional host-reviewed observational excerpts to immutable source IDs.
 
         These must come from the trusted host's independent review, never a
@@ -83,6 +84,7 @@ class RecallGate:
         if ledger.scope != sources.scope:
             raise ValueError('resolver scope mismatch')
         self.ledger, self.sources, self.branch = ledger, sources, branch
+        self._include_tasks = include_tasks
         self.specs = {}
         self.known_units = set()
         self.documents = {}
@@ -193,7 +195,8 @@ class RecallGate:
             raise RuntimeError('revision changed during recall')
         output = await read_verified(self.ledger, ranked, ranked.select(candidates.values(), amendments), query,
                                      branch=self.branch, budget=budget, _related=related,
-                                     _reviewed_diagnostics=self._diagnostics, _experience_hit=experience_hit)
+                                     _reviewed_diagnostics=self._diagnostics, _experience_hit=experience_hit,
+                                     _include_tasks=self._include_tasks)
         if initial != output['checked_from']:
             raise RuntimeError('revision changed during recall')
         output['raw_top5_ids'] = raw_top5
@@ -233,7 +236,8 @@ class RecallGate:
             status = 'timeout' if isinstance(exc, TimeoutError) else 'unavailable'
             warning = '检索超时，当前状态待核验。' if status == 'timeout' else '检索未完成，当前状态待核验。'
             remaining = budget - len(warning.encode()) - 1
-            output = read(self.ledger, query, branch=self.branch, budget=max(0, remaining))
+            output = read(self.ledger, query, branch=self.branch, budget=max(0, remaining),
+                          _include_tasks=self._include_tasks)
             output['context'] = (warning + '\n' + output['context']).strip() if remaining >= 0 else ''
             output.update(lineage={}, rejected=[], source_failures={}, amendments=[], raw_top5_ids=[],
                           dedup_source_ids=[], source_lineage={})

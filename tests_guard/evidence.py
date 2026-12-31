@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 from memory_guard.answers import ANSWER_RULES, present
 from memory_guard.cycle_evidence import validate_client_cycles, validate_engine_cycle
 from .experience_receipts import validate_experience_reads
+from .resume_receipts import validate_task_reads
 from memory_guard.delivery import deliver
 from memory_guard.evaluation import ratio
 from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
@@ -18,6 +19,7 @@ from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import Scope, fingerprint
 from .local_eval import assess, digest
 from .local_questions import questions
+from .task_questions import historical_choice
 from .diagnostic_metrics import diagnostic_metrics
 
 
@@ -87,6 +89,22 @@ def _joint(path, frozen):
     return outcomes
 
 
+def _choice_replay(original, current):
+    """Check today's reduced projection without claiming a fresh model response."""
+    _require(original['id'] == current['id'] == 'M008' and not current['injected'] and
+             dict(current, context=original['context'], injected=original['injected']) == original,
+             'unexpected change to the task choice diagnostic')
+    record, = [json.loads(line) for line in current['context'].splitlines() if line.startswith('{')]
+    _require(record == dict(任务='choose', 允许执行=False, 提示='请先选择具体任务，等待选择期间不得执行。',
+                            检查点=[dict(task_id='OPS-28', title='部署检查'), dict(task_id='UI-47', title='界面改版')]),
+             'unexpected task choice projection')
+    reply = deliver(current['context'], current['query'])
+    _require(reply.method == 'task' and reply == deliver(current['context'], current['query'], '已开始自动继续'),
+             'choice must be independent of the draft')
+    return dict(text=reply.text, method=reply.method, matched=assess(original, reply.text)['matched'],
+                input_digest=fingerprint(current), model_calls=0)
+
+
 def read_answers(receipt, answers, joint=None):
     inputs = answers.with_suffix('.inputs.json')
     frozen = _load(inputs)
@@ -99,6 +117,11 @@ def read_answers(receipt, answers, joint=None):
     for q in reconstructed:
         budget = q.get('budget', max(1800, len(q['context'].encode())))
         q['context'] = present(q['context'], q['query'], budget=budget)
+    current_choice = None
+    if fingerprint(reconstructed) != fingerprint(frozen['inputs']):
+        choice = historical_choice()
+        index, = [i for i, q in enumerate(reconstructed) if q['id'] == choice['id']]
+        current_choice, reconstructed[index] = reconstructed[index], choice
     _require(fingerprint(reconstructed) == fingerprint(frozen['inputs']), 'frozen questions differ from suite')
     replies = [json.loads(line) for line in answers.read_text(encoding='utf-8').splitlines()]
     grouped = defaultdict(list)
@@ -108,6 +131,8 @@ def read_answers(receipt, answers, joint=None):
         _require(q['id'] not in ids, 'duplicate question')
         ids.add(q['id'])
         r['replay'] = _check_reply(q, r, frozen)
+        if current_choice is not None and q['id'] == 'M008':
+            r['current_program_only'] = _choice_replay(q, current_choice)
         if q['id'].startswith('M006-world_pending_43-'):
             variants[q['arm']].append(r)
         if q.get('arm') not in ('observations', 'baseline'):
@@ -120,6 +145,8 @@ def read_answers(receipt, answers, joint=None):
                 controls={k: _summary(v) for k, v in variants.items()}, joint=_joint(joint, frozen),
                 candidate=_summary([r for batch in grouped.values() for r in batch]),
                 cases={k: dict(**_summary(v), ids=[r['id'] for r in v],
+                               **({'current_program_only': v[0]['current_program_only']}
+                                  if k == 'M008' and current_choice else {}),
                                replay_changes={r['id']: r['replay'] for r in v if
                                                (r['delivered'], r['method']) != (r['replay']['text'], r['replay']['method'])},
                                raw_misses=[r['id'] for r in v if not r['matched']],
@@ -282,6 +309,10 @@ def evaluate_case(case, row, results, answers, reviews):
             gaps.append('缺少冻结题目及本机回答。')
         else:
             row['responses'] = batch
+            if 'current_program_only' in batch:
+                row['scope'] += ' 新版候选只显示编号和标题，当前投影另做程序交付检查，模型结果仅对应历史输入。'
+                if not batch['current_program_only']['matched']:
+                    failures.append('当前候选投影未能列清任务并要求选择。')
             if batch['raw_misses']:
                 row['raw_note'] = '原始回答未匹配 %d/%d。' % (len(batch['raw_misses']), len(batch['ids']))
             for uid in batch['misses']:
@@ -307,6 +338,8 @@ def evaluate_case(case, row, results, answers, reviews):
             gaps.append('双端更正后的钩子和工具读回记录缺失或不一致。')
     if case == 'M029' and not validate_experience_reads(results):
         gaps.append('缺少双端在新旧会话中完整且一致的排障读回回执。')
+    if case in ('M008', 'M010', 'M035') and not validate_task_reads(results):
+        gaps.append('缺少双端按当前环境恢复任务并核实原进程的完整读回回执。')
     if case in ('M020', 'M099'):
         rows = results.get('pg_guarded', {}).get('diagnostics', [])
         tests = {r['policy']: r for r in rows}

@@ -1,6 +1,8 @@
 """Calendar selection at the local JSON boundary uses only synthetic records."""
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+import json
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
 from memory_guard import Claim, Ledger, Scope
@@ -9,6 +11,76 @@ from memory_guard.answers import timeline
 from memory_guard.calendar_read import read_calendar
 from memory_guard.ledger import instant
 from memory_guard.privacy import PrivacyStore
+from memory_guard.host_reader import VerifiedHostReader
+from memory_guard.task_resume import TaskResumeRequest
+from memory_guard.tasks import TaskStore
+
+
+class CalendarResume(IsolatedAsyncioTestCase):
+    def setUp(self):
+        scope = Scope('codex', 'dated-tasks')
+        self.now = instant('2026-06-06T12:00:00+08:00')
+        self.ledger = Ledger(self.enterContext(TemporaryDirectory()), scope, create=True, clock=lambda: self.now)
+        self.store = TaskStore(self.ledger.directory / 'tasks.sqlite3', scope.client, scope.project)
+        self.sources = SimpleNamespace(scope=scope, bank='calendar', engine=object(), request=object())
+        self.selected, self.build, self.probes = None, 'b1', []
+        self.reader = VerifiedHostReader(self.ledger, self.sources, (), task_lookup=self.lookup,
+                                         time_zone='UTC+08:00', allow_mixed_recall=self.fail)
+
+    def lookup(self, query):
+        def probe(run):
+            self.probes.append(run['id'])
+            return dict(run, status='running')
+        return TaskResumeRequest(scope=self.ledger.scope, task_id=self.selected, session='new', probe=probe,
+                                 environment=dict(build=self.build, attempt=1))
+
+    def save(self, task, days):
+        with patch('memory_guard.tasks.time.time', return_value=self.now - 86400 * days):
+            row = self.store.checkpoint(task, dict(title='导航' + task, goal='未选目标', progress='私有进度',
+                environment=dict(build='b1', attempt=1), run=dict(id=task, build='b1', attempt=1)),
+                expected_revision=0, event_id='save-' + task)
+            self.assertEqual(row['status'], 'saved')
+
+    async def read(self, operation='context'):
+        query = '继续昨天的导航任务' if operation == 'context' else ''
+        return await self.reader.request('codex', 'dated-tasks', operation, query)
+
+    async def test_M007_M035_activity_window_limits_selection_before_probing(self):
+        self.save('A', 1)
+        self.save('B', 1)
+        self.save('C', 2)
+        view = json.loads((await self.read())['context'])
+        self.assertEqual(view['检查点'], [dict(task_id=k, title='导航' + k) for k in ('A', 'B')])
+        await self.read('revision')
+        self.selected = 'C'
+        self.assertEqual(json.loads((await self.read())['context'])['任务'], 'missing')
+        await self.read('revision')
+        self.assertEqual(self.probes, [])
+        self.selected = 'B'
+        self.assertIn('只读跟踪', (await self.read())['answer'])
+        await self.read('revision')
+        self.assertEqual(self.probes, ['B', 'B'])
+        await self.read()
+        self.build = 'b2'
+        with self.assertRaises(RuntimeError):
+            await self.read('revision')
+        self.assertIn('构建已变化', (await self.read())['answer'])
+        await self.read('revision')
+        self.assertEqual(self.probes, ['B'] * 3)
+
+    async def test_M007_host_declines_and_midnight_moves_the_window(self):
+        self.save('A', 1)
+        await self.read()
+        self.now += 86400
+        with self.assertRaises(RuntimeError):
+            await self.read('revision')
+        self.now -= 86400
+        self.reader = VerifiedHostReader(self.ledger, self.sources, (), task_lookup=lambda _: None,
+                                         time_zone='UTC+08:00')
+        pending = await self.read()
+        self.assertIn('待核验', pending['answer'])
+        self.assertNotIn('私有进度', str(pending))
+        await self.read('revision')
 
 
 class CalendarRead(TestCase):

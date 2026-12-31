@@ -250,14 +250,18 @@ class TaskFlowTests(unittest.TestCase):
 
     def test_M007_M008_M039_switching_topics_reloads_task_context(self):
         ledger = Ledger(self.home, self.scope, create=True)
-        self.create(goal='界面验证', evidence=['layout-check'], constraints=['仅预览'])
-        self.store().checkpoint('release', dict(goal='部署检查', evidence=['deploy-check'], constraints=['禁止发布']),
+        self.create(title='界面验证', goal='核对缩放', evidence=['layout-check'], constraints=['仅预览'])
+        self.store().checkpoint('release', dict(title='部署检查', goal='检查产物', evidence=['deploy-check'],
+                                                constraints=['禁止发布']),
                                 expected_revision=0, event_id='second-task')
         choices = read(ledger, '正在做什么')['context']
         for token in ('choose', '界面验证', '部署检查', '"允许执行":false'):
             self.assertIn(token, choices)
-        for query, expected, excluded in [('继续界面任务', ('layout-check', '仅预览'), ('deploy-check', '禁止发布')),
-                                          ('部署进度', ('deploy-check', '禁止发布'), ('layout-check', '仅预览'))]:
+        layout = ('核对缩放', 'layout-check', '仅预览')
+        release = ('检查产物', 'deploy-check', '禁止发布')
+        for token in layout + release:
+            self.assertNotIn(token, choices)
+        for query, expected, excluded in [('继续界面任务', layout, release), ('部署进度', release, layout)]:
             result = read(ledger, query)['context']
             for token in expected:
                 self.assertIn(token, result)

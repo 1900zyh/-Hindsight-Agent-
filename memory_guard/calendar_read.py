@@ -65,7 +65,7 @@ def _claim(db, text, original, branch):
     return None
 
 
-def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800):
+def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task_lookup=None):
     """Return None only for nonhistorical queries. Never load a remote source."""
     if not isinstance(query, str) or not isinstance(branch, str) or type(budget) is not int or budget < 0:
         raise ValueError('invalid calendar request')
@@ -111,13 +111,20 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800):
         if (clock or not task or task[1] not in query or task[1] == '的'
                 or re.search('当时|已知|昨天|曾经|历史|当日|那天', task[1])):
             return pending('请指定要接续的任务及其活动日期。')
+        if task_lookup is not None:
+            from .task_resume import read_task
+            snapshot = read_task(ledger, branch, task_lookup, query, selector=task[1],
+                                 window=(at, at + 86400), budget=budget)
+            if snapshot is None:
+                return pending('未能核验原任务及其当前环境。')
+            return finish(snapshot)
         from .tasks import TaskStore
         store = TaskStore(ledger.directory / 'tasks.sqlite3', ledger.scope.client, ledger.scope.project)
         result = store.resume(task[1], environment={'branch': branch}, activity_window=(at, at + 86400))
         if result['status'] == 'degraded':
             return pending('任务记录暂不可用，请先核实原任务，勿重复启动。')
         if result['status'] == 'choose':
-            choices = [{k: t[k] for k in ('task_id', 'title', 'goal') if k in t} for t in result['candidates']]
+            choices = [{k: t[k] for k in ('task_id', 'title') if k in t} for t in result['candidates']]
             note = '当天有多项匹配任务，请先选择具体任务。'
         elif result['task']:
             choices = [{k: v for k, v in result['summary'].items() if k != 'branch'}]
