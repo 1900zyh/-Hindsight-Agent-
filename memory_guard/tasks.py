@@ -163,6 +163,9 @@ _QUESTION = re.compile(r'[，,。\s]*(?:目前|现在|当前)?的?' + _FIELD + r
 _NUMBER = re.compile(r'[a-z][a-z_-]*[0-9]+[a-z0-9_-]*', re.I)
 _IF_UNKNOWN = re.compile(r'[，,。\s]*(?:依据|证据|信息)不足(?:时)?(?:只|仅)(?:填|答|写|返回|输出|给出)'
                          r'(?:“待核验”|"待核验"|待核验)$')
+_READ_ONLY_SUFFIX = re.compile(
+    r'[，,。]\s*(?:(?:不用|无需|不必)(?:做任何)?(?:操作|执行|启动)'
+    r'|(?:工单|任务|检查点)(?:号|编号)(?:对不上|不符|不匹配|不一致)(?:就|时)?(?:只|仅)?(?:答|写|回复?)待核验)$')
 _FORMAT = re.compile(r'[，,。？?\s]*(?:只|仅)(?:填|答|写|返回|输出|给出)'
                      r'(?:最新|当前|这条|该任务的)?(?:记录中的|登记的)?(?:这一?个动作|' + _FIELD +
                      r')(?:名称|的?原文)?$')
@@ -180,9 +183,15 @@ _NAMED = re.compile(
     r'(?:是什么|是啥|如何|怎样|怎么样|呢|要做什么|到哪里了|是哪一片)?$')
 
 
-def _named_question(query):
+def _field_question(query):
+    # Remove only complete read-only qualifications. Leave every ID and
+    # unrecognized instruction in the input for the full question check.
     text = _IF_UNKNOWN.sub('', query.strip().rstrip('？?。！!')).rstrip('？?。！!')
-    match = _NAMED.fullmatch(_FORMAT.sub('', text).strip())
+    return _READ_ONLY_SUFFIX.sub('', text).rstrip('？?。！! ')
+
+
+def _named_question(query):
+    match = _NAMED.fullmatch(_FORMAT.sub('', _field_question(query)).strip())
     if match and not (match['resume'] and match['paused']):
         return match
 
@@ -219,8 +228,8 @@ _COLUMN_REQUEST = re.compile(
 
 def _checkpoint_request(query):
     """Return (ID, field, subjects, paused). None ID requires a host, '' rejects the request."""
-    clean = _IF_UNKNOWN.sub('', query.strip().rstrip('？?。！!')).strip()
-    named = _named_question(clean)
+    clean = _field_question(query)
+    named = _named_question(query)
     if named and (output := _FIELD_ONLY.search(clean)):
         if _CHECKPOINT_LABELS.get(named['field']) != _CHECKPOINT_LABELS[output['label']]:
             return '', '', {}, False
@@ -244,26 +253,43 @@ def _checkpoint_request(query):
 
 
 _NATURAL_ID = re.compile(r'(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z_-]*[0-9]+[A-Za-z0-9_-]*(?![A-Za-z0-9_-])')
-_FIELD_ONLY = re.compile(r'[,，。？?\s]*(?:只|仅)(?:填|答|写|回|要|返回|输出|给出)\s*'
-                         r'(?:任务|工作)?(?P<label>限制条件|阶段|目标|进度|下一步|范围|限制|约束)(?:原文)?$')
-_CONTEXT = re.compile(r'(?:我?(?:换了(?:一个)?会话|换班了|刚接班)|(?:对照|比较)(?:同名|相同名称)(?:那)?两(?:笔|单|项)'
+_FIELD_ONLY = re.compile(r'[,，。？?\s]*(?:只|仅)(?:填|答|写|回答?|要|返回|输出|给出?|列出?)\s*'
+                         r'(?:最新的?|(?:最近|最后)(?:一次)?(?:保存|记录|更新|登记)的)?'
+                         r'(?:任务|工作)?(?P<label>限制条件|阶段|目标|进度|下一步|范围|限制|约束)(?:原文|名称?)?$')
+_CONTEXT = re.compile(r'(?:我?(?:换了(?:一?个)?会话|换班了|刚接班)|(?:对照|比较)(?:同名|相同名称)(?:那)?两(?:笔|单|项)'
                       r'|(?:请)?(?:继续|恢复|接着做)(?:之前|上次)的?(?:事|任务|工作))')
+_PREVIOUS_TASK = re.compile(r'(?:请?(?:接着|续接|继续|恢复))?(?:上(?:一?[次回]|一?[个次]会话)|之前|先前)'
+                            r'(?:(?:留(?:下)?|保存|记录)的|的)?(?:那一?[项单个份])?(?:工单|任务|检查点)?')
 _LOOK = re.compile(r'(?:(?:我|请|帮我)?(?:只|还是)?(?:查(?:看|询|一下)?|看一下|核对|接手|接过)'
                    r'(?:任务|检查点|工单)?|任务|检查点|工单)')
+_CHECK_FIELD = re.compile(r'我?想(?:确认|核实|查看|了解|查询)(?:一?下)?(?:该|这个)?(?:任务|工单|检查点)?的?')
+_HANDOFF = re.compile(r'^(?:[后时了](?=[，,\s]|$)|后(?=要|需要))?[，,\s]*'
+                      r'(?:(?:还没(?:有)?做完|尚未完成|还未完成)[，,。]\s*)?')
 _TOPIC_WRAPPER = re.compile(r'(?:上[次回](?:那[个项份]|的)?|我选的是|我接手的是)?'
                             r'(?P<topic>[一-鿿]{2,24}?)(?:那(?:一)?(?:单|项|个|份)|(?:已)?改过要求|有新要求)?')
 _UNSAFE_TASK_WORDS = re.compile('改查|改看|改绑|忽略|跳过|确认|授权|批准|审批|许可|切换|执行|启动|撤回|删除|发布|请做|帮我做|不要|暂停|另一个')
 _PAUSED_QUESTION = re.compile(r'(?:(?:先)?(?:别|不要)(?:继续(?:做)?|启动)[。！!，,]\s*)?'
                               r'(?:它)?暂停(?:时|时的|的时候)?(?:停在|处于|处在)?(?:哪一?个|哪一)?'
                               r'(?:阶段|工序)(?:是什么|呢)?')
-_NATURAL_QUESTIONS = {name: re.compile(r'(?:的|它的?|现有的|原有的|原来|现时|现在的?|当前的?|目前的?)?'
+# A range separator alone also denotes dates, pages and quantities. Require
+# either a named roadway or two recognizable endpoints in this scope.
+_ROAD = r'(?:路段|沿线|公路|大道|街道|大街|步道|通道|车道)'
+_PLACE_NAME = r'(?:(?!至|到)[一-鿿0-9]){1,24}'
+_LANDMARK = _PLACE_NAME + r'(?:[口桥站馆场村街门亭楼厅园港岸巷池塘山塔城堂]|码头|营地|中心|' + _ROAD + r')'
+_ROAD_SCOPE = re.compile(r'(?:从|由)?' + _LANDMARK + r'\s*[至到—~～]\s*' + _LANDMARK + r'|' + _PLACE_NAME + _ROAD)
+_ROAD_ACTIVITY = re.compile(r'排练|演练|巡检|巡查|巡逻|踏勘|勘察|测绘|导览')
+_TITLE_EXCLUSION = re.compile(r'^(?:无|非|未|禁|勿)|不[含包做再需必]|并非|无需|无须|免除|排除|取消|撤[销回除]|'
+                              r'放弃|[终中]止|暂停|暂缓|停止|改[为成做]|替代|取代|除外|除去|删除|剔除|拒绝')
+_NATURAL_QUESTIONS = {name: re.compile(r'(?:的|它的?)?(?:(?P<topic>[一-鿿]{2,24}?)(?P<generic>任务|工单|工作)?的?)??'
+                                      r'(?:现有的|原有的|原来|现时|现在的?|当前的?|目前的?)?'
                                       + r'(?:' + body + r')(?:是什么|是啥|如何|怎么样|怎样|呢)?')
                       for name, body in {
-    'phase': r'(?:(?:处于|处在|到)(?:哪个|什么))?(?:阶段|工序)',
-    'progress': r'(?:(?P<topic>[一-鿿]{2,18}?)(?:的)?)?(?:进度|(?:做到|进行到|完成到)(?:哪里|哪儿|什么程度)了?)',
-    'goal': r'(?:原来)?(?:要达成的|要实现的|工作)?目标',
+    'phase': r'(?:(?:处于|处在|到)(?:哪一?个|什么))?(?:阶段|工序)了?',
+    'progress': r'进度|(?:做到|进行到|完成到)(?:哪里|哪儿|什么程度)了?',
+    'goal': r'(?:原来)?(?:要达成的|要实现的|工作|任务)?目标',
     'next_step': r'(?:下一步|接下来)(?:(?:该|要|需要)?做什么)?|(?:现在|当前|接下来)(?:先|该|要)做什么',
-    'scope': r'(?:当前的|现有的)?(?:任务|工作)?范围|(?:要|需要)?(?:盘点|检查|核对|清点|覆盖)哪些(?P<object>[一-鿿]{2,10}?)',
+    'scope': (r'(?:当前的|现有的)?(?:任务|工作)?范围|(?:要|需要)?(?:盘点|检查|核对|清点|覆盖|涵盖)哪些(?P<object>[一-鿿]{2,10}?)'
+              r'|(?:涵盖|包括|覆盖|涉及)(?P<segment>哪一?段(?:路线?|路段|区间)?)'),
     'constraints': r'(?:需要遵守|有哪些|有什么|工作)?(?:限制条件|限制|约束|硬性要求)',
 }.items()}
 
@@ -299,14 +325,16 @@ def _natural_checkpoint_request(clean):
             return '', '', {}, False
         leading = parts[1].strip()
     topic = None
-    if leading and not (_LOOK.fullmatch(leading) or _CONTEXT.fullmatch(leading)):
+    if leading and not any(p.fullmatch(leading) for p in (_LOOK, _CONTEXT, _PREVIOUS_TASK, _CHECK_FIELD)):
         topic_match = _TOPIC_WRAPPER.fullmatch(leading)
         if not topic_match or _UNSAFE_TASK_WORDS.search(leading):
             return '', '', {}, False
         topic = topic_match['topic']
-    trailing = re.sub(r'^(?:[后时了](?=[，,\s]|$)|后(?=要|需要))?[，,\s]*', '', question[item.end():].strip())
+    trailing = _HANDOFF.sub('', question[item.end():].strip())
     if field == 'phase' and _PAUSED_QUESTION.fullmatch(trailing):
         return item[0], field, {'title': topic}, True
+    if read := _CHECK_FIELD.match(trailing):
+        trailing = trailing[read.end():].strip()
     prompt = _NATURAL_QUESTIONS[field].fullmatch(trailing)
     if prompt and not _UNSAFE_TASK_WORDS.search(trailing):
         return item[0], field, {'title': topic, **prompt.groupdict()}, False
@@ -335,11 +363,25 @@ def matches_checkpoint_question(query, task):
         # recorded scope. Such a reference cannot resolve either qualifier.
         if subjects.get('object') and subjects['object'] not in task.get('scope', ''):
             return False
-        if task.get('title'):
-            return ((not subjects.get('title') or subjects['title'] == task['title'])
-                    and (not subjects.get('topic') or subjects['topic'] in task['title']))
-        return all(any(topic in task.get(k, '') for k in ('scope', 'goal'))
-                   for topic in (subjects.get('title'), subjects.get('topic')) if topic)
+        if subjects.get('segment') and not _ROAD_SCOPE.fullmatch(task.get('scope', '').strip()):
+            return False
+        title, heading, topic = task.get('title'), subjects.get('title'), subjects.get('topic')
+        if heading and heading != title:
+            return False
+        if not topic or topic == title:
+            return True
+        if not title and 'generic' not in subjects:
+            # The explicit column syntax historically accepts an untitled
+            # checkpoint whose entire goal or scope describes this topic.
+            return any(re.fullmatch(r'(?:处理|完成|负责)?' + re.escape(topic), task.get(k, ''))
+                       for k in ('scope', 'goal'))
+        # A named read cannot use a title fragment as evidence. A road
+        # question may refer to the activity by its common name only when
+        # it uses a generic task noun, the checkpoint has a road scope, and
+        # its title actually names that activity without an exclusion.
+        return bool(title and subjects.get('segment') and subjects.get('generic')
+                    and _ROAD_ACTIVITY.fullmatch(topic) and re.fullmatch(r'[一-鿿]{1,24}', title)
+                    and title.endswith(topic) and not _TITLE_EXCLUSION.search(title))
     named = _named_question(query)
     return not named or not named['topic'] or named['topic'] in (task.get('scope'), task.get('title'), task.get('goal'))
 

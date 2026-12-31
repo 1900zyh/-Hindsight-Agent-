@@ -140,6 +140,12 @@ class VerifiedHostReader:
         single = len(plan.points) == 1
         method = 'record'
         now = self._ledger.clock()
+
+        def unsupported_property():
+            text = '待核验。原件不足以确认所问属性。'
+            return dict(context=text, answer=text, method='missing', revision=plan.revision,
+                        live_sources=(), injected=[], decision=(query, plan, True))
+
         for claim, when, cutoff in plan.points:
             if _state(self._ledger) != plan.revision:
                 raise RuntimeError('stale decision plan')
@@ -151,6 +157,8 @@ class VerifiedHostReader:
                 local = self._ledger._for_delivery(db, claim, at, known, now, checked={})
             if local['status'] == 'verified' and (not plan.alias_source or plan.alias_source in local['evidence']):
                 item = describe_time(claim, dict(local, until=None), at, known, now, plan.zone)
+                if not plan.accepts(claim, item):
+                    return unsupported_property()
                 lines.append(encode(item))
                 answers.append(point_answer(item, plan.show_clock, query if single else ''))
                 injected.extend(item['依据'])
@@ -170,6 +178,8 @@ class VerifiedHostReader:
                 answer = context
                 if single:
                     method = result['stage']
+            elif plan.field and not plan.accepts(claim, json.loads(context)):
+                return unsupported_property()
             elif plan.alias_source and plan.alias_source not in result['injected']:
                 # A second receipt for the same value cannot attest to a nickname.
                 context = answer = '待核验。别名来源尚未核验。'
@@ -286,7 +296,7 @@ class VerifiedHostReader:
                 if compact.method == 'record':
                     text = compact.text
             if not text or result['method'] in ('model', 'context'):
-                text = '缺少可直接核验的答案，当前结论待核验。'
+                text = '待核验。缺少可直接核验的答案。'
             return await send_verified(self._ledger, pending, [text], self._sources, self._specs,
                                        write_now, recheck=recheck)
         finally:

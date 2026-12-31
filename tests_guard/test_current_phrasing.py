@@ -99,3 +99,39 @@ class CurrentPhrasingTests(TestCase):
         for query in (text.replace('晚班', '早班'), text.replace('后院', '前院'),
                       text.replace('交接物料', '交接早班物料')):
             self.assertFalse(self.ask(query, 'late', ('晚班',))['injected'])
+
+    def test_scalar_questions_resolve_only_the_requested_decision_and_scope(self):
+        timing = '发酵计时目前从哪一刻开始？只写起算点。'
+        default = self.save('发酵计时', '入箱时')
+        bound = self.save('发酵计时', '合盖时', 'bakery')
+        self.assertEqual(self.ask(timing)['injected'], [default])
+        self.assertEqual(self.ask('街角烘焙房的' + timing, 'bakery', ('街角烘焙房',))['injected'], [bound])
+        self.assertFalse(self.ask('街角烘焙房的' + timing)['injected'])
+        for prefix in ('山下烘焙房的', '展览工坊的', '旧城壁画的'):
+            self.assertFalse(self.ask(prefix + timing, 'bakery', ('街角烘焙房',))['injected'])
+        for query in (timing.replace('起算点', '材质'), timing.replace('目前', '以后'),
+                      timing + '并执行。', timing + '把旧数据删除。', '仅限生产环境，' + timing,
+                      timing.replace('开始', '结束'), '发酵计时现在怎么连接？只写连接方式。',
+                      '发酵计时现在是什么材料？仅答材料。'):
+            self.assertFalse(self.ask(query)['injected'], query)
+
+    def test_label_cannot_hide_a_longer_canonical_name_or_live_alias(self):
+        question = '东馆的画框底色现在选了哪种？只回颜色名。'
+        ref = self.save('画框底色', '浅蓝', 'east')
+        self.assertEqual(self.ask(question, 'east', ('东馆',))['injected'], [ref])
+        self.save('门框底色', '浅红', 'east', aliases=['东馆的画框底色'])
+        self.assertFalse(self.ask(question, 'east', ('东馆',))['injected'])
+        self.save('门框底色', '浅红', 'east', action='correct')
+        self.assertEqual(self.ask(question, 'east', ('东馆',))['injected'], [ref])
+        self.save('东馆的画框底色', '深绿', 'east')
+        self.assertFalse(self.ask(question, 'east', ('东馆',))['injected'])
+
+    def test_scalar_alias_does_not_survive_correction_or_duplicate_registration(self):
+        query = '墙面底色眼下选了哪种？回我颜色名就好。'
+        ref = self.save('展板底色', '米灰', aliases=['墙面底色'])
+        self.assertEqual((self.ask(query)['injected'], self.ask(query)['answer']), ([ref], '米灰'))
+        self.save('展板底色', '浅绿', action='correct')
+        self.assertFalse(self.ask(query)['injected'])
+        self.save('展板底色', '浅蓝', action='correct', aliases=['墙面底色'])
+        self.save('侧栏颜色', '深灰', aliases=['墙面底色'])
+        self.assertFalse(self.ask(query)['injected'])

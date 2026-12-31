@@ -575,7 +575,7 @@ def _state(ledger, *, deadlines=None):
 def _short(query):
     if re.search(r'(?:只|仅)(?:填|答|输出|写|返回|给出|回(?:答)?(?:路线|线路|通道|线)名)|only (?:return|output)', query, re.I):
         return True
-    if re.search(r'(?:只|仅)(?:回|要)', query):
+    if re.search(r'(?:只|仅)(?:回|要|给|列)', query):
         from .tasks import checkpoint_column
         column = checkpoint_column(query)
         return bool(column and column[1])

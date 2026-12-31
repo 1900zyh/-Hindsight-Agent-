@@ -12,7 +12,7 @@ import re
 from typing import NamedTuple
 
 from .answers import event_order
-from .decision_intent import compatible_route, parse_request, safe_route
+from .decision_intent import compatible_route, parse_request, safe_route, storage_alias
 from .route_intent import exact_route, matches_route
 from .ledger import Claim
 from .reader import (BUILD_FIELDS, DEPLOYMENT_MISSING, ENVIRONMENT_LABELS, TEST_RECEIPT_MISSING, VERSION_FIELDS,
@@ -284,6 +284,17 @@ def _linked_answer(question, output, facts, request=None):
 
 def _scoped_choice(request, facts):
     parsed = parse_request(request)
+    if parsed and parsed.output == '库位':
+        if (len(facts) != 1 or not isinstance(facts[0].get('匹配别名'), list)
+                or not (names := _decision_names(facts[0]))):
+            return '待核验'
+        row, = facts
+        alias = storage_alias(parsed, names[0], row['值'])
+        if (not alias or row.get('匹配别名') != [alias] or '范围' in row
+                or not isinstance(row['依据'], list) or not all(isinstance(s, str) and s.strip() for s in row['依据'])
+                or not isinstance(row['修订'], str) or not row['修订'].strip()):
+            return '待核验'
+        return row['值']
     if parsed and parsed.parents:
         return _linked_answer(parsed.question, parsed.output, facts, parsed)
     parts = _SHORT_CHOICE.fullmatch(request.strip())
@@ -813,6 +824,9 @@ def deliver(context, query, draft='', *, compact_version=False):
         return Delivery('查询超时，尚未取得完整结果，相关状态待核验。', 'timeout')
     if any('本端项目记忆查询失败' in n for n in notices):
         return Delivery('本端项目记忆查询失败，任务进度待核验。请勿重复启动或改查其他客户端。', 'unavailable')
+    # A host refusal is final even if a model already returned a plausible draft.
+    if not records and (context.strip() == '待核验' or context.strip().startswith('待核验。')):
+        return Delivery('待核验' if _short(query) else context.strip(), 'missing')
     if not facts and (environments := _environment_summary(query)):
         return Delivery(_release_summary(query, [], environments), 'missing')
     if _requested_field(query) and (any('任务信息超出预算' in n for n in notices) or

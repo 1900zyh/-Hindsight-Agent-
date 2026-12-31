@@ -56,7 +56,11 @@ def _probe(run, live, observe, observations):
 def _project(result, live):
     status = result['status']
     row = {'任务': status, '允许执行': False, '检查点': []}
-    if status == 'choose':
+    if status == 'missing' and result.get('reason') == 'task_binding_conflict':
+        # Report the relation between the request and its binding without
+        # exposing either ID, checkpoint existence, or any stored metadata.
+        row['reason'] = 'task_binding_conflict'
+    elif status == 'choose':
         row['检查点'] = [_identity(t) for t in result['candidates']]
         row['提示'] = '请先选择具体任务，等待选择期间不得执行。'
     elif status == 'degraded':
@@ -90,8 +94,10 @@ def _project(result, live):
 def _resume(store, selector, request, live, window, observations):
     selected = request.task_id
     expected = requested_task_id(selector)
-    if expected is not None and (not expected or selected is not None and expected != selected):
-        return {'status': 'missing'}
+    if expected == '':
+        return {'status': 'missing', 'reason': 'invalid_task_selector'}
+    if expected is not None and selected is not None and expected != selected:
+        return {'status': 'missing', 'reason': 'task_binding_conflict'}
     # A host's previous selection cannot override the activity date or topic.
     if selected is not None and window is not None:
         check = store.resume(selector, environment=live, activity_window=window, _timeout=.3)
@@ -140,7 +146,10 @@ def read_task(ledger, branch, lookup, query, *, selector=None, window=None, budg
     observations = []
     store = TaskStore(ledger.directory / 'tasks.sqlite3', request.scope.client, request.scope.project)
     result = _resume(store, selector, request, live, window, observations)
-    if result['status'] == 'degraded' or not store.path.is_file():
+    # An absent task store must not reveal a time receipt for a binding
+    # already ruled out by the question. Do not replace that refusal.
+    if (result.get('reason') not in ('invalid_task_selector', 'task_binding_conflict')
+            and (result['status'] == 'degraded' or not store.path.is_file())):
         message = None if window else notice(ledger, request.task_id or _selector(selector), live['branch'])
         if message:
             result = dict(status='degraded', notice=message)

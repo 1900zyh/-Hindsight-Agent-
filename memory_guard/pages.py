@@ -75,14 +75,19 @@ class Pages:
 
     def draft(self, page, name):
         """Generate verifiable statements. Pending claims are not publishable."""
+        return self.draft_with_facts(page, name)[0]
+
+    def draft_with_facts(self, page, name):
+        """Give the bound validator the same local projection used to render the draft."""
         with self.ledger.connect() as db:
             facts = self._project(db, page)
             if not facts or any(x['status'] != 'verified' for x in facts):
-                return None
-            return Snapshot(**asdict(self.ledger.scope), page=page, name=name,
-                            revision=self.ledger._revision(db), refreshed='',
-                            content='\n'.join(self.statement(x) for x in facts),
-                            references=tuple(sorted({src for x in facts for src in x['evidence']})))
+                return None, ()
+            draft = Snapshot(**asdict(self.ledger.scope), page=page, name=name,
+                             revision=self.ledger._revision(db), refreshed='',
+                             content='\n'.join(self.statement(x) for x in facts),
+                             references=tuple(sorted({src for x in facts for src in x['evidence']})))
+            return draft, facts
 
     def invalidate(self, snapshot, reason, *, sources=()):
         """Quarantine disputed sources even for reads outside the page cache."""
@@ -147,7 +152,7 @@ class Pages:
             elif (any(not sources.intersection(x['evidence']) for x in facts)
                   or sources - {s for x in facts for s in x['evidence']}):
                 reason = 'invalid_reference'
-            elif check_candidate(draft.name, draft.content):
+            elif check_candidate(draft.name, draft.content, facts=facts):
                 reason = 'contradiction'
             elif draft.content.strip() != '\n'.join(self.statement(x) for x in facts):
                 reason = 'unverified_text'
@@ -166,13 +171,16 @@ class Pages:
 
     def current(self, snapshot):
         """A changed page or missing source falls back to the live facts only."""
+        from .validator import check_candidate
+
         if (snapshot.client, snapshot.project) != (self.ledger.scope.client, self.ledger.scope.project):
             raise ValueError('wrong bank')
         with self.ledger.connect() as db:
             facts = self._project(db, snapshot.page)
             row = db.execute('SELECT * FROM pages WHERE page=?', (snapshot.page,)).fetchone()
             valid = bool(row and row['status'] == 'verified' and row['digest'] == fingerprint(asdict(snapshot))
-                         and row['evidence'] == fingerprint(facts))
+                         and row['evidence'] == fingerprint(facts)
+                         and not check_candidate(snapshot.name, snapshot.content, facts=facts))
             return {'verified': valid, 'facts': facts,
                     'context': '\n'.join(self.statement(x) for x in facts if x['status'] == 'verified')}
 

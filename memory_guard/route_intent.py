@@ -81,6 +81,12 @@ def _quoted(question, name, base, field):
             return False
         question = place[2]
     if field in ('路线', '线路'):
+        team = re.fullmatch(_ASK + r'([\w-]{1,24}(?:队|组|协会))(?:说|提到)的' + noun +
+                            r'，?' + _NOW + _SHOULD + r'(?:走|选|用)' + _LINE, question)
+        if team:
+            # A project-local alias alone does not identify who uses it.
+            # Require an explicit group in the same canonical route label.
+            return base in (team[1], team[1] + name, team[1] + '的' + name)
         group = re.fullmatch(_ASK + r'(?:今晚|今天|这次)?' + noun + r'这(队|组|班)([\w-]+?)' +
                              _SHOULD + r'(?:走|选|按)' + _LINE, question)
         if group:

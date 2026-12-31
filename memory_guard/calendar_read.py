@@ -10,7 +10,7 @@ import json
 import re
 
 from .answers import timeline
-from .decision_intent import asks_current, current_subject
+from .decision_intent import asks_current, asks_scalar, current_subject, field_alias, field_request, field_value
 from .history import query_instant
 from .ledger import Claim, encode
 from .reader import _short, _state
@@ -41,9 +41,15 @@ _HISTORY_INTRO = re.compile(
 _SITE_INTRO = re.compile(r'^回看([\u4e00-\u9fff]{1,9}(?:工位|台|室|车间|展区|场地))(?:那边|这边)' + _COMMAS + '+')
 _SITE_SCOPE = re.compile(r'项目|分支|环境|生产|线上|正式|预发布|测试|训练|演示|外部|其他|另一')
 _DEMONSTRATIVE = re.compile(r'^[，,、：:]*(?:这|那)(?:笔|份|张|项|条|次)(?:订单|单据|记录|工单|任务|试验|操作)的')
+_KNOWN_INTRO = re.compile(r'^(?:只|仅)?(?:按|根据|依据)(?:当时|当日)(?:已有|已知|能查到)的?(?:记录|证据|材料|回执)[，,：:]')
+_FIELD_OUTPUT = r'(?:只|仅)(?:说|回|报|写|答|填|给)(?P<output>材质|符号)(?:名称?)?[。？！!?]*$'
+_HISTORY_FIELD = re.compile(r'(?:请问|回看[，,]?)?(?P<subject>[\w-]{2,64}?)'
+                            r'(?:当时|实际|真实)?(?:能确认|能核实|已知)?(?:采用|使用|用|选择|选用)?(?:了|的)?是?'
+                            r'(?:哪一?[个种款]|什么)(?P<field>材质|符号)[？?。，,]+' + _FIELD_OUTPUT)
 _SHORT_DECISION = re.compile(r'(?:只|仅)(?:回|报|给|要|需|抄|写下)(?:确定的|当前的?)?(?:方案名|决定名|名字|名称)'
-                             r'[。？！!?]*$')
-_HISTORY_WORDS = re.compile(r'(?<=方案)叫什么|(?:只|仅)(?:填|回|报|给|要|需)(?:方案名|名字|名称)(?=[。？！!?]*$)|'
+                             r'[。？！!?]*$|' + _FIELD_OUTPUT)
+_HISTORY_WORDS = re.compile(r'(?<=方案)叫什么|(?:只|仅)(?:填|回|报|给|要|需|写|答)(?:方案名称?|名字|名称)(?=[。？！!?]*$)|'
+                            r'哪一?[个套种]办法(?=[？?。]|$)|'
                             r'按(?=哪一?[个套种]方案走)|(?<=方案)走(?=[？?。]|$)')
 # Match the whole question after removing exactly one project-local subject.
 # A substring of another component's name must not select its decision.
@@ -75,10 +81,34 @@ def _historic_subject_text(text, branch, branch_labels):
                     and site[1] in (branch, *branch_labels))
     if has_site:
         text = text[site.end():]
+    elif branch:
+        for label in sorted({branch, *branch_labels}, key=len, reverse=True):
+            if label and (prefix := re.match(re.escape(label) + r'(?:这边|那边)?(?:的|[，,])', text)):
+                text, has_site = text[prefix.end():], True
+                break
     return _DEMONSTRATIVE.sub('', text, count=1), has_site
 
 
+def _historical_field_supported(claim, field, value):
+    """Check the requested property against the selected interval, never today's value."""
+    subject = claim.subject
+    if not field_value(field, value):
+        return False
+    if subject.endswith(field):
+        return True
+    if re.search(r'[0-9]|色|号|规格|长度|尺寸|价格|数量|型号|备用|临时|默认|普通', value):
+        return False
+    if field == '符号':
+        return subject.endswith(('图例', '图标', '标记', '标志', '图形'))
+    # A generic item name cannot attest to a material. Require a decision
+    # naming the same physical item and reject other dimensions of that item.
+    return (field == '材质' and subject[-1] in '绳布纸板带线管网膜纱' and value.endswith(subject[-1])
+            and re.fullmatch(r'[\u4e00-\u9fff]{2,12}', value) is not None
+            and not re.search(r'[红黄蓝绿黑白紫橙灰]|加厚|加长|加宽|加粗', value))
+
+
 def _claim(db, text, original, branch, *, ledger=None, branch_labels=()):
+    full_text = text
     current = ledger is not None
     if current:
         has_site = False
@@ -92,7 +122,7 @@ def _claim(db, text, original, branch, *, ledger=None, branch_labels=()):
                 text = text[shift.end():]
                 has_site = True
                 break
-            if prefix := re.match(re.escape(label) + r'(?:这边的|那边的|的|[，,])', text):
+            if prefix := re.match(re.escape(label) + r'(?:(?:这边|那边)?(?:的|[，,])|(?=现在的|目前的|当前的|现行的))', text):
                 text = text[prefix.end():]
                 has_site = True
                 break
@@ -100,7 +130,7 @@ def _claim(db, text, original, branch, *, ledger=None, branch_labels=()):
         # decision in a large project for each short question.
         alias_keys = set()
         if asks_current(text):
-            compact = text.replace('的', '')
+            compact = full_text.replace('的', '')
             aliases = db.execute('''SELECT e.claim, alias.value FROM events AS e,
                 json_each(e.payload,'$.aliases') AS alias
                 WHERE json_extract(e.claim,'$.attribute')='decision'
@@ -108,15 +138,37 @@ def _claim(db, text, original, branch, *, ledger=None, branch_labels=()):
             alias_keys = {key for key, name in aliases if ''.join(name.split()).replace('的', '') in compact}
     else:
         text, has_site = _historic_subject_text(text, branch, branch_labels)
-    claims = []
+        historical_field = _HISTORY_FIELD.fullmatch(text)
+    claims, overlaps = [], set()
+
+    def overlaps_label(name):
+        # Removing a branch prefix must not hide a longer registered name.
+        # Check the date-stripped form too, e.g. "东馆4月3日的幕布固定".
+        return (has_site and len(name) >= 2 and name in full_text and name not in text
+                and any(name.startswith(label) and len(name) > len(label)
+                        for label in (branch, *branch_labels) if label))
+
     for key, in db.execute("""SELECT DISTINCT claim FROM events
             WHERE json_extract(claim,'$.attribute')='decision'
             AND NOT blocked(json_extract(payload,'$.turn_ref'))"""):
         claim = Claim(**json.loads(key))
-        if (claim.branch or has_site) and claim.branch != branch:
+        if claim.branch and claim.branch != branch:
             continue
         subject = ''.join(claim.subject.split())
-        if claim.subject in original and subject in text:
+        if overlaps_label(subject):
+            overlaps.add(key)
+        if current and has_site and key in alias_keys:
+            row = ledger._for_delivery(db, claim, now, now, now)
+            if any(overlaps_label(''.join(name.split())) for name in row.get('aliases', ())):
+                overlaps.add(key)
+        if has_site and claim.branch != branch:
+            continue
+        if not current and historical_field:
+            if (claim.subject in original and subject == historical_field['subject']
+                    and historical_field['field'] == historical_field['output']):
+                claims.append((claim, text.replace(subject, '', 1), None))
+            continue
+        if claim.subject in original and subject in text and not (current and field_request(text)):
             intent = text.replace(subject, '', 1)
             if not _WORDS.sub('', intent if current else _HISTORY_WORDS.sub('', intent)):
                 claims.append((claim, intent, None))
@@ -129,15 +181,16 @@ def _claim(db, text, original, branch, *, ledger=None, branch_labels=()):
                 # revision of its subject. The selected original still needs
                 # independent readback before an answer can leave the host.
                 row = ledger._for_delivery(db, claim, now, now, now)
-                if any(current_subject(text, ''.join(name.split()), scoped=bool(branch))
-                       for name in row.get('aliases', ())):
+                names = (''.join(name.split()) for name in row.get('aliases', ()))
+                if any(current_subject(text, name, scoped=bool(branch)) and field_alias(text, name, subject)
+                       for name in names):
                     source, = db.execute("SELECT json_extract(payload,'$.source') FROM events WHERE id=? AND claim=?",
                                          (row['event'], key)).fetchone()
                     claims.append((claim, '', source))
     if len(claims) == 1:
         (claim, intent, alias_source), = claims
-        if not (claim.environment or claim.build or claim.attempt):
-            return claim, intent, alias_source
+        if not (claim.environment or claim.build or claim.attempt or overlaps - {claim.key}):
+            return claim, intent, alias_source, field_request(text) if current else None
     return None
 
 
@@ -186,6 +239,14 @@ class DecisionPlan:
     show_clock: bool
     revision: int
     alias_source: str | None = None
+    field: str | None = None
+
+    def accepts(self, claim, item):
+        if not self.field or item['状态'] != '已核验':
+            return True
+        if self.points[0][1] is None:
+            return field_value(self.field, item['值'])
+        return _historical_field_supported(claim, self.field, item['值'])
 
 
 def _checked(ledger, revision, result):
@@ -195,7 +256,7 @@ def _checked(ledger, revision, result):
 
 
 def _pending(ledger, revision, budget, reason):
-    text = '待核验。' + reason
+    text = '待核验。' + reason if reason else '待核验'
     if len(text.encode()) > budget:
         text = '待核验' if budget >= 9 else ''
     return _checked(ledger, revision, dict(revision=revision, context=text, answer=text, method='missing',
@@ -215,10 +276,11 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task
     decision = re.search('方案|决定|策略|采用|规则', text)
     historical = (_HISTORY.search(text) or release_history or decision and
                   (_PAST_RELEASE.search(text) or _OTHER_DATE.search(text)))
-    if not historical and decision_claims:
-        current = bool(_NOW.search(text) and decision or asks_current(text))
-    else:
-        current = False
+    # A missing remote manifest must not route a scalar question through
+    # unrestricted context projection. Linked selections have their own gate.
+    scalar = not historical and asks_scalar(text)
+    current = not historical and (scalar or decision_claims and not field_request(text)
+                                  and (_NOW.search(text) and decision or asks_current(text)))
     if not historical and not current:
         return None
     stamp = _state(ledger)
@@ -232,18 +294,28 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task
     dates = list(_DATE.finditer(text))
     zone = _zone(time_zone)
     if current:
+        if scalar and not field_request(text):
+            return pending('')
         with ledger.connect() as db:
             match = _claim(db, text, query, branch, ledger=ledger, branch_labels=branch_labels)
         if not match:
             return pending('请指定同一项目内唯一的方案名称和适用范围。')
-        claim, _, alias_source = match
+        claim, _, alias_source, request = match
         if claim not in decision_claims:
+            if request:
+                # Current-only local reads need no interpretation of a wall clock.
+                if time_zone is not None and not zone:
+                    return pending('请核对项目时区。')
+                plan = DecisionPlan(((claim, None, None),), zone or timezone.utc, True, stamp,
+                                    alias_source, request['field'])
+                return local_decision(ledger, query, plan, budget)
             if alias_source:
                 return pending('别名尚无对应的已核验原件。')
             return None
         if not zone:
             return pending('请核对项目时区。')
-        return DecisionPlan(((claim, None, None),), zone, True, stamp, alias_source)
+        return DecisionPlan(((claim, None, None),), zone, True, stamp, alias_source,
+                            request['field'] if request else None)
     if not zone or len(dates) != 1:
         return pending('请核对项目时区并指定一个明确日期。')
     date, = dates
@@ -293,17 +365,23 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task
         return finish(dict(revision=stamp, context=context, answer=context, method='context',
                            retrieved=[], injected=[]))
     subject_query = text[:date.start()] + text[date.end():]
+    known_only = _KNOWN_INTRO.match(subject_query)
+    if known_only:
+        subject_query = subject_query[known_only.end():]
+        if _NOW.search(subject_query):
+            return pending('请分别核实当时已有记录与现行依据。')
     with ledger.connect() as db:
         if time_width and _time_overlaps_subject(db, text, date.end(), time_width, branch):
             return pending('时刻与方案名称有歧义，请用引号标明完整名称。')
         match = _claim(db, subject_query, query, branch, branch_labels=branch_labels)
         if not match:
             return pending('请指定同一项目内唯一的方案名称和适用范围。')
-        claim, intent, _ = match
+        claim, intent, _, _ = match
         # The subject can precede the retrospective phrase. Only a separate
         # request for the current decision may add the current query point.
         intent = re.sub(_RETROSPECTIVE, '', intent)
-        knowledge = _KNOW.search(intent)
+        knowledge = known_only or _KNOW.search(intent)
+        field = re.search(_FIELD_OUTPUT, intent)
         for event in ledger._events(db, claim):
             if event['action'] == 'withdraw' and at <= event['effective'] <= now:
                 return pending('相关来源不完整。' if event['excluded'] else '相关决定已撤回。')
@@ -319,13 +397,14 @@ def read_calendar(ledger, query, *, branch='', time_zone=None, budget=1800, task
     # “当时知道用什么方案吗” requests knowledge alone. Only a separate
     # business-time clause can authorize adding subsequently acquired facts.
     clauses = re.split(r'[。？，、,?!]|[及和与](?=系统|当时|当日|实际|真实)', intent)
-    if not knowledge or any(_ACTUAL.search(c) and not (_KNOW.search(c) or _NOW.search(c)) for c in clauses):
+    if not knowledge or (not known_only and not field and any(
+            _ACTUAL.search(c) and not (_KNOW.search(c) or _NOW.search(c)) for c in clauses)):
         points.append((claim, at, None))
     if knowledge:
         points.append((claim, at, '当时'))
     if _NOW.search(intent):
         points.append((claim, None, None))
-    plan = DecisionPlan(tuple(points), zone, end is None, stamp)
+    plan = DecisionPlan(tuple(points), zone, end is None, stamp, field=field['output'] if field else None)
     if claim in decision_claims:
         return plan
     return local_decision(ledger, query, plan, budget)
@@ -343,8 +422,10 @@ def local_decision(ledger, query, plan, budget):
     if plan.alias_source and plan.alias_source not in snapshot['injected']:
         return _pending(ledger, plan.revision, budget, '别名来源尚未核验。')
     entries, answers = [], []
-    for line in snapshot['context'].split('\n')[1:]:
+    for line, (claim, _, _) in zip(snapshot['context'].split('\n')[1:], points, strict=True):
         item = json.loads(line)
+        if not plan.accepts(claim, item):
+            return _pending(ledger, plan.revision, budget, '原件不足以确认所问属性。')
         # The end of an interval may come from a different unverified source.
         item.pop('结束', None)
         entries.append(encode(item))
@@ -361,7 +442,8 @@ def point_answer(item, clock, query):
     if label != '当前':
         label += ' ' + item['查询时刻'][:19 if clock else 10]
     if item['状态'] == '已核验' and item.get('依据'):
-        if (_short(query) or _SHORT_DECISION.search(''.join(query.split()))
+        if (_short(query) or label == '当前' and field_request(''.join(query.split()))
+                or _SHORT_DECISION.search(''.join(query.split()))
                 or re.search(r'方案(?:名(?:是什么)?|叫什么)(?:[，,]不用(?:讲|介绍|展开)[\u4e00-\u9fff]{1,12})?[。？！!?]*$',
                              query.strip())):
             if re.search(r'(?:只|仅)(?:答|填|写|输出)(?:来源|依据)(?:编号)?[。？！!?]*$', ''.join(query.split())):

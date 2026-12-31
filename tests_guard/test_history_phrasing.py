@@ -126,6 +126,66 @@ class HistoryPhrasingTests(TestCase):
             self.assertEqual(self.ask(query)['injected'], [old])
             self.assertEqual(self.ask(query + '现在呢？')['injected'], [old, current])
 
+    def test_M088_method_wording_and_branch_labels_are_bound_to_the_requested_day(self):
+        early = self.add(self.claim, '木架', self.stamp(1))
+        self.add(self.claim, '挂钩', self.stamp(6), action='change')
+        method = '4月3日那天，幕布固定采用的是哪一种办法？仅答当日方案。'
+        self.assertEqual(self.ask(method)['injected'], [early])
+        self.assertFalse(self.ask(method.replace('幕布固定', '幕布固定备件'))['injected'])
+        scoped = '修复组4月3日的幕布固定当时用哪套方案？只填方案名称。'
+        labels = ('修复组',)
+        self.assertFalse(self.ask(scoped, branch='repair', labels=labels)['injected'])
+        match = self.add(Claim('幕布固定', 'decision', branch='repair'), '穿杆', self.stamp(2))
+        self.add(Claim('幕布固定', 'decision', branch='display'), '磁扣', self.stamp(3))
+        result = self.ask(scoped, branch='repair', labels=labels)
+        self.assertEqual((result['injected'], result['answer']), ([match], '穿杆'))
+        for query in (scoped.replace('修复组', '布展组'), scoped.replace('修复组', '修复组外场'),
+                      scoped.replace('修复组', '修复组和布展组')):
+            self.assertFalse(self.ask(query, branch='repair', labels=labels)['injected'], query)
+        self.assertFalse(self.ask(scoped, branch='display', labels=('布展组',))['injected'])
+
+    def test_M088_M089_historical_field_must_match_the_subject_and_the_requested_output(self):
+        claim = Claim('疏散图标记', 'decision')
+        early = self.add(claim, '三角形', self.stamp(1))
+        late = self.add(claim, '菱形', self.stamp(2), known=self.stamp(6), action='change')
+        self.add(Claim('疏散图标记颜色', 'decision'), '红色', self.stamp(1))
+        actual = '回看4月4日，疏散图标记实际采用了哪种符号？只报符号名称。'
+        self.assertEqual(self.ask(actual)['injected'], [late])
+        self.assertEqual(self.ask(actual)['answer'], '菱形')
+        known = '仅根据4月4日当时已有的证据，疏散图标记用了哪种符号？只说符号。'
+        self.assertEqual(self.ask(known)['injected'], [early])
+        self.assertEqual(self.ask('回看4月4日，疏散图标记能确认是哪种符号？只说符号。')['injected'], [early])
+        mixed = '只按4月4日当时已有的记录，疏散图标记采用什么方案？现在呢？'
+        self.assertFalse(self.ask(mixed)['injected'])
+        for question in (actual.replace('符号名称', '材质'), actual.replace('疏散图标记', '疏散图标记颜色'),
+                         actual.replace('符号', '材质'), actual.replace('疏散图标记', '新馆疏散图标记')):
+            self.assertFalse(self.ask(question)['injected'], question)
+
+    def test_branch_label_cannot_hide_a_longer_historical_subject(self):
+        query = '东馆4月3日的幕布固定采用哪个方案？只答方案名。'
+        def ask():
+            return self.ask(query, branch='east', labels=('东馆',))['injected']
+        ref = self.add(Claim('幕布固定', 'decision', branch='east'), '挂钩', self.stamp(1))
+        self.assertEqual(ask(), [ref])
+        self.add(Claim('东馆的幕布固定', 'decision', branch='east'), '穿杆', self.stamp(1))
+        self.assertFalse(ask())
+
+    def test_M089_material_checks_use_only_the_selected_interval(self):
+        claim = Claim('遮光衬布', 'decision')
+        old = self.add(claim, '亚麻布', self.stamp(1))
+        late = self.add(claim, '棉布', self.stamp(3), known=self.stamp(6), action='change')
+        query = '只按4月4日当时已有的记录，遮光衬布能确认是哪种材质？只报材质。'
+        self.assertEqual(self.ask(query)['injected'], [old])
+        self.assertEqual(self.ask(query)['answer'], '亚麻布')
+        self.assertEqual(self.ask(query, claims=(claim,)).points, ((claim, self.stamp(4), '当时'),))
+        self.assertEqual(self.ask('4月4日遮光衬布实际用了哪种材质？仅说材质。')['injected'], [late])
+        self.add(Claim('舞台衬布', 'decision'), '红色布', self.stamp(1))
+        self.add(Claim('窗帘衬布', 'decision'), '备用布', self.stamp(1))
+        self.add(Claim('户外衬布', 'decision'), '厚帆布', self.stamp(5))
+        for label in ('舞台衬布', '户外衬布', '窗帘衬布', '舞台的遮光衬布'):
+            self.assertFalse(self.ask(query.replace('遮光衬布', label))['injected'], label)
+        self.assertFalse(self.ask(query.replace('只报材质', '只报颜色'))['injected'])
+
     def test_M020_M088_retroactive_grammar_never_undoes_withdrawal(self):
         self.add(self.claim, '旧绑索', self.stamp(1))
         self.add(self.claim, None, self.stamp(7), action='withdraw')

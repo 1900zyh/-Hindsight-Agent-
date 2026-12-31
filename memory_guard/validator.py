@@ -63,6 +63,9 @@ _RULES = {
 # Explicitly different qualifiers describe different claims. An unqualified
 # page-level claim can still conflict with a specific assertion in its body.
 _VERSION = re.compile(r"(?:版本\s*[:=]?|\bversion|(?<![a-z])v)\s*(\d+(?:\.\d+)*)|(?<![\d.])(\d+\.\d+\.\d+)(?![\d.])")
+_BUILD = re.compile(r"(?<![a-z0-9_-])([a-z]+-?\d+(?:[._-]\d+)*)(?![a-z0-9_-])")
+_ATTEMPT = re.compile(r"第\s*(\d+)\s*(?:轮|次)|(?:轮次|尝试|attempt)\s*[:=#]?\s*(\d+)")
+_BRANCH = re.compile(r"(?:分支|\bbranch)\s*[:=#]?\s*([a-z0-9_./-]+)|([a-z0-9_./-]+)\s*分支")
 _OBJECT = re.compile(r"(?:对象|专项|项目|系统|产品|\b(?:project|object|system|product)\b)\s*[:=#]?\s*"
                      r"([a-z0-9_-]+|[甲乙丙丁])|([甲乙丙丁]|\b[a-z0-9_-]+)\s*(?:项目|专项|系统|产品)")
 _COMPONENT = re.compile(r"(?:组件|模块|\bcomponent|\bmodule)\s*[:=]?\s*([a-z0-9_-]+|[甲乙丙丁])|([甲乙丙丁]|\b[a-z0-9_-]+)\s*(?:组件|模块)")
@@ -102,6 +105,8 @@ class _Scope:
     version: str = ""
     environment: str = ""
     period: str = ""
+    attempt: str = ""
+    branch: str = ""
 
     def overlaps(self, other: _Scope) -> bool:
         return all(not a or not b or a == b for a, b in zip(vars(self).values(), vars(other).values()))
@@ -125,9 +130,11 @@ def _scope(text: str, base: _Scope, names: dict[str, str]) -> _Scope:
     return _Scope(
         subject or _label(_OBJECT, _DATE.sub("", without_version)) or base.subject,
         _label(_COMPONENT, text) or _alias(_COMPONENTS, text) or base.component,
-        _label(_VERSION, text) or base.version,
+        _label(_VERSION, text) or _label(_BUILD, text) or base.version,
         _alias(_ENVIRONMENTS, text) or base.environment,
         period,
+        _label(_ATTEMPT, text) or base.attempt,
+        _label(_BRANCH, text) or base.branch,
     )
 
 
@@ -161,9 +168,61 @@ def _conflicts(negative: set[_Scope], positive: set[_Scope], *, registration=Fal
     return any(a.overlaps(b) for a in resolved(negative) for b in positives)
 
 
-def check_candidate(name: str, content: str) -> list[str]:
+def _receipt(fact):
+    """Interpret only the bound, effective ledger projection, never a parsed model row."""
+    claim = fact['claim']
+    value = unicodedata.normalize('NFKC', fact['value']).casefold().strip().rstrip('。')
+    if not value or _UNCERTAIN.search(value) or re.search(r'待核验|尚未核实|未知|不确定|pending|unknown', value):
+        return None
+    build = claim['build'].casefold()
+    if (claim['attribute'], fact['kind']) == ('initiative', 'registration'):
+        # A registration can contain only its scope, e.g. a list of work items.
+        category = '立项'
+        if _RULES[category].search(value) and not _RULES[category].fullmatch(value):
+            # Leave dated or multi-clause statements to the prose checker.
+            return None
+        if stated := _RULES[category].fullmatch(value):
+            positive = stated['no'] is None
+        else:
+            positive = value not in ('未登记', '未注册', '未批准', '否', '失败', '已撤回', '已取消')
+    elif (claim['attribute'], fact['kind']) == ('deployment', 'runtime'):
+        category = '部署'
+        if stated := _RULES[category].fullmatch(value):
+            positive = stated['no'] is None
+        elif re.fullmatch(r'[a-z]*-?\d+(?:[._-]\d+)*', value):
+            build = build or value
+            positive = True
+        else:
+            return None
+    elif (claim['attribute'], fact['kind']) == ('acceptance', 'test'):
+        category = '验收'
+        if value in ('通过', '合格', '成功', 'pass', 'passed'):
+            positive = True
+        elif value in ('未通过', '不合格', '失败', 'fail', 'failed'):
+            positive = False
+        elif stated := _RULES[category].fullmatch(value):
+            positive = stated['no'] is None
+        else:
+            return None
+    else:
+        return None
+    subject = unicodedata.normalize('NFKC', claim['subject']).casefold().strip()
+    scope = _Scope(_label(_OBJECT, subject) or subject, _label(_COMPONENT, subject) or _alias(_COMPONENTS, subject),
+                   _label(_VERSION, build) or build, _alias(_ENVIRONMENTS, claim['environment'].casefold()),
+                   'current', claim['attempt'].casefold(), claim['branch'].casefold())
+    return category, int(positive), scope
+
+
+def check_candidate(name: str, content: str, *, facts=()) -> list[str]:
     """Return actionable reasons without copying candidate text into feedback."""
     claims = {key: (set(), set()) for key in _RULES}
+    bound = {}
+    for fact in facts:
+        if fact['status'] == 'verified' and (receipt := _receipt(fact)):
+            from .pages import Pages
+            category, yes, scope = receipt
+            claims[category][yes].add(scope)
+            bound[Pages.statement(fact)] = scope
     section = _Scope()
     fenced = False
     for line in (name + "\n" + content).splitlines():
@@ -190,7 +249,7 @@ def check_candidate(name: str, content: str) -> list[str]:
         for clause in re.split(r"[,;。!]|(?<!\d)\.(?!\d)|\.(?=\s)|但(?:是)?|而|\b(?:but|whereas|while|and)\b", text):
             if "?" in clause or _UNCERTAIN.search(clause):
                 continue
-            scope = _scope(clause, section, names)
+            scope = _scope(clause, bound.get(line, section), names)
             clause = _TITLE.sub("", clause)
             if re.search(r"\b(?:project|initiative)\b", clause):
                 clause = re.sub(r"\bapproved\b", "initiated", clause)
@@ -243,17 +302,23 @@ else:
             return ValidationResult.accept()
 
         async def validate_mental_model_candidate(self, ctx: MentalModelCandidateContext) -> ValidationResult:
-            reasons = check_candidate(ctx.name, ctx.candidate_content)
             pages = getattr(self, '_guard_bindings', {}).get((ctx.bank_id, ctx.mental_model_id))
+            facts = ()
             if pages is not None:
                 try:
-                    draft = await asyncio.to_thread(pages.draft, ctx.mental_model_id, ctx.name)
+                    draft, facts = await asyncio.to_thread(pages.draft_with_facts, ctx.mental_model_id, ctx.name)
                 except Exception:
                     draft = None
                 if not draft:
                     return ValidationResult.reject('当前依据无法核验，请在来源恢复后显式刷新。', retry=False)
-                if not reasons and draft.content != ctx.candidate_content.strip():
+                # An internally contradictory draft can be rewritten once.
+                # Disagreement only with newer evidence requires a fresh read.
+                if draft.content != ctx.candidate_content.strip():
+                    conflicts = check_candidate(ctx.name, ctx.candidate_content)
+                    if conflicts:
+                        return ValidationResult.reject(" ".join(conflicts), retry=ctx.attempt == 0)
                     return ValidationResult.reject('候选稿与当前修订不一致，请重新读取依据。', retry=False)
+            reasons = check_candidate(ctx.name, ctx.candidate_content, facts=facts)
             if reasons:
                 return ValidationResult.reject(" ".join(reasons), retry=ctx.attempt == 0)
             return ValidationResult.accept()

@@ -50,6 +50,14 @@ class HostSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await self.host.send_answer(*self.route, self.query, self.sent.append), True)
         self.assertEqual(self.sent, ['待核验'])
 
+    async def test_context_only_read_emits_an_explicit_abstention(self):
+        self.ledger.record(Claim('围栏', 'decision'), event_id='panel', source='piece', value='木片', kind='decision')
+        question = '围栏需要多长时间？'
+        self.assertTrue(await self.host.send_answer(*self.route, question, self.sent.append))
+        notice, = self.sent
+        self.assertTrue(notice.startswith('待核验。'))
+        self.assertNotIn('木片', notice)
+
     async def test_tool_selects_another_task_and_late_rebinding_stops_delivery(self):
         store = TaskStore(self.ledger.directory / 'tasks.sqlite3', *self.route)
         bindings = []
