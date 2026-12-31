@@ -1,6 +1,5 @@
 """Offline authorization checks using a temporary ledger and synthetic trace rows."""
 from dataclasses import asdict, replace
-from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,7 +18,6 @@ class TraceFirstTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         await test_guarded_delete.GuardedDelete.asyncSetUp(self)
-        self.engine._llm_recorder = SimpleNamespace(flush=AsyncMock())
         identity = ('isolated', 'public', 1, 42, [self.spec.bank_id], 'copy-a', '100')
         self.engine_identity = self.enterContext(patch('memory_guard.trace_first._engine_identity',
                                                        new=AsyncMock(return_value=fingerprint(list(identity)))))
@@ -87,6 +85,18 @@ class TraceFirstTests(unittest.IsolatedAsyncioTestCase):
         self.engine_identity.return_value = fingerprint(['copy-b'])
         with self.assertRaises(ValueError):
             await self.review()
+        self.assert_unchanged()
+
+    async def test_M099_trace_first_stops_if_memory_link_queue_remains_active(self):
+        plan = await self.review()
+        recorder = self.engine._llm_recorder
+        recorder._writes.drain.assert_awaited_with('memory_ids')
+        recorder._writes.in_flight.return_value = True
+        with self.assertRaisesRegex(ValueError, 'unable to verify the combined offline review'):
+            await self.review()
+        receipt = await apply_trace_first(*self.args, plan, self.writer,
+                                          approved=fingerprint(asdict(plan)), offline=True)
+        self.assertEqual(receipt['status'], 'review')
         self.assert_unchanged()
 
     async def test_M099_document_part_alone_never_replaces_trace_clearance(self):

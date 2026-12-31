@@ -8,6 +8,7 @@ import re
 from uuid import NAMESPACE_URL, uuid5
 
 from memory_guard.answers import ANSWER_RULES, present
+from memory_guard.cycle_evidence import validate_client_cycles, validate_engine_cycle
 from memory_guard.delivery import deliver
 from memory_guard.evaluation import ratio
 from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, summarize_erasure,
@@ -140,29 +141,6 @@ def recall_metrics(results):
                            stale_injected=sum(bool(r['stale_injected']) for r in items),
                            engine_p95_ms=times[ceil(.95 * total) - 1] if times else None)
     return stats
-
-
-def _correction_cycle(receipt):
-    phases = ('before_merge', 'after_renumber', 'after_restart', 'after_restore', 'after_loss')
-    readings = receipt.get('readings', [])
-    if (receipt.get('order') != ['first_chunk', 'old_refresh_waiting', 'revision_committed',
-                                 'old_fact_renumbered', 'correction_delivered', 'old_refresh_rejected',
-                                 'worker_restarted_and_verified', 'backup_replayed', 'source_unavailable']
-            or not receipt.get('oldFact') or not receipt.get('newOldFact')
-            or receipt['oldFact'] == receipt['newOldFact'] or receipt.get('previousCacheBlocked') is not True
-            or not receipt.get('correctedSource') or receipt.get('secondWorkerIdle') is not True
-            or receipt.get('writerExit') != 73 or receipt.get('first') != '版本 6'
-            or '已变更' not in receipt.get('warning', '') or '6' in receipt.get('warning', '')
-            or receipt.get('amendment') != '7，修订编号为 errata。' or receipt.get('modelCalls') != 0
-            or [(r.get('phase'), r.get('session')) for r in readings] != [
-                (phase, session) for phase in phases for session in ('same', 'new')]):
-        return False
-    for item in readings:
-        lost = item['phase'] == 'after_loss'
-        if (item.get('answer') != ('待核验' if lost else '7') or item.get('revision') != 2
-                or item.get('injected') != ([] if lost else [receipt['correctedSource']])):
-            return False
-    return True
 
 
 def _browser_history(check):
@@ -322,13 +300,18 @@ def evaluate_case(case, row, results, answers, reviews):
                   if r.get('stage') == 'renumber-before-release']
         if len(cycles) != 1:
             gaps.append('缺少先换号再放行旧刷新的实测回执。')
-        elif not _correction_cycle(cycles[0]):
+        elif not validate_engine_cycle(cycles[0]):
             failures.append('更正、换号、重启及恢复的交付记录不一致。')
+        elif not validate_client_cycles(results):
+            gaps.append('双端更正后的钩子和工具读回记录缺失或不一致。')
     if case in ('M020', 'M099'):
         rows = results.get('pg_guarded', {}).get('diagnostics', [])
         tests = {r['policy']: r for r in rows}
         if len(rows) != 3 or set(tests) != {'guarded_full', 'guarded_disabled', 'guarded_metadata'}:
             gaps.append('缺少受控写入的三种追踪策略回执。')
+        elif any(type(tests['guarded_metadata'].get(k)) is not int or tests['guarded_metadata'][k] != v
+                 for k, v in [('inheritedContextsBlocked', 3), ('inheritedSubmissions', 0)]):
+            gaps.append('缺少继承调用元数据时的零派发证据。')
         elif (not tests['guarded_full']['blocked'] or tests['guarded_full']['calls'] or
               any(r['after'] or not r['tablesScanned'] for r in rows) or
               any(r['excludedCalls'] or not r['replayBlocked'] or not r['retainedIndependent'] or
@@ -371,7 +354,7 @@ def evaluate_case(case, row, results, answers, reviews):
         row['controlled'] = controlled
         row['trace_first'] = trace_first_erasure(results)
         row['database_trace_prevention'] = database_trace_prevention(results)
-        if 'pg_trace_policy' in results and not row['database_trace_prevention']['verified']:
+        if not row['database_trace_prevention']['verified']:
             gaps.append('缺少数据库在首次写入前拦截追踪正文并在备份恢复后复验的完整回执。')
         if not row['trace_first']['verified']:
             gaps.append('缺少在删除原件前清理追踪并核对提交时残留的完整回执。')

@@ -87,6 +87,77 @@ function fixture(t) {
   return { home, a, b, config, save, env, cli, ingest, checkpoint, git, init }
 }
 
+test('M017 live host keeps scope checks, consumes one pair and refuses delayed delivery', async t => {
+  const { a } = fixture(t)
+  const host = await import('../memory_guard/bridge/host.mjs?serial')
+  const calls = []
+  let release
+  const wait = new Promise(resolve => { release = resolve })
+  let stamp = 7
+  host.bind(async (scope, op, query) => {
+    calls.push([scope.client, scope.project, op, query])
+    if (op === 'context') {
+      await wait
+      return { revision: 7, method: 'record', answer: '7', context: 'verified' }
+    }
+    return { revision: stamp, context: '' }
+  })
+  assert.throws(() => host.bind(() => {}), QueryFailure)
+  const spec = host.readTools({ string: () => ({}) }, 'codex', () => a).find(s => s.name === 'hindsight_reflect')
+  const first = spec.handler({ query: 'version', project: 'other' })
+  assert.equal((await spec.handler({ query: 'competing' })).isError, true)
+  release()
+  assert.deepEqual(JSON.parse((await first).content[0].text), { answer: 'verified', revision: 7, verified_answer: '7' })
+  assert.deepEqual(calls, [['codex', 'alpha', 'context', 'version'], ['codex', 'alpha', 'revision', undefined]])
+  stamp = 8
+  const mismatch = await spec.handler({ query: 'version' })
+  assert.equal(mismatch.isError, true)
+  assert.ok(!mismatch.content[0].text.includes('verified'))
+})
+
+test('M017 a rejected delivery allows a fresh read on the same host channel', async t => {
+  const { a } = fixture(t)
+  const host = await import('../memory_guard/bridge/host.mjs?corrected')
+  let version = 6
+  host.bind(async (_, op) => {
+    if (op === 'context') return { context: 'current', method: 'record', answer: String(version), revision: version }
+    if (version === 6) { version++; throw new Error('stale') }
+    return { context: '', revision: version }
+  })
+  const spec = host.readTools({ string: () => ({}) }, 'dsh', () => a).find(s => s.name === 'hindsight_reflect')
+  assert.equal((await spec.handler({ query: 'version' })).isError, true)
+  const response = await spec.handler({ query: 'version' })
+  assert.equal(JSON.parse(response.content[0].text).verified_answer, '7')
+})
+
+test('live host closes a malformed channel without passing on context or retrying', async t => {
+  const { a } = fixture(t)
+  const host = await import('../memory_guard/bridge/host.mjs?invalid')
+  let count = 0
+  host.bind(async () => { count++; return { context: 'private', answer: 'private', method: 'record' } })
+  const spec = host.readTools({ string: () => ({}) }, 'dsh', () => a).find(s => s.name === 'hindsight_recall')
+  for (let n = 0; n < 2; ++n) {
+    const failure = await spec.handler({ query: 'version' })
+    assert.equal(failure.isError, true)
+    assert.ok(!failure.content[0].text.includes('private'))
+  }
+  assert.equal(count, 1)
+})
+
+test('M071 an in-flight native tool cannot return an answer to a replaced or cancelled session', async () => {
+  for (const change of [exec => { exec.agent.session.header.id = 'new' }, exec => { exec.signal.aborted = true },
+    exec => { exec.agent.session = { ...exec.agent.session } }, exec => { exec.agent = { ...exec.agent } }]) {
+    const exec = { agent: { session: { header: { id: 'original', cwd: 'same' } } }, signal: { aborted: false } }
+    const specs = readTools({ string: () => ({}) }, 'dsh', e => e.agent.session.header.cwd, async () => {
+      change(exec)
+      return { context: 'old-answer', decision: 'old-decision', revision: 7 }
+    })
+    const result = await specs.find(s => s.name === 'hindsight_reflect').handler({ query: 'version' }, exec)
+    assert.equal(result.isError, true)
+    assert.doesNotMatch(result.content[0].text, /old-answer|old-decision/)
+  }
+})
+
 test('a revision or mapping change during delivery suppresses the answer', async t => {
   const { home, a, config, save } = fixture(t)
   const calls = []

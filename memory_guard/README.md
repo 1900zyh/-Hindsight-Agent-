@@ -113,11 +113,14 @@ $report.controlled_erasure.policies
 $report.trace_first_erasure.policies
 $report.database_trace_prevention.policies
 $report.drills_verified
+$report.client_cycles_verified
 ~~~
 
 - 组合测试依赖 Python 3.11 的 Hindsight API 1.4.1 环境、`asyncpg`、含 `vector` 扩展及 `initdb` 和 `pg_ctl` 的 PostgreSQL、Git、Node.js 及 `@vectorize-io/hindsight-coding-agents` 0.10.1。部分引擎测试用预设的模型与向量响应。真实召回实验需要 `onnxruntime`、`tokenizers`、`numpy` 和本地 BGE 模型。组合命令默认从 `Path(sys.prefix).parent / 'personal_prefs' / 'model'` 查找 `model_quantized.onnx` 和 `tokenizer.json`，文件须匹配 [semantic.py](../personal_prefs/semantic.py) 的摘要。单独运行 `tests_guard.pg_recall` 可用 `--model-dir` 指定位置。
 - 需要浏览器检查时加 `--ui-root <本地化的 web-ui 根目录> --ui-python <含 Playwright 的 Python 可执行文件>`，另需本机 Chrome。界面加载本地资源和合成 API，桌面历史通过模拟桥连接。浏览器访问记录覆盖同名项目入口，原生桌面宿主仍需单独验证。
 - 查看 `counts`、`stop` 和 `scenarios`。各用例的 `tests` 序号从 1 开始，对应 `results` 下各组的 `tests`。缺少模型或 UI 回执时相关用例应显示受阻。负面对照验证了残留也可以让测试进程成功退出，验收时仍须检查对应场景和停止标志。
+
+试点控制器在导出前会重新核对五份组合演练、双端逐入口回执、删除基线及新库追踪保护。仅有汇总通过标志不足以启动试点。报告须来自可信执行环境，不能用自报结果证明授权。
 
 ### 核对组合测试
 
@@ -135,11 +138,12 @@ $report.drills_verified
 | `pg_trace_first` | 两份旧库分别关闭、开启随文档删除。将追踪清理提前，原件最后删除。在进程刚退出且引擎尚未重开时独立查表，另从旧备份还原到新库再测。 |
 | `pg_trace_policy` | 两个初始无追踪的隔离单库分别关闭、开启随文档删除。用完整追踪的 1.4.1 写入器产生记录，核对数据库保存前剥离正文、错误和任意元数据。保留可验证的关联和用量，恢复备份后另查新写入及删除。 |
 
-报告的 `drills` 另存四项实际执行的组合演练。覆盖双会话并发撤权与丢失回执、立项提交及多环境运行回执、禁记后的断网重试与偏好学习，以及排障版本和审批。报告核对每项的分母、行为与交付结果。组合结果不计入原有 100 项，也不重复计入自动化检查次数。
+报告的 `drills` 另存五项实际执行的组合演练。覆盖双会话并发撤权与丢失回执、立项提交及多环境运行回执、禁记后的断网重试与偏好学习，排障版本和审批，以及同一会话内百条归档指令与当轮预览授权的隔离。报告核对每项的分母、行为与交付结果。组合结果不计入原有 100 项，也不重复计入自动化检查次数。
 
 使用同一套本地依赖可单跑下列检查。`$pg` 所指的目录还需有与临时服务器匹配的 `pg_dump` 和 `pg_restore`。`pg_pair` 也支持 `--model-dir`。
 
 ~~~powershell
+python -B -X utf8 -m tests_guard.pg_cycle --pg-bin $pg --package $pkg
 python -B -X utf8 -m tests_guard.pg_pair --pg-bin $pg
 python -B -X utf8 -m tests_guard.pg_delete --pg-bin $pg
 python -B -X utf8 -m tests_guard.pg_trace_first --pg-bin $pg
@@ -246,7 +250,7 @@ print(status['pilot'], status['rollout'])
 
 ### 读懂 M099 的即时删除和受控复验结果
 
-开启随文档删除时，`review_delete` 先排空当前进程的追踪队列，按文档和原始事实编号分别查找引擎会删除的追踪，合并并核对逐条详情。审批记录包含开关状态和每条追踪的编号与摘要。仅处理可确认归属的单条文档向量请求。结果不完整、涉及多项来源、载荷无法确认或审批后范围变化时，流程停止。引擎外的写入者须另行停写。
+无论是否开启随文档删除，`review_delete` 都要排空普通追踪和记忆编号补写队列，核查缓存和延迟任务。开启随文档删除时，按文档和原始事实编号分别查找引擎会删除的追踪，合并并核对逐条详情。审批记录包含开关状态和每条追踪的编号与摘要。仅处理可确认归属的单条文档向量请求。结果不完整、涉及多项来源、载荷无法确认或审批后范围变化时，流程停止。引擎外的写入者须另行停写。
 
 追踪清理在首次更新前向独立隐私库登记审批已使用。执行失败或旧数据恢复后，先重新核查并取得新的授权。成功后使用相同回执重试仅可确认当前状态。停写时还需由宿主撤销所有未使用的旧授权，单独保留最新隐私库。查询仅能发现完全一致的规范原文。转述、改写和拆分后的片段仍需按来源追查。
 
@@ -269,6 +273,8 @@ print(status['pilot'], status['rollout'])
 3. `apply_trace_first` 锁定并重新核查清单，先提交禁用限制，再改写指定追踪中属于原件的片段。保留无关来源。复核后依次移除派生叶页、已结束的重处理父子任务、原件。引擎在删除原件时处理已经批准的级联记录。各步骤之间独立检查审批与数据库实际状态。
 4. 这些步骤跨多个存储，可能只完成一部分。中断时保持副本离线。核对已消耗的追踪审批和实际剩余记录。若原件处理日志已有进度，以保存的文档计划通过 `review_remaining` 复核，取得新的批准后才用 `apply_delete` 续办。数据库重启或还原后须重新核对身份和范围，旧审批不能沿用。不可仅凭流程返回值开放读取。
 5. 独立检查所有在线表及本地副本和恢复清单。查看 `trace_first_erasure` 与 `results.pg_trace_first.diagnostics` 中的 `afterDocumentCommit`、`afterAPI` 和 `after`。与原始删除对照分开计分。任何即时残留继续阻止试用。
+
+元数据模式仍能持久化调用方传入的附加字段。受控入口要求独立调用上下文，拒绝继承操作、调用元数据或后台任务标识。模型、服务商、结束原因等技术字段仍可能被记录，不能保证任意第三方提供的数据都已脱敏。需要禁用所有追踪时应由有权管理隔离进程的宿主关闭记录器并验证。
 
 ### 在隔离库中验证首次追踪写入
 

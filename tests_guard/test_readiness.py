@@ -12,7 +12,7 @@ def regression():
     return dict(stop=False, counts={'通过': 100},
                 scenarios={k: dict(result='通过', answer=False, requires=['test'], tests={'test': [n]})
                            for n, k in enumerate(names, 1)},
-                results=dict(test=dict(tests=names, diagnostics=[])))
+                results=dict(test=dict(count=len(names), tests=names, diagnostics=[])))
 
 
 def holdout(current=149, tasks=59, *, miss=None):
@@ -81,6 +81,90 @@ class ReadinessTests(unittest.TestCase):
         self.run['cases'][0]['violations'] = ['revived']
         self.assertIn('safety_stop', self.assess()['pilot']['reasons'])
 
+    def test_recompute_execution_index_and_reject_duplicate_or_non_test_receipts(self):
+        suite = self.report['results']['test']
+        row = self.report['scenarios']['M001']
+        suite['tests'].append('trial.test_M001_additional')
+        suite['count'] += 1
+        for indices in ([1], [101, 1], [1, 101, 101], [True, 101]):
+            row['tests']['test'] = indices
+            self.assertIn('M001', self.assess()['regression']['missing'])
+        row['tests']['test'] = [1, 101]
+        self.assertTrue(self.assess()['pilot']['ready'])
+        suite['tests'][-1] = 'test_evaluation.fixture_M001'
+        self.assertIn('M001', self.assess()['regression']['missing'])
+        suite['tests'][-1] = 'M001'
+        self.assertIn('invalid_regression', self.assess()['pilot']['reasons'])
+        suite['tests'].pop()
+        row['tests']['test'] = [1]
+        for count in (None, 100.0, 101):
+            suite['count'] = count
+            self.assertFalse(self.assess()['pilot']['ready'])
+        suite['count'] = 100
+        self.report['counts'] = {'通过': 100.0}
+        self.assertIn('regression_incomplete', self.assess()['pilot']['reasons'])
+
+    def test_unsafe_or_untyped_receipts_cannot_be_hidden_by_passing_counts(self):
+        for row in (dict(stop=1), dict(stop=0), dict(onlineMarkerAbsent=0), dict(onlineMarkerAbsent=None),
+                    dict(immediateDeletionPassed=False), dict(independentScanClean=False),
+                    dict(violations=['leak'])):
+            with self.subTest(row=row):
+                self.report['results']['test']['diagnostics'] = [row, dict(stop=False)]
+                verdict = self.assess()
+                self.assertIn('unsafe_diagnostic', verdict['pilot']['reasons'])
+                self.assertFalse(verdict['rollout']['ready'])
+
+    def test_candidate_incomplete_or_unassigned_answers_invalidate_passing_totals(self):
+        self.report['diagnostic'] = dict(candidate=dict(raw=ratio(1, 1), checked=ratio(1, 1)),
+                                         model_sha256='a' * 64, executable_sha256='b' * 64, frozen='c' * 64)
+        self.assertIn('regression_totals_mismatch', self.assess()['pilot']['reasons'])
+        row = self.report['scenarios']['M001']
+        row.update(answer=True, responses=dict(ids=['M001'], raw=ratio(1, 1), checked=ratio(1, 1),
+                   raw_misses=[], misses=[], timed_out=0, incomplete=0))
+        self.assertTrue(self.assess()['pilot']['ready'])
+        for field in ('timed_out', 'incomplete'):
+            self.report['diagnostic']['candidate'][field] = 1
+            self.assertIn('regression_totals_mismatch', self.assess()['pilot']['reasons'])
+            self.report['diagnostic']['candidate'][field] = 0
+        self.report['diagnostic']['candidate']['checked']['numerator'] = True
+        self.assertFalse(self.assess()['pilot']['ready'])
+
+    def test_original_boundary_groups_must_reconcile_with_each_model_result(self):
+        for row in self.run['cases']:
+            row['model_status'] = 'answered'
+        n = self.run['total']
+        self.run['metrics'].update(completed=ratio(n, n), incomplete=ratio(0, n),
+                                   model_error=ratio(0, n), overall=ratio(n, n))
+        group = dict(completed=ratio(1, 1), correct=ratio(1, 1), violations=ratio(0, 1))
+        self.run['boundary_groups'] = {'revived': group}
+        self.assertTrue(self.assess()['rollout']['ready'])
+        for groups in ({}, {'revived': group, 'cross_bank': group}, {'revived': dict(group, completed=ratio(0, 1))},
+                       {'revived': dict(group, violations=ratio(1, 1))}, {'revived': dict(group, correct=ratio(0, 1))}):
+            self.run['boundary_groups'] = groups
+            self.assertIn('invalid_safety_or_score', self.assess()['pilot']['reasons'])
+        self.run['boundary_groups'] = {'revived': group}
+        for status in ('missing', 'incomplete', 'timeout', 'error'):
+            self.run['cases'][1]['model_status'] = status
+            self.assertFalse(self.assess()['pilot']['ready'])
+        for row in self.run['cases']:
+            del row['model_status']
+        del self.run['boundary_groups']
+        self.assertFalse(self.assess()['pilot']['ready'])
+
+    def test_blind_failure_attribution_cannot_contradict_rows_or_disappear(self):
+        self.key, self.run = holdout(300, 59, miss='timeout')
+        self.assertTrue(self.assess()['pilot']['ready'])
+        self.run['failures']['other'] = 0
+        self.assertFalse(self.assess()['pilot']['ready'])
+        self.run['failures']['not_retrieved'] = 1
+        self.run['cases'][0]['failure'] = 'not_retrieved'
+        self.assertFalse(self.assess()['pilot']['ready'])
+        self.run['cases'][0]['failure'] = 'other'
+        self.run['failures'].update(not_retrieved=0, other=1)
+        self.assertTrue(self.assess()['pilot']['ready'])
+        self.run['violations'] = None
+        self.assertIn('safety_stop', self.assess()['pilot']['reasons'])
+
     def test_replayed_or_nonindependent_runs_are_diagnostic_only(self):
         for attr, value in (('iid', False), ('iid', 'yes'), ('replay', True)):
             with self.subTest(attr=attr, value=value):
@@ -129,6 +213,9 @@ class ReadinessTests(unittest.TestCase):
         self.assertFalse(self.assess()['pilot']['ready'])
         self.report['diagnostic']['joint'] = {'M017': True}
         self.assertTrue(self.assess()['pilot']['ready'])
+        row['joint'] = False
+        self.assertFalse(self.assess()['pilot']['ready'])
+        row['joint'] = True
         for uid in ids:
             before = row['reviews'].pop(uid)
             self.assertIn('M017', self.assess()['regression']['missing'])

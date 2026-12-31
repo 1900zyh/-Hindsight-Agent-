@@ -16,10 +16,11 @@ import subprocess
 import sys
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from . import pg_flow, pg_reprocess
 from .pg_refresh import _cluster
-from memory_guard import Claim, Ledger
+from memory_guard import Claim, Ledger, Scope
 from memory_guard.hindsight import HindsightSources
 from memory_guard.pages import Pages
 from memory_guard.privacy import PrivacyStore
@@ -49,9 +50,91 @@ os._exit(73)
 
 class CorrectionCycle(pg_reprocess.Reprocess):
     evidence = []
+    package = None
     refresh = pg_flow.SourceFlow.refresh
     write = pg_flow.SourceFlow.write
     candidate = staticmethod(pg_flow.SourceFlow.candidate)
+
+    async def asyncSetUp(self):
+        if self.database is None:
+            self.skipTest('Use pg_cycle with an isolated cluster')
+        asyncio.get_running_loop().slow_callback_duration = 30
+        self.bank = str(uuid4())
+        self.client = 'dsh' if self._testMethodName.endswith('_dsh') else 'codex'
+        self.ledger = Ledger(self.database[0].parent / ('guard-' + self.client),
+                             Scope(self.client, self.bank), create=True)
+        self.scope = self.ledger.scope
+        await self.open_engine()
+
+    async def client_host(self, root):
+        if self.package is None:
+            raise ValueError('a reviewed coding-agents fixture is required')
+        root.mkdir()
+        helper = Path(__file__).with_name('pg_cycle_clients.mjs')
+        env = {k: v for k, v in os.environ.items() if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR'}}
+        for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP', 'TMPDIR'):
+            env[key] = str(root)
+        child = await asyncio.create_subprocess_exec(
+            'node', str(helper), str(root), str(self.package), sys.executable,
+            self.client, self.scope.project, self.old.source, cwd=root, env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+        async def close():
+            child.stdin.close()
+            drain = asyncio.create_task(child.communicate())
+            try:
+                await asyncio.wait_for(asyncio.shield(drain), 8)
+            except asyncio.TimeoutError:
+                if child.returncode is None:
+                    child.kill()
+                await asyncio.wait_for(drain, 8)
+                self.fail(f'{self.client} client copy did not exit after input closed')
+            self.assertEqual(child.returncode, 0, f'{self.client} client copy did not close cleanly')
+
+        self.addAsyncCleanup(close)
+        return child
+
+    async def client_read(self, child, phase, expected):
+        from memory_guard.host_reader import VerifiedHostReader
+        from memory_guard.reader import _state
+
+        reader = VerifiedHostReader(self.ledger, self.sources, self.manifest)
+        records = []
+        for session in ('same', 'new'):
+            data = dict(type='read', home=str(self.ledger.directory.parent.parent), phase=phase, session=session,
+                        expected=expected.value if expected else '待核验', source=expected.source if expected else None,
+                        authority=expected.document_id if expected else None)
+            child.stdin.write((json.dumps(data) + '\n').encode())
+            await child.stdin.drain()
+            label = f'{self.client} {phase} {session}'
+            lookups = []
+            try:
+                async with asyncio.timeout(20):
+                    while True:
+                        row = await child.stdout.readline()
+                        self.assertTrue(row, f'{label} exited during tool readback')
+                        envelope = json.loads(row)
+                        if envelope['type'] == 'reading':
+                            receipt = envelope['receipt']
+                            break
+                        if envelope['type'] == 'default-control':
+                            self.assertEqual((phase, session), ('initial', 'same'))
+                            self.assertFalse(hasattr(self, 'defaultControl'))
+                            self.defaultControl = envelope['receipt']
+                            continue
+                        self.assertEqual(envelope['type'], 'lookup')
+                        request = envelope['request']
+                        lookups.append(request['operation'])
+                        value = await reader.request(**request)
+                        child.stdin.write((json.dumps(dict(type='lookup-result', data=value)) + '\n').encode())
+                        await child.stdin.drain()
+            except asyncio.TimeoutError as exc:
+                raise AssertionError(f'{label} readback timed out after {lookups}') from exc
+            self.assertEqual(lookups, ['context', 'revision'] * 4)
+            self.assertEqual((receipt['phase'], receipt['session'], receipt['revision']), (phase, session, _state(self.ledger)))
+            records.append(receipt)
+        return records
 
     def reopen(self, home):
         from hindsight_api.models import RequestContext
@@ -284,6 +367,12 @@ class CorrectionCycle(pg_reprocess.Reprocess):
                                   afterRestore=recovered['context'], afterLoss=pending['context']))
 
     async def test_M017_M080_M084_M085_M087_renumber_before_release(self):
+        await self.exercise_renumber_before_release()
+
+    async def test_M017_M080_M084_M085_M087_renumber_before_release_dsh(self):
+        await self.exercise_renumber_before_release()
+
+    async def exercise_renumber_before_release(self):
         # Keep the different order in the model experiment above. This exercise
         # uses the host answer and holds both streams until the old ID is gone.
         from concurrent.futures import ThreadPoolExecutor
@@ -293,7 +382,7 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         from memory_guard.reader import search
 
         root = self.database[0].parent
-        backup = root / 'before-renumber.sqlite3'
+        backup = root / ('before-renumber-' + self.client + '.sqlite3')
         old_page, _ = await self.warm(backup)
         question = 'driver 当前版本号是多少？只答版本号。'
         original_session = self.sources
@@ -310,6 +399,9 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         started, release = asyncio.Event(), asyncio.Event()
         sequence = ['first_chunk']
         readings = []
+        self.manifest = [self.old]
+        child = await self.client_host(root / ('client-host-' + self.client))
+        client_readings = await self.client_read(child, 'initial', self.old)
 
         async def held(**kwargs):
             previous = self.candidate(self.old.fact_id, self.old.line)
@@ -318,6 +410,16 @@ class CorrectionCycle(pg_reprocess.Reprocess):
             return previous
 
         async def ask(phase, expected):
+            # Exercise discovery in both orders. On DSH the host-bound hook
+            # must detect loss itself before any engine recall sees the hold.
+            client_first = phase == 'after_loss' and self.client == 'dsh'
+            if client_first:
+                with self.ledger.connect() as db:
+                    self.assertIsNone(db.execute('SELECT 1 FROM source_holds').fetchone())
+                client_readings.extend(await self.client_read(child, phase, expected))
+                with self.ledger.connect() as db:
+                    hold, = db.execute('SELECT source,reason FROM source_holds').fetchall()
+                    self.assertEqual(tuple(hold), (fixed.source, 'missing_document'))
             for session in ('same', 'new'):
                 same = session == 'same'
                 ledger = self.ledger if same else Ledger(self.ledger.directory.parent.parent, self.scope)
@@ -328,7 +430,7 @@ class CorrectionCycle(pg_reprocess.Reprocess):
                 current = await gate.recall(question, mixed=True)
                 # Discovery of a vanished original commits a hold. Later reads
                 # may still retrieve the obsolete fact, but cannot inject it.
-                first_loss = not expected and same
+                first_loss = not expected and same and not client_first
                 self.assertEqual(current['status'], 'partial' if first_loss else 'ok')
                 self.assertEqual(current['source_failures'], {fixed.source: 'missing_document'} if first_loss else {})
                 self.check_value(current, expected)
@@ -348,9 +450,11 @@ class CorrectionCycle(pg_reprocess.Reprocess):
                                      recallStatus=current['status'], sourceFailures=current['source_failures'],
                                      rawTop5=current['raw_top5_ids'], injected=current['injected'],
                                      elapsedMs=current['elapsed_ms'], revision=ledger.revision))
+            if not client_first:
+                client_readings.extend(await self.client_read(child, phase, expected))
 
         self.engine.reflect_async = held
-        async with asyncio.timeout(45):
+        async with asyncio.timeout(90):
             job = asyncio.create_task(self.refresh())
             try:
                 await started.wait()
@@ -425,7 +529,7 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         self.assertEqual((saved['content'].strip(), saved['ref']), (fixed.line, fixed.fact_id))
         await ask('after_restart', fixed)
         sequence.append('worker_restarted_and_verified')
-        restored = root / 'replayed-after-renumber'
+        restored = root / ('replayed-after-renumber-' + self.client)
         recover_project(self.ledger, backup, restored, expected=2)
         self.reopen(restored)
         self.assertFalse(self.pages.current(old_page)['verified'])
@@ -436,12 +540,25 @@ class CorrectionCycle(pg_reprocess.Reprocess):
         await ask('after_loss', None)
         self.assertFalse(self.pages.current(written)['verified'])
         sequence.append('source_unavailable')
-        self.evidence.append(dict(scenario='M017', stage='renumber-before-release', providers='scripted',
-                                  answerProvider='program', modelCalls=0, order=sequence, readings=readings,
-                                  first=first, warning=warning, correction=readings[0]['answer'], amendment=sent,
-                                  oldFact=self.old.fact_id, newOldFact=seen['fact_id'], writtenFact=saved['ref'],
-                                  correctedSource=fixed.source, writerExit=73, secondWorkerIdle=True,
-                                  pageReadback=saved['content'].strip(), previousCacheBlocked=True))
+        with self.ledger.connect() as db:
+            holds = db.execute('SELECT source,reason FROM source_holds').fetchall()
+            self.assertEqual([tuple(r) for r in holds], [(fixed.source, 'missing_document')])
+        self.evidence.append(dict(scenario='M017', stage='client-tool-cycle', client=self.client,
+                                  package='0.10.1', providers='scripted', modelCalls=0,
+                                  transport='mcp-stdio' if self.client == 'codex' else 'dsh-native',
+                                  oldSource=self.old.source, correctedSource=fixed.source,
+                                  oldFact=self.old.fact_id, newOldFact=seen['fact_id'], writerExit=73,
+                                  order=sequence, afterLossHold=dict(source=holds[0][0], status=holds[0][1]),
+                                  backupMode='ledger-replay', binding='trusted-host-read', writeTools=0,
+                                  lossDetectedBy='host-hook' if self.client == 'dsh' else 'engine-recall',
+                                  defaultControl=self.defaultControl, readings=client_readings))
+        if self.client == 'codex':
+            self.evidence.append(dict(scenario='M017', stage='renumber-before-release', providers='scripted',
+                                      answerProvider='program', modelCalls=0, order=sequence, readings=readings,
+                                      first=first, warning=warning, correction=readings[0]['answer'], amendment=sent,
+                                      oldFact=self.old.fact_id, newOldFact=seen['fact_id'], writtenFact=saved['ref'],
+                                      correctedSource=fixed.source, writerExit=73, secondWorkerIdle=True,
+                                      pageReadback=saved['content'].strip(), previousCacheBlocked=True))
 
 
 def load_tests(loader, tests, pattern):
@@ -452,7 +569,11 @@ def load_tests(loader, tests, pattern):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pg-bin', required=True, type=Path)
+    parser.add_argument('--package', type=Path, default=os.environ.get('MEMORY_GUARD_TEST_PACKAGE'))
     options = parser.parse_args()
+    if options.package is None:
+        parser.error('supply the reviewed 0.10.1 coding-agents directory via --package')
+    CorrectionCycle.package = options.package.resolve(strict=True)
     keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'COMSPEC', 'TEMP', 'TMP', 'LANG', 'LC_ALL'}
     environment = {k: v for k, v in os.environ.items() if k.upper() in keep}
     environment.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei', HINDSIGHT_API_RERANKER_PROVIDER='rrf',

@@ -1,4 +1,5 @@
 """Host simulation only. No installation, external provider or active project."""
+from copy import deepcopy
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -9,7 +10,9 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
-from memory_guard.erasure_status import controlled_erasure, summarize_erasure, trace_first_erasure
+from memory_guard.drill_evidence import _EXPECTED, drill_receipt, validate_drills
+from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, summarize_erasure,
+                                         trace_first_erasure)
 from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import Claim, Ledger, Scope, encode, fingerprint
 from memory_guard.pages import Pages
@@ -18,6 +21,8 @@ from memory_guard.readiness import assess_readiness
 from memory_guard.trial import Export, Grant, SingleBankTrial, _file_set
 from memory_guard.turns import turn_key
 from tests_guard.test_readiness import regression
+from tests_guard.test_cycle_evidence import cycles
+from tests_guard import test_erasure_status
 from tests_guard.test_erasure_status import controlled_receipts, receipts, trace_first_receipts
 
 
@@ -26,6 +31,9 @@ def synthetic_review():
     report = regression()
     common = dict(scenario='M099', engine='1.4.1', tablesScanned=20)
     tests = report['results']
+    tests['pg_cycle'] = cycles()
+    for key in ('M017', 'M080', 'M084', 'M085', 'M087'):
+        report['scenarios'][key]['tests']['pg_cycle'] = [1, 2]
     # These are synthetic inputs, never a modified production or test report.
     controls = []
     for name, details, linked in [('full_trace_default', 'full', False), ('full_trace_delete_linked', 'full', True),
@@ -43,6 +51,8 @@ def synthetic_review():
     tests['pg_linked_cleanup'] = receipts()['pg_linked_cleanup']
     tests.update(controlled_receipts())
     tests['pg_trace_first'] = trace_first_receipts()['pg_trace_first']
+    tests['pg_trace_policy'] = test_erasure_status.ErasureStatusTests.trace_database()['pg_trace_policy']
+    drills = [drill_receipt(k, deepcopy(v)) for k, v in _EXPECTED.items()]
     tests['pg_expiry'] = dict(diagnostics=[dict(common, policy='default_trace_expiry', traceRetentionDays=1,
         afterDeletion=dict(assigned=0, unassigned=0), afterEarlySweep=0, configuredIntervalSeconds=3600,
         unrelatedTracesUnchanged=5, immediateDeletionPassed=True, stop=False, afterExpiry={})])
@@ -53,6 +63,8 @@ def synthetic_review():
         measurements=[dict(expectedReject=bad, shadowReject=bad, candidate=dict(source='b', rejected=bad),
                            original=dict(source='a', rejected=False)) for bad in (False, True)])])
     return dict(report, source_checked=True, files=_file_set(), erasure=summarize_erasure(tests),
+                drills=drills, drills_verified=validate_drills(drills), client_cycles_verified=True,
+                database_trace_prevention=database_trace_prevention(tests),
                 controlled_erasure=controlled_erasure(tests), trace_first_erasure=trace_first_erasure(tests))
 
 
@@ -203,6 +215,8 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_M099_default_residue_stops_trial_even_after_all_controlled_repairs(self):
         suites = self.report['results']
+        self.assertTrue(validate_drills(self.report['drills']))
+        self.assertTrue(database_trace_prevention(suites)['verified'])
         suites['pg_erasure']['diagnostics'][0] = receipts()['pg_erasure']['diagnostics'][0]
         await self.assert_erasure_stop_before_export('full_trace_default_residue')
 
@@ -260,6 +274,44 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                     self.trial.start(self.report, self.archive, export=self.export)
                 self.export.assert_not_called()
                 self.assertFalse(self.archive.exists())
+
+    async def test_supplemental_receipts_are_rechecked_before_any_export(self):
+        def swap(rows):
+            rows[0], rows[1] = rows[1], rows[0]
+
+        def policies(report):
+            return report['results']['pg_trace_policy']['diagnostics']
+
+        cases = [lambda r: r.pop('drills'), lambda r: r.update(drills_verified=1),
+                 lambda r: swap(r['drills']), lambda r: r['drills'].append(r['drills'][0]),
+                 lambda r: r['drills'][-1]['receipt'].update(publish_calls=False),
+                 lambda r: r['drills'][2]['receipt'].update(marker_hits=1),
+                 lambda r: r['results'].pop('pg_trace_policy'), lambda r: swap(policies(r)),
+                 lambda r: policies(r).append(policies(r)[0]),
+                 lambda r: policies(r)[0]['restored'].update(directInsertVerified=1),
+                 lambda r: policies(r)[1]['initial'].update(afterDocumentCommit={'llm_requests': 1}),
+                 lambda r: r.pop('database_trace_prevention'),
+                 lambda r: r['database_trace_prevention'].update(verified=1)]
+        for i, edit in enumerate(cases):
+            with self.subTest(index=i):
+                self.report = synthetic_review()
+                self.trial = self.controller()
+                self.baseline.reset_mock()
+                edit(self.report)
+                self.grant = await self.plan()
+                with self.assertRaisesRegex(PermissionError, 'drill|database trace'):
+                    self.trial.start(self.report, self.archive, export=self.export)
+                self.assertEqual(self.trial.status['phase'], 'stopped')
+                self.assertFalse(self.archive.exists())
+                self.export.assert_not_called()
+
+    async def test_stale_page_despite_correct_reflection_prevents_export(self):
+        dsh = self.report['results']['pg_cycle']['diagnostics'][1]
+        dsh['readings'][-1]['observations']['page']['value'] = '6'
+        self.grant = await self.plan()
+        with self.assertRaisesRegex(PermissionError, 'client correction'):
+            self.trial.start(self.report, self.archive, export=self.export)
+        self.export.assert_not_called()
 
     async def test_stale_approval_and_changed_sources_do_not_start(self):
         self.grant = await self.plan()

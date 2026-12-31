@@ -103,6 +103,24 @@ def _linked():
     return flag
 
 
+def _trace_idle(engine):
+    recorder = engine._llm_recorder
+    with recorder._buffer_lock:
+        _check(type(recorder._buffer) is list and not recorder._buffer
+               and recorder._flush_scheduled is False and recorder._writes.in_flight() is False)
+
+
+async def _drain_traces(engine):
+    # Hindsight 1.4.1 flush() waits for ordinary writes only. The separate
+    # memory_ids queue can still attach a row to the document's cascade.
+    # Both queues must settle before inspecting the stopped host's inventory.
+    recorder = engine._llm_recorder
+    await recorder.flush()
+    await recorder._writes.drain('memory_ids')
+    _check(engine._llm_recorder is recorder)
+    _trace_idle(engine)
+
+
 async def _cascade(sources, spec, prior):
     """Pin every trace the engine will delete, including memory-only matches.
 
@@ -111,7 +129,6 @@ async def _cascade(sources, spec, prior):
     """
     engine, bank = sources.engine, sources.bank
     ctx = dict(request_context=sources.request)
-    await engine._llm_recorder.flush()
     found = set()
     # The filters on list_llm_requests combine with AND. The deletion uses OR.
     # A single complete response per filter avoids unstable pagination on ties.
@@ -329,6 +346,7 @@ async def _jobs(sources, spec, parent, child):
 
 
 async def _inspect(sources, spec, page, parent, observations, plan=None):
+    await _drain_traces(sources.engine)
     bank = await _bank(sources)
     model, page_sig = await _page(sources, spec, page, plan.model if plan else None)
     peers, doc_sig = await _document(sources, spec, observations, plan.peers if plan else None)
@@ -362,6 +380,7 @@ async def review_delete(ledger: Ledger, sources: HindsightSources, privacy: Priv
         _check(len(set(observations)) == len(observations))
         bank, model, peers, child, signatures = await _inspect(sources, spec, page, parent, observations)
         cascade = await _cascade(sources, spec, ()) if linked else ()
+        _trace_idle(sources.engine)
         _check(all(signatures) and before == _binding(*params))
         _check(completed == _last_complete(_progress(privacy._db, spec.source)))
         return DeletePlan(fingerprint([identity, bank]), mode, page, model, observations, peers,
@@ -401,6 +420,7 @@ async def _reconcile(ledger, sources, privacy, spec, turn_id, plan):
     stamp, model, peers, child, signatures = await _inspect(
         sources, spec, plan.page, plan.parent, plan.observations, plan)
     cascade = await _cascade(sources, spec, plan.cascade) if plan.linked else ()
+    _trace_idle(sources.engine)
     _check(cascade == (plan.cascade if signatures[1] is not None else ()))
     _check(type(plan.document_last) is bool)
     if plan.document_last:
@@ -449,6 +469,7 @@ async def review_remaining(ledger, sources, privacy, spec, turn_id, prior: Delet
         _check(progress and progress[0] == receipt and progress[2] == 1 and progress[3] == len(prior.signatures))
         binding, cursor, _, prefs, blocked = await _reconcile(ledger, sources, privacy, spec, turn_id, prior)
         await _check_clearance(sources, privacy, spec, prior, cursor)
+        _trace_idle(sources.engine)
         _check(blocked and binding != prior.binding and _prefix(progress, receipt, cursor)
                and progress == _progress(privacy._db, spec.source))
         return replace(prior, binding=binding, start=cursor, preferences=prefs, previous=receipt)
@@ -506,6 +527,7 @@ async def apply_delete(ledger: Ledger, sources: HindsightSources, privacy: Priva
             binding, cursor, tree, prefs, blocked = await _reconcile(ledger, sources, privacy, spec, turn_id, plan)
             _check(binding == plan.binding and (expected is None or cursor == expected))
             await _check_clearance(sources, privacy, spec, plan, cursor)
+            _trace_idle(engine)
             _reserve(privacy, spec, turn_id, plan, approved, cursor, tree, prefs, blocked)
             if expected is not None:
                 changed += 1

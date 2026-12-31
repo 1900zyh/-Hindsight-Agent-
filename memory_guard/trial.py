@@ -24,8 +24,10 @@ from time import perf_counter
 from uuid import uuid4
 
 from .calendar_read import read_calendar
+from .cycle_evidence import validate_client_cycles
 from .delivery import deliver, respond
-from .erasure_status import controlled_erasure, summarize_erasure, trace_first_erasure
+from .drill_evidence import validate_drills
+from .erasure_status import controlled_erasure, database_trace_prevention, summarize_erasure, trace_first_erasure
 from .guarded_retain import trace_mode
 from .ledger import Ledger, Scope, encode, fingerprint, identifier
 from .maintenance import CrossProjectPublication, Maintenance
@@ -107,14 +109,21 @@ def _require_evidence(report):
         raise PermissionError('missing or failed regression evidence')
     suites = report['results']
     erasure = summarize_erasure(suites)
-    if erasure['stop'] or report.get('erasure') != erasure:
+    if erasure['stop'] or encode(report.get('erasure')) != encode(erasure):
         raise PermissionError('unresolved deletion evidence')
     controlled = controlled_erasure(suites)
-    if not controlled['verified'] or report.get('controlled_erasure') != controlled:
+    if not controlled['verified'] or encode(report.get('controlled_erasure')) != encode(controlled):
         raise PermissionError('incomplete controlled deletion evidence')
     early = trace_first_erasure(suites)
-    if not early['verified'] or report.get('trace_first_erasure') != early:
+    if not early['verified'] or encode(report.get('trace_first_erasure')) != encode(early):
         raise PermissionError('incomplete document commit evidence')
+    prevention = database_trace_prevention(suites)
+    if not prevention['verified'] or encode(report.get('database_trace_prevention')) != encode(prevention):
+        raise PermissionError('incomplete database trace evidence')
+    if report.get('drills_verified') is not True or not validate_drills(report.get('drills')):
+        raise PermissionError('incomplete supplemental drill evidence')
+    if report.get('client_cycles_verified') is not True or not validate_client_cycles(suites):
+        raise PermissionError('incomplete client correction evidence')
     pending = [r for r in suites['pg_recall']['diagnostics'] if r['scenario'] == 'test_M006_world_pending_43']
     missing = suites['pg_missing']['diagnostics']
     checks = [r for r in suites['pg_refresh']['diagnostics'] if r['scenario'] == 'M043']

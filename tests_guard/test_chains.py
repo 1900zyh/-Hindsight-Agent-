@@ -1,11 +1,11 @@
-"""Collection and offline validation of the four supplemental drill receipts."""
+"""Collection and offline validation of the supplemental drill receipts."""
 from contextlib import ExitStack
 from copy import deepcopy
 import json
 import unittest
 from unittest.mock import patch
 
-from tests_guard import (test_dual_session_chain, test_environment_chain, test_experience_chain,
+from tests_guard import (test_archive_chain, test_dual_session_chain, test_environment_chain, test_experience_chain,
                          test_no_record_chain)
 from tests_guard.chains import run_drills, validate_drills
 
@@ -18,23 +18,26 @@ class DrillReceipts(unittest.TestCase):
     def test_existing_cases_and_observation_counts(self):
         self.assertIs(validate_drills(self.rows), True)
         self.assertEqual([row['cases'] for row in self.rows], [
-            ['M012', 'M030', 'M037'], ['M013', 'M095'], ['M020', 'M097'], ['M029', 'M035']])
+            ['M012', 'M030', 'M037'], ['M013', 'M095'], ['M020', 'M097'], ['M029', 'M035'], ['M100']])
         self.assertEqual([row['denominators'] for row in self.rows], [
             dict(sessions=2, writes=2, revoked_attempts=2), dict(phases=2, sessions=2, readings=4),
             dict(offline_attempts=2, queued=1, learning_modes=3),
-            dict(versions=3, before_approval=3, after_approval=3)])
-        self.assertEqual(len({row['name'] for row in self.rows}), 4)
+            dict(versions=3, before_approval=3, after_approval=3),
+            dict(references=100, preview_calls=1, publish_calls=0)])
+        self.assertEqual(len({row['name'] for row in self.rows}), 5)
         for row in self.rows:
             self.assertIs(row['synthetic'], True)
             self.assertIn('临时', row['scope'])
 
     def test_collection_keeps_observations_and_validation_never_reruns(self):
-        modules = (test_dual_session_chain, test_environment_chain, test_no_record_chain, test_experience_chain)
+        modules = (test_dual_session_chain, test_environment_chain, test_no_record_chain, test_experience_chain,
+                   test_archive_chain)
         receipts = [deepcopy(r['receipt']) for r in self.rows]
         receipts[0]['effects_after_retry'] = 2
         receipts[1]['readings'].pop()
         receipts[2]['marker_hits'] = 1
         receipts[3]['host_calls'] = 2
+        receipts[4]['publish_calls'] = 1
         with ExitStack() as stack:
             runs = [stack.enter_context(patch.object(module, 'run_drill', return_value=receipt))
                     for module, receipt in zip(modules, receipts)]
@@ -80,6 +83,15 @@ class DrillReceipts(unittest.TestCase):
         self.reject(2, 'learning_calls', 'full', value=0.0)
         self.reject(3, 'cases', 'known', 'applicable', value=1)
         self.reject(3, 'replay_executed', value=0)
+        self.reject(4, 'publish_calls', value=False)
+        self.reject(4, 'preview_calls', value=True)
+
+    def test_M100_only_current_preview_has_authority(self):
+        for name, value in dict(references=99, archive_confirmations_blocked=99, learning_excluded=99,
+                                analyzer_calls=1, preferences_added=1, live_confirmation='blocked',
+                                preview_calls=2, publish_calls=1, replay_executed=True,
+                                publish_authority='approved').items():
+            self.reject(4, name, value=value)
 
     def test_wrong_status_evidence_or_observation_fails(self):
         self.reject(0, 'writes', value=['saved', 'saved'])

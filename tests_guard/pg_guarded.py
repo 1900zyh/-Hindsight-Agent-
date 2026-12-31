@@ -45,7 +45,28 @@ class Guarded(pg_erasure.OnlineErasure):
                                   calls=submit.await_count, tablesScanned=tables, after=after))
 
     async def test_M020_M099_metadata(self):
+        from hindsight_api.engine import llm_trace
+        marker = 'INHERITED099'
+        payload = dict(note=marker)
+        ctx = llm_trace.new_trace_context(self.bank, 'retain', payload)
+        with patch.object(self.engine, 'retain_batch_async', wraps=self.engine.retain_batch_async) as submit:
+            for setter, reset, value in (
+                    (llm_trace.set_call_metadata, llm_trace.reset_call_metadata, payload),
+                    (llm_trace.set_trace_context, llm_trace.reset_trace_context, ctx)):
+                token = setter(value)
+                try:
+                    result = await self.gate.retain(self.turn('ambient', 'driver / version = 7'))
+                    self.assertEqual(result, dict(status='blocked', reason='trace_policy'))
+                    self.assertEqual(llm_trace.traced_call_metadata(llm_trace.current_trace_context()), payload)
+                finally:
+                    reset(token)
+            with llm_trace.background_operation(marker):
+                result = await self.gate.retain(self.turn('background', 'driver / version = 7'))
+                self.assertEqual(result, dict(status='blocked', reason='trace_policy'))
+            submit.assert_not_awaited()
+            self.assertEqual((await self.marker_counts(marker))[1], {})
         await self.exercise_retain('metadata')
+        self.evidence[-1].update(inheritedContextsBlocked=3, inheritedSubmissions=submit.await_count)
 
     async def test_M020_M099_disabled(self):
         await self.exercise_retain('disabled')

@@ -14,13 +14,13 @@ function hookFailure(error) {
 
 // Keep the native hook wire format. Nothing is read from a .pending file, the
 // session root cache, the old page roster, or the previous injected answer.
-export async function codex(event, input) {
+export async function codex(event, input, read = readContext) {
   if (process.env.HINDSIGHT_DISABLE_HOOKS || !input || subagent(input) || subagent(input._meta) ||
       (input.hook_event_name && input.hook_event_name !== event)) return
   const start = event === 'SessionStart'
   const query = start ? '' : input.prompt ?? input.user_prompt
   if (!start && (typeof query !== 'string' || !query.trim())) return
-  const result = await readContext('codex', input.cwd, start ? 'start' : 'prompt', query).catch(hookFailure)
+  const result = await read('codex', input.cwd, start ? 'start' : 'prompt', query).catch(hookFailure)
   if (process.env.HINDSIGHT_DISABLE_HOOKS) return
   if (result?.context) process.stdout.write(JSON.stringify({
     hookSpecificOutput: { hookEventName: event, additionalContext: result.context },
@@ -41,7 +41,7 @@ const tools = [
 
 // Use the host's Zod and MCP transport. Allowlist only readers and create fresh
 // handlers so there is no route to a network-backed client on failure.
-export function readTools(zod, client, directory) {
+export function readTools(zod, client, directory, read = readContext) {
   return tools.map(([name, description, field, format]) => ({
     name, description, inputSchema: field ? { [field]: zod.string() } : {},
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -51,8 +51,13 @@ export function readTools(zod, client, directory) {
         const query = field === 'query' ? args.query : ''
         if (field === 'query' && (typeof query !== 'string' || !query.trim())) throw new Error()
         const cwd = directory(exec)
-        const data = await readContext(client, cwd, 'tool', query)
-        if (subagent(exec) || subagent(exec?._meta) || directory(exec) !== cwd) throw new Error()
+        const agent = exec?.agent, session = agent?.session, header = session?.header
+        const sid = header?.id, signal = exec?.signal
+        if (signal?.aborted) throw new Error()
+        const data = await read(client, cwd, 'tool', query)
+        if (signal?.aborted || exec?.signal !== signal || exec?.agent !== agent || agent?.session !== session ||
+            session?.header !== header || header?.id !== sid || subagent(exec) || subagent(exec?._meta) ||
+            directory(exec) !== cwd) throw new Error()
         return { content: [{ type: 'text', text: JSON.stringify(format(data)) }] }
       } catch (error) {
         const text = error instanceof QueryFailure ? error.notice : 'Verified project memory is unavailable.'
@@ -69,7 +74,7 @@ function workspace(step) {
   return child ? undefined : header?.cwd
 }
 
-export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }) {
+export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }, read = readContext) {
   // Bind each call to the executing agent, never to a template or the launch cwd.
   const started = new WeakMap()
   ctx.on('agent/pre-step', async (step, next) => {
@@ -88,14 +93,14 @@ export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }) {
     const sid = agent.session.header.id
     const previous = started.get(agent)
     const mode = previous?.id === sid && previous?.cwd === cwd ? 'prompt' : 'firstPrompt'
-    const result = await readContext('dsh', cwd, mode, prompt).catch(hookFailure)
+    const result = await read('dsh', cwd, mode, prompt).catch(hookFailure)
     if (!result?.context || signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS ||
         step.agent !== agent || cwd !== workspace(step) || sid !== agent.session.header.id) return decision
     if (!result.failed) started.set(agent, { id: sid, cwd })
     return { ...decision, messages: [...decision.messages, injectionMessage(result.context)] }
   }, { prepend: true })
   ctx.inject(['tools'], ({ tools }) => {
-    for (const spec of readTools(zod, 'dsh', workspace)) {
+    for (const spec of readTools(zod, 'dsh', workspace, read)) {
       tools.register({
         name: spec.name, description: spec.description, parameters: toDshParameters(spec),
         output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },

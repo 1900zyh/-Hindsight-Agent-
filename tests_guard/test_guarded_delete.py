@@ -2,9 +2,10 @@
 from dataclasses import asdict, replace
 import json
 from tempfile import TemporaryDirectory
+from threading import Lock
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from memory_guard import Claim, Ledger, Scope
@@ -62,6 +63,8 @@ class GuardedDelete(unittest.IsolatedAsyncioTestCase):
         self.deleted = []
         self.banks = dict(total=1, banks=[dict(bank_id='copy', created_at='today')])
         self.engine = engine = SimpleNamespace(
+            _llm_recorder=SimpleNamespace(flush=AsyncMock(), _buffer_lock=Lock(), _buffer=[], _flush_scheduled=False,
+                                          _writes=SimpleNamespace(drain=AsyncMock(), in_flight=Mock(return_value=False))),
             list_banks=AsyncMock(return_value=self.banks), get_document=AsyncMock(return_value=doc),
             list_document_chunks=AsyncMock(return_value=chunks), attachments_for_documents=AsyncMock(return_value={}),
             get_memory_unit=AsyncMock(side_effect=lambda bank, ref, **kw: self.units.get(ref)),
@@ -139,7 +142,6 @@ class GuardedDelete(unittest.IsolatedAsyncioTestCase):
                 row = self.traces[key]
                 return SimpleNamespace(**row, model_dump=lambda mode: dict(row))
 
-        self.engine._llm_recorder = SimpleNamespace(flush=AsyncMock())
         self.engine.list_llm_requests = AsyncMock(side_effect=listing)
         self.engine.get_llm_request = AsyncMock(side_effect=detail)
 
@@ -165,6 +167,54 @@ class GuardedDelete(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.deleted, ['page', self.spec.document_id])
         self.traces.clear()
         self.assertEqual((await self.apply())['confirmed_changes'], 2)
+
+    async def test_M099_wait_for_memory_links_before_review_or_dispatch(self):
+        self.attach_traces()
+        recorder = self.engine._llm_recorder
+        events = []
+        recorder.flush.side_effect = lambda: events.append('ordinary')
+        row = next(iter(self.traces.values()))
+
+        async def drain(key):
+            events.append(key)
+            row['total_tokens'] = len(events)
+
+        recorder._writes.drain.side_effect = drain
+        self.plan = await review_delete(*self.args, **self.params)
+        self.assertEqual(events, ['ordinary', 'memory_ids'])
+        self.assertEqual(dict(self.plan.cascade)[row['id']], fingerprint(row))
+        self.approval = fingerprint(asdict(self.plan))
+        self.assertEqual((await self.apply())['status'], 'review')
+        self.assertEqual(events, ['ordinary', 'memory_ids'] * 2)
+        self.assertFalse(self.deleted)
+        self.assertTrue(self.privacy.allowed(self.key))
+
+    async def test_M099_unsettled_writes_reject_even_without_cascade(self):
+        recorder = self.engine._llm_recorder
+        for obj, attr, value in ((recorder, '_buffer', [object()]), (recorder, '_buffer', None),
+                                 (recorder, '_flush_scheduled', True), (recorder, '_flush_scheduled', 0),
+                                 (recorder._writes, 'in_flight', lambda: True),
+                                 (recorder._writes, 'in_flight', lambda: 0),
+                                 (recorder._writes, 'drain', AsyncMock(side_effect=RuntimeError('not drained')))):
+            with self.subTest(field=attr), patch.object(obj, attr, value):
+                with self.assertRaisesRegex(ValueError, 'unable to verify deletion scope'):
+                    await review_delete(*self.args, **self.params)
+                self.assertEqual((await self.apply())['status'], 'review')
+                self.assertFalse(self.deleted)
+                self.assertTrue(self.privacy.allowed(self.key))
+
+    async def test_M099_writer_resumed_during_inventory_stops_before_exclusion(self):
+        recorder = self.engine._llm_recorder
+
+        def late_write(*args, **kwargs):
+            recorder._buffer.append(object())
+            return self.history(*args, **kwargs)
+
+        self.engine.get_document_history.side_effect = late_write
+        self.assertEqual((await self.apply())['status'], 'review')
+        self.assertTrue(recorder._buffer)
+        self.assertFalse(self.deleted)
+        self.assertTrue(self.privacy.allowed(self.key))
 
     async def test_M099_mixed_or_unverified_cascade_cannot_be_approved(self):
         self.attach_traces()

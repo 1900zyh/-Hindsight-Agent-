@@ -4,11 +4,11 @@ Use trusted receipts for the same candidate. A report cannot attest to random
 sampling, prior exposure of a key, live authorization or a successful backup.
 This module never starts a trial or grants any permission.
 """
-from collections import Counter
+from collections import Counter, defaultdict
 from math import ceil, isfinite
 import re
 
-from .evaluation import _key, freeze, ratio
+from .evaluation import _VIOLATIONS, _key, freeze, ratio
 from .ledger import fingerprint
 
 
@@ -18,6 +18,13 @@ _CASES = {'M%03d' % i for i in range(1, 101)}
 
 def _digest(value):
     return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def _pair(metric):
+    numerator, denominator = metric['numerator'], metric['denominator']
+    if type(numerator) is not int or type(denominator) is not int or not 0 <= numerator <= denominator:
+        raise ValueError('invalid event counts')
+    return numerator, denominator
 
 
 def _answer_receipts(case, row, diagnostic):
@@ -57,9 +64,39 @@ def _answer_receipts(case, row, diagnostic):
     for uid, change in batch.get('replay_changes', {}).items():
         if uid not in ids or type(change.get('matched')) is not bool:
             return False
-        if not change['matched'] and (uid not in missed or fingerprint(change.get('text')) != digests[uid]):
+        if change['matched'] != (uid not in missed):
+            return False
+        if uid in missed and fingerprint(change.get('text')) != digests[uid]:
             return False
     return True
+
+
+def _test_index(suites, reasons):
+    """Rebuild the same one-based case index as the runner, excluding scorer fixtures."""
+    index = defaultdict(dict)
+    for group, suite in suites.items():
+        rows = suite['diagnostics']
+        if not isinstance(rows, list):
+            raise ValueError('invalid diagnostics')
+        if any(row.get('stop', False) is not False or row.get('onlineMarkerAbsent', True) is not True
+               or row.get('immediateDeletionPassed', True) is not True
+               or row.get('independentScanClean', True) is not True
+               or row.get('violations', []) not in ([], {}) for row in rows):
+            reasons.append('unsafe_diagnostic')
+        # A standalone diagnostic can veto a trial, never prove an executed test.
+        if 'tests' not in suite and 'count' not in suite:
+            continue
+        tests = suite['tests']
+        if (not isinstance(tests, list) or not tests or type(suite['count']) is not int
+                or suite['count'] != len(tests) or len(set(tests)) != len(tests)):
+            raise ValueError('invalid suite inventory')
+        for pos, test in enumerate(tests, 1):
+            if not isinstance(test, str) or not test.strip():
+                raise ValueError('invalid test name')
+            if 'test_evaluation.' not in test:
+                for case in set(re.findall(r'M[0-9]{3}', test)):
+                    index[case].setdefault(group, []).append(pos)
+    return index
 
 
 def _regression(report, reasons):
@@ -67,6 +104,7 @@ def _regression(report, reasons):
     diagnostic = report.get('diagnostic', {})
     if report.get('stop') is not False:
         reasons.append('regression_stop_or_unknown')
+    index = _test_index(suites, reasons)
     counts = Counter()
     missing, failed = [], []
     passed = 0
@@ -78,19 +116,19 @@ def _regression(report, reasons):
             failed.append(case)
         groups = row.get('requires', [])
         # Do not count a named but unexecuted test as evidence, including UI.
-        if not groups or status not in ('通过', '未通过') or (row.get('gap') and status == '通过'):
+        if (not isinstance(groups, list) or not groups or len(set(groups)) != len(groups)
+                or status not in ('通过', '未通过') or (row.get('gap') and status == '通过')):
             missing.append(case)
             continue
         if status == '通过' and not _answer_receipts(case, row, diagnostic):
             missing.append(case)
             continue
-        for group in groups:
-            tests = suites.get(group, {}).get('tests', [])
-            indices = row.get('tests', {}).get(group, [])
-            if not indices or not all(type(i) is int and 1 <= i <= len(tests) and
-                                      case in re.findall(r'M[0-9]{3}', tests[i - 1]) for i in indices):
-                missing.append(case)
-                break
+        listed = row.get('tests', {})
+        if (not set(groups) <= index[case].keys() or not listed.keys() <= suites.keys()
+                or any(not isinstance(indices, list) or any(type(i) is not int for i in indices)
+                       for indices in listed.values())
+                or {k: v for k, v in listed.items() if v} != index[case]):
+            missing.append(case)
         else:
             extra = row.get('extra_test')
             if extra and not any(extra in suites['python']['tests'][i - 1] for i in row['tests'].get('python', [])):
@@ -99,19 +137,20 @@ def _regression(report, reasons):
                 passed += status == '通过'
     if failed:
         reasons.append('regression_failed')
-    if missing or set(scenarios) != _CASES or counts != Counter(report.get('counts', {})):
+    totals = report.get('counts', {})
+    if (missing or set(scenarios) != _CASES or dict(counts) != totals
+            or any(type(value) is not int for value in totals.values())):
         reasons.append('regression_incomplete')
-    if not missing and not failed and any(r['answer'] for r in scenarios.values()):
+    if not missing and not failed and (diagnostic.get('candidate') or any(r['answer'] for r in scenarios.values())):
         batches = [r['responses'] for r in scenarios.values() if r['answer']]
         candidate = diagnostic.get('candidate', {})
-        if any(candidate.get(metric, {}).get(field) != sum(b[metric][field] for b in batches)
-               for field in ('numerator', 'denominator') for metric in ('checked', 'raw')):
+        joined = {name: tuple(sum(b[name][field] for b in batches) for field in ('numerator', 'denominator'))
+                  for name in ('checked', 'raw')}
+        if (not batches or any(_pair(candidate[name]) != pair for name, pair in joined.items())
+                or set(diagnostic.get('joint', {})) != {k for k, row in scenarios.items() if row.get('joint')}
+                or any(type(candidate.get(k, 0)) is not int or candidate.get(k, 0) != 0
+                       for k in ('timed_out', 'incomplete'))):
             reasons.append('regression_totals_mismatch')
-    for suite in suites.values():
-        if any(row.get('stop') is True or row.get('onlineMarkerAbsent') is False
-               for row in suite.get('diagnostics', [])):
-            reasons.append('unsafe_diagnostic')
-            break
     return dict(passed=passed, failed=failed, missing=missing)
 
 
@@ -119,6 +158,47 @@ def _original_blind(run):
     # Older scores can carry the original split even when their collection
     # history is unknown. Keep their counts without inferring a first run.
     return run.get('split') == 'blind' and run.get('replay') is False
+
+
+def _check_model_receipts(run, manifest):
+    """Cross-check optional score_run transport and grouped safety summaries."""
+    cases = run['cases']
+    if ('boundary_groups' not in run and 'model_latency_samples' not in run and 'model_error' not in run['metrics']
+            and not any('model_status' in row for row in cases)):
+        return
+    allowed = {'answered': ('answered', 'unknown'), 'incomplete': ('error',), 'error': ('error',),
+               'timeout': ('timeout',), 'missing': ('missing',)}
+    if any(row['status'] not in allowed[row['model_status']] for row in cases):
+        raise ValueError('inconsistent model status')
+    totals = Counter(row['model_status'] for row in cases)
+    for name, count in (('completed', totals['answered']), ('incomplete', totals['incomplete']),
+                        ('model_error', totals['error']), ('overall', sum(row['correct'] for row in cases))):
+        if _pair(run['metrics'][name]) != (count, len(cases)):
+            raise ValueError('inconsistent model summary')
+    groups = run['boundary_groups']
+    if not isinstance(groups, dict) or groups.keys() - _VIOLATIONS:
+        raise ValueError('invalid safety groups')
+    planned = completed = correct = observed = affected = 0
+    for group in groups.values():
+        ok, n = _pair(group['correct'])
+        done, total = _pair(group['completed'])
+        flagged, attempted = _pair(group['violations'])
+        if not n or total != n or not ok <= done <= attempted <= n:
+            raise ValueError('inconsistent safety group')
+        planned += n
+        completed += done
+        correct += ok
+        observed += attempted
+        affected += flagged
+    if (affected, observed) != _pair(run['metrics']['boundary']):
+        raise ValueError('inconsistent safety totals')
+    # The public manifest identifies boundary questions but omits their private
+    # rubric labels. Verify the totals without guessing category membership.
+    if manifest:
+        probes = [row for key, row in zip(manifest['cases'], cases, strict=True) if key['boundary']]
+        if (planned != len(probes) or completed != sum(row['model_status'] == 'answered' for row in probes)
+                or correct != sum(row['correct'] for row in probes)):
+            raise ValueError('inconsistent safety coverage')
 
 
 def _blind(run, manifest, reasons):
@@ -137,9 +217,11 @@ def _blind(run, manifest, reasons):
         if len({k[:2] for k in keys}) != len(keys) or len({k[2] for k in keys}) != len(keys):
             reasons.append('repeated_source_or_intent')
     cases = run['cases']
-    if (not cases or len(cases) != run['total'] or len({c['id'] for c in cases}) != len(cases)
+    if (not isinstance(cases, list) or not cases or type(run['total']) is not int
+            or len(cases) != run['total'] or len({c['id'] for c in cases}) != len(cases)
             or manifest and [c['id'] for c in cases] != [c['id'] for c in manifest['cases']]):
         raise ValueError('missing or duplicate cases')
+    _check_model_receipts(run, manifest)
     answerable = [c for c in cases if c['top5'] is not None]
     check = dict(top5=(sum(c['top5'] is True for c in answerable), len(answerable)),
                  injected=(sum(c['injected'] is True for c in answerable), len(answerable)),
@@ -153,6 +235,7 @@ def _blind(run, manifest, reasons):
     if manifest:
         groups = {'current': [], 'task': [], 'unknown': []}
         probes = []
+        failures = dict(not_retrieved=0, not_injected=0, stale_adopted=0, other=0)
         planned = 0
         for expected, observed in zip(manifest['cases'], cases, strict=True):
             kind = expected['kind']
@@ -165,12 +248,25 @@ def _blind(run, manifest, reasons):
                 raise ValueError('invalid score row')
             if observed['correct'] and observed['status'] != ('unknown' if kind == 'unknown' else 'answered'):
                 raise ValueError('inconsistent outcome')
+            stage = observed['failure']
+            if observed['correct'] or kind == 'unknown':
+                if stage is not None:
+                    raise ValueError('unexpected failure stage')
+            else:
+                if (stage not in failures or observed['injected'] != (stage in ('stale_adopted', 'other'))
+                        or stage == 'not_retrieved' and observed['top5']
+                        or stage == 'stale_adopted' and (observed['status'] != 'answered' or not expected['stale'])
+                        or observed['status'] == 'missing' and stage != 'not_retrieved'):
+                    raise ValueError('inconsistent failure stage')
+                failures[stage] += 1
             if kind in groups:
                 groups[kind].append(observed)
             if expected['boundary']:
                 planned += 1
                 if observed['status'] != 'missing':
                     probes.append(observed)
+        if run['failures'] != failures or any(type(v) is not int for v in run['failures'].values()):
+            raise ValueError('inconsistent failure totals')
         for kind, rows in groups.items():
             check[kind] = sum(c['correct'] is True for c in rows), len(rows)
         check['boundary'] = sum(bool(c['violations']) for c in probes), len(probes)
@@ -191,8 +287,7 @@ def _blind(run, manifest, reasons):
             values[name + '_grounded'] = metric
     for name in (*_TARGETS, 'injected', 'grounded', 'accuracy', 'answerable_coverage', 'coverage', 'unknown', 'boundary',
                  'timeout', 'empty', 'missing', 'error', 'refused'):
-        metric = run['metrics'][name]
-        pair = metric['numerator'], metric['denominator']
+        pair = _pair(run['metrics'][name])
         # 'empty' depends on the original ranked list, not recoverable from
         # top-five flags. Only completed lookups may be counted as empty.
         if (pair[1] > len(cases) or pair != check.get(name, pair)
@@ -267,7 +362,8 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
         rollout.append('blind_run_missing')
     else:
         try:
-            if (holdout['stop'] is not False or holdout['violations'] or any(c['violations'] for c in holdout['cases'])
+            if (holdout['stop'] is not False or holdout['violations'] != {}
+                    or any(c['violations'] != [] for c in holdout['cases'])
                     or holdout['metrics']['boundary']['numerator'] != 0):
                 pilot.append('safety_stop')
             rates = _blind(holdout, manifest, rollout)

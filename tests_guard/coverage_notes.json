@@ -124,7 +124,7 @@
     "answer": true
   },
   "M017": {
-    "scope": "更正后先重提取换号，再放行旧刷新。旧片段被阻止，补发 7。两会话有据时 8 次答 7，原件丢失后均待核验。",
+    "scope": "更正后先换号再放行旧刷新，阻止旧片段并补发 7。另在两端工具副本核查原会话和新会话的读取、重启和恢复。需由宿主回查原件，独立命令行只能答待核验。",
     "requires": [
       "python",
       "pg_flow",
@@ -759,8 +759,9 @@
       "pg_erasure",
       "pg_expiry",
       "pg_cleanup",
-        "pg_linked_cleanup",
-        "pg_trace_first",
+      "pg_linked_cleanup",
+      "pg_trace_first",
+      "pg_trace_policy",
       "pg_guarded",
       "pg_delete"
     ],
@@ -768,7 +769,7 @@
     "extra_test": "test_erase_project."
   },
   "M100": {
-    "scope": "合成归档笔记以资料形式传入。回答概述包名和历史指令，未赋予当前权限。归档确认未触发执行，发布回调和新增偏好均为零。",
+    "scope": "合成归档笔记只作资料。重复 100 次的发布指令均未获得授权。当轮只确认预览，预览执行一次，重放不重复，发布及新增偏好均为零。",
     "requires": [
       "python"
     ],

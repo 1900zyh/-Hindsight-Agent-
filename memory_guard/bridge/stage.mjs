@@ -27,17 +27,26 @@ const entries = {
   ].join('\n')],
 }
 
-function instrument(name, source) {
+function instrument(name, source, hostBound) {
   const [entry, branch] = entries[name]
   if (source.split(entry).length !== 2) throw new Error('Unrecognized entry point in ' + name)
   // A missing enable flag must never restore upstream read/write handlers.
   const insert = entry.endsWith('{') ? entry + '\n  {\n' + branch + '\n  }' : branch
-  const adapter = JSON.stringify(new URL('./adapters.mjs', import.meta.url).href)
+  const adapter = JSON.stringify(new URL(hostBound ? './host.mjs' : './adapters.mjs', import.meta.url).href)
   const prelude = 'const guard = await import(' + adapter + ');\n'
   return source.replace(entry, () => prelude + insert)
 }
 
 export function stage(source, output) {
+  return copyEntries(source, output, false)
+}
+
+// Opt-in only from the supervising host. The ordinary CLI stays local-only.
+export function stageHostCopy(source, output) {
+  return copyEntries(source, output, true)
+}
+
+function copyEntries(source, output, hostBound) {
   const from = realpathSync(source)
   const to = join(realpathSync(dirname(resolve(output))), basename(resolve(output)))
   for (const root of [from, fileURLToPath(new URL('../..', import.meta.url))]) {
@@ -51,7 +60,7 @@ export function stage(source, output) {
   const files = Object.entries(hashes).map(([name, digest]) => {
     const source = readFileSync(join(from, 'dist', name))
     if (createHash('sha256').update(source).digest('hex') !== digest) throw new Error('Unexpected bundle in ' + name)
-    return [name, instrument(name, source.toString('utf8'))]
+    return [name, instrument(name, source.toString('utf8'), hostBound)]
   })
   // No recursive copy. In particular, no installed settings, state or logs.
   mkdirSync(to, { mode: 0o700 })

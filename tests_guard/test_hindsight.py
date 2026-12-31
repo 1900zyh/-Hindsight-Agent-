@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 from memory_guard.hindsight import HindsightSources, SourceSpec
+from memory_guard.host_reader import VerifiedHostReader
 from memory_guard.ledger import Claim, Ledger, Scope
 from memory_guard.pages import Pages
 from memory_guard.reader import read
@@ -93,6 +94,58 @@ class SourceChecks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.pages.current(self.written)['verified'])
         self.assertNotIn(self.spec.line, self.pages.current(self.written)['context'])
         self.assertNotIn(self.spec.source, read(self.ledger, self.spec.claim.subject)['injected'])
+
+    async def test_M017_M080_M085_host_checks_live_document_again_before_delivery(self):
+        await self.prepare()
+        host = VerifiedHostReader(self.ledger, self.sources, self.specs)
+        query = 'Desktop 当前版本号是多少？只答版本号。'
+        self.assertEqual(read(self.ledger, query)['injected'], [])
+        async def request(operation, query=''):
+            return await host.request('codex', 'alpha', operation, query)
+
+        result = await request('context', query)
+        self.assertEqual(result['answer'], '7')
+        self.assertIn(self.spec.source, result['context'])
+        self.assertEqual((await request('revision'))['revision'], result['revision'])
+        with self.assertRaises(PermissionError):
+            await request('revision')
+        await request('context', query)
+        original = self.documents.pop(self.spec.document_id)
+        with self.assertRaisesRegex(RuntimeError, 'before delivery'):
+            await request('revision')
+        lost = await request('context', query)
+        self.assertEqual(lost['answer'], '待核验')
+        self.assertNotIn(self.spec.source, lost['context'])
+        self.assertNotEqual(lost['revision'], result['revision'])
+        await request('revision')
+        self.documents[self.spec.document_id] = original
+        self.assertEqual((await request('context', query))['answer'], '待核验')
+
+    async def test_host_channel_is_bound_to_one_scope_and_one_read(self):
+        await self.prepare()
+        for specs in ([self.spec, self.spec], [replace(self.spec, bank_id='different')]):
+            with self.assertRaises(ValueError):
+                VerifiedHostReader(self.ledger, self.sources, specs)
+        host = VerifiedHostReader(self.ledger, self.sources, self.specs)
+        check = host.request
+        for client, project, branch in [('dsh', 'alpha', ''), ('codex', 'other', ''), ('codex', 'alpha', 'dev')]:
+            with self.assertRaises(PermissionError):
+                await check(client, project, 'context', branch=branch)
+        with self.assertRaises(ValueError):
+            await check('codex', 'alpha', 'retain')
+        await check('codex', 'alpha', 'context')
+        with self.assertRaises(ValueError):
+            await check('codex', 'alpha', 'context')
+        with self.assertRaises(PermissionError):
+            await check('codex', 'alpha', 'revision')
+        await check('codex', 'alpha', 'context')
+        self.ledger.record(Claim('other', 'version'), event_id='entry', source='test', value='8', kind='world')
+        with self.assertRaisesRegex(RuntimeError, 'before delivery'):
+            await check('codex', 'alpha', 'revision')
+        await check('codex', 'alpha', 'context')
+        self.sources.request = object()
+        with self.assertRaises(PermissionError):
+            await check('codex', 'alpha', 'revision')
 
     async def test_M006_exact_live_world_fact_without_observation(self):
         self.model['reflect_response']['based_on'] = {'world': [{'id': self.spec.fact_id}]}

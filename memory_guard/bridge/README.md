@@ -2,6 +2,16 @@
 
 适配器只为本地验证生成六个入口副本。它不注册钩子，不替换原安装，也不接管项目中单独存在的 Python Codex 钩子或 DSH 偏好插件。副本引用当前源码树，移动源码后请重新生成。第三方文件留在仓库外。写入、修订、任务、偏好、后台维护和恢复由[可信宿主](../README.md)负责。
 
+## 在隔离宿主中回查原件
+
+默认 `stage` 生成的副本只能查本地账本。对必须回查 Hindsight 原件的来源，单独启动时只会得到待核验。用 `stageHostCopy(source, output)` 显式生成另一份绑定宿主的副本。两种方式均按固定摘要检查插件源码，均不注册到已安装的客户端。
+
+1. 父进程为每个通道固定项目目录、客户端、库、分支、时区和已审核的来源清单。核对进程身份及真实授权，创建 `VerifiedHostReader(ledger, sources, specs, branch=..., time_zone=...)`。原件失效时它会登记禁用限制。对历史日期沿用本地时间查询，不能用今天的原件代替过去的依据。
+2. Codex 子进程使用宿主创建的专用 Node IPC 通道。请求包含 `id, scope, operation, query`，父进程核对预先绑定的范围，返回同一编号的 `{id, data}` 或 `{id, failed: true}`。DSH 在独立宿主进程导入 `host.mjs`，调用一次 `bind(callback)`。回调接收范围、操作和查询。宿主应核对全部范围，不接受工具传来的路径或连接参数。
+3. 每次读取在同一通道依次调用 `request(client, project, 'context', query, branch)` 和 `request(client, project, 'revision', '', branch)`。后一次重核实际注入的原件和修订。首份结果仅供网关暂存。通道同一时间只服务一组请求，超时、断线或格式异常后须重建。已明确拒绝的过时读取可在下一问重新查询。
+
+`tests_guard.pg_cycle` 在两个临时项目上测试钩子及 recall、read_page、reflect 工具。Codex 的两个钩子会话共用当时的 MCP 进程，切换恢复目录时重开进程。DSH 由测试端驱动原生插件事件。测试恢复的是本地账本，PostgreSQL 删档和恢复由另外的测试负责。这里只验证程序返回的内容，未运行交互式桌面客户端或生成模型。
+
 ## 离线验证
 
 在仓库根目录运行，需要 Git、Node.js 和 Python。未指定本机包路径时，仅验证路由、身份和本地 Python 网关，依赖入口副本的测试会跳过。指定包路径后，还会在临时目录运行六个入口的副本。测试只使用合成配置、临时 Git 仓库和临时数据，结束后自动清理。TAP 输出中的 `# guard-receipt` 行附带 Base64 编码的 UTF-8 JSON，记录实际读取值、修订事件和来源编号。`tests_guard.report` 会自动解码并收录在 `results.node.diagnostics`。

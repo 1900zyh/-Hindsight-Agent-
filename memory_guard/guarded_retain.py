@@ -38,14 +38,20 @@ def trace_mode(engine):
     try:
         from hindsight_api import __version__
         from hindsight_api.config import get_config
-        from hindsight_api.engine.llm_trace import LLMTraceRecorder
+        from hindsight_api.engine.llm_trace import LLMTraceRecorder, current_trace_context, traced_call_metadata
         from hindsight_api.extensions.llm_request import installed_llm_request_extension
         from hindsight_api.tracing import get_span_recorder
         if (__version__ != '1.4.1' or engine._initialized is not True or
                 type(engine._llm_recorder) is not LLMTraceRecorder or
                 installed_llm_request_extension() is not None or engine._model_call_recorder is not None):
             return None
-        return _mode(get_config(), engine._llm_recorder, get_span_recorder()._recorders)
+        mode = _mode(get_config(), engine._llm_recorder, get_span_recorder()._recorders)
+        # Metadata-only tracing still persists arbitrary operation and call
+        # metadata in 1.4.1. Require a fresh top-level invocation, including
+        # after each await. Never silently clear the caller's attribution.
+        if mode == 'metadata' and (current_trace_context() is not None or traced_call_metadata(None)):
+            return None
+        return mode
     except Exception:
         return None
 

@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from .chains import run_drills, validate_drills
+from memory_guard.cycle_evidence import validate_client_cycles
 from .evidence import evaluate_case, read_answers, recall_metrics
 from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, summarize_erasure,
                                          trace_first_erasure)
@@ -137,13 +138,14 @@ def report(results, answers=None, reviews=None, *, initial=None, drills=None):
     trace_first = trace_first_erasure(results)
     trace_policy = database_trace_prevention(results)
     drills_verified = validate_drills(drills)
+    clients_verified = validate_client_cycles(results)
     return dict(timestamp=datetime.now(timezone.utc).isoformat(), results=results, counts=dict(counts),
                 diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
                 recall=recall_metrics(results), erasure=erasure, source_checked=initial is not None,
                 controlled_erasure=controlled, trace_first_erasure=trace_first, database_trace_prevention=trace_policy,
-                drills=drills, drills_verified=drills_verified,
+                drills=drills, drills_verified=drills_verified, client_cycles_verified=clients_verified,
                 stop=(erasure['stop'] or not controlled['verified'] or not trace_first['verified'] or
-                      not trace_policy['verified'] or not drills_verified or
+                      not trace_policy['verified'] or not drills_verified or not clients_verified or
                       any(r['result'] != '通过' for r in notes.values())),
                 scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
 

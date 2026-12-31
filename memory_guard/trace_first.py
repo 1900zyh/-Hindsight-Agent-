@@ -8,8 +8,8 @@ and the separate local erasure and recovery checks have all succeeded.
 """
 from dataclasses import asdict, dataclass, replace
 
-from .guarded_delete import (DeletePlan, _binding, _check, _document_last, _inventory, _last_complete,
-                             _progress, _reconcile, apply_delete)
+from .guarded_delete import (DeletePlan, _binding, _check, _document_last, _drain_traces, _inventory,
+                             _last_complete, _progress, _reconcile, _trace_idle, apply_delete)
 from .ledger import fingerprint
 from .trace_cleanup import (TraceReview, _apply_rows, _cascade_rows, _identity, _ids,
                             _last_review, _unaccounted, review_traces)
@@ -31,7 +31,7 @@ async def _engine_identity(sources, spec):
 
 async def _current(ledger, sources, privacy, spec, turn_id, document):
     _check(type(document) is DeletePlan and not document.previous and document.start == 0)
-    await sources.engine._llm_recorder.flush()
+    # Reconciliation drains both recorder queues before reading the inventory.
     binding, cursor, tree, prefs, blocked = await _reconcile(ledger, sources, privacy, spec, turn_id, document)
     _check(binding == document.binding and cursor == 0 and prefs == document.preferences)
     _check(_last_complete(_progress(privacy._db, spec.source)) == document.completed)
@@ -86,6 +86,7 @@ async def apply_trace_first(ledger, sources, privacy, spec, turn_id, plan, write
         page = privacy.turn_ref(turn_key(spec.scope.project, document.page))
 
         def exclude():
+            _trace_idle(sources.engine)
             _check(_binding(*args, document.mode, document.page, document.linked) == binding)
             tree, prefs, blocked = expected
             db = privacy._db
@@ -105,8 +106,9 @@ async def apply_trace_first(ledger, sources, privacy, spec, turn_id, plan, write
         result = await apply_delete(*args, document, approved=fingerprint(asdict(document)), offline=True)
         if result['status'] != 'verified':
             return receipt
-        await sources.engine._llm_recorder.flush()
+        await _drain_traces(sources.engine)
         _check(await _identity(writer, spec) == traces.database and await _unaccounted(writer, spec, ()) is False)
+        _trace_idle(sources.engine)
         return dict(result, trace_edits=cleared['changed'], cascade_count=len(plan.cascade))
     except Exception:
         # Keep potentially sensitive engine and connection details out of receipts.
