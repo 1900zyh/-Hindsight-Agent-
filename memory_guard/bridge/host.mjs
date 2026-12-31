@@ -67,10 +67,10 @@ async function dispatch(target, operation, query) {
   }
 }
 
-async function read(client, cwd, mode, query) {
+async function read(client, cwd, mode, query, _call, binding) {
   if (busy || closed) throw new QueryFailure()
   busy = true
-  try { return await readContext(client, cwd, mode, query, dispatch) }
+  try { return await readContext(client, cwd, mode, query, dispatch, binding) }
   finally { busy = false }
 }
 

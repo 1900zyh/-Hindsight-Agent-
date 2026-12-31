@@ -88,14 +88,19 @@ async function retireRecalls(step) {
   const session = agent.session
   if (!session?.surface && !session?.deriveMessages) return true // inbox-only hosts
   if (!session.surface || typeof session.deriveMessages !== 'function') return false
-  if (!session.deriveMessages().some(isRecall)) return true
+  const count = session.deriveMessages().filter(isRecall).length
+  if (!count) return true
   const end = session.seq
   if (!Number.isSafeInteger(end) || end <= 0) return false
-  const events = await session.readEvents(0, end)
-  if (step.agent !== agent || agent.session !== session || session.seq !== end || step.signal.aborted) return false
+  // The active surface can be sparse or reordered after a replacement. Work
+  // backwards from the latest step without copying the full audit log.
+  const nodes = session.surface.nodes
   const changes = []
-  for (const seq of session.surface.nodes) {
-    const event = events[seq]
+  for (let i = nodes.length - 1; i >= 0 && changes.length < count; i--) {
+    const seq = nodes[i]
+    if (!Number.isSafeInteger(seq) || seq < 0 || seq >= end) return false
+    const [event] = await session.readEvents(seq, seq + 1)
+    if (step.agent !== agent || agent.session !== session || session.seq !== end || step.signal.aborted) return false
     if (event?.seq !== seq) return false
     if (event.type !== 'user/message' || event.data.role !== 'user' || !isRecall(event.data)) continue
     const message = { id: randomUUID(), role: 'developer', source: { kind: 'plugin:hindsight' }, content: [] }
@@ -103,38 +108,53 @@ async function retireRecalls(step) {
       surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
     }])
   }
-  if (!changes.length) return false
-  session.append(changes)
+  if (changes.length !== count) return false
+  session.append(changes.reverse())
   return !session.deriveMessages().some(isRecall)
 }
 
 export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }, read = readContext) {
   // Bind each call to the executing agent, never to a template or the launch cwd.
   const started = new WeakMap()
+  // The SDK gives each turn its own abort signal. Retain only the query for
+  // the immediately following step, never a lookup result or a failure notice.
+  const queries = new WeakMap()
   ctx.on('agent/pre-step', async (step, next) => {
-    const { agent, signal } = step
+    const { agent, signal, turn, step: index } = step
     const session = agent?.session
+    const sid = session?.header?.id
+    const cwd = workspace(step)
+    const prior = queries.get(signal)
+    queries.delete(signal)
+    const sameScope = () => step.agent === agent && agent?.session === session && session?.header?.id === sid &&
+      step.signal === signal && step.turn === turn && step.step === index && workspace(step) === cwd
+    // Downstream pre-step hooks may summarize the surface inside next().
+    if (!await retireRecalls(step).catch(() => false) || !sameScope()) return { kind: 'reject' }
     const pending = await next()
     if (pending.kind !== 'enter') return pending
-    if (step.agent !== agent || agent?.session !== session ||
-        !await retireRecalls(step).catch(() => false)) return { kind: 'reject' }
+    if (!sameScope() || session?.deriveMessages?.().some(isRecall)) return { kind: 'reject' }
     // Some hosts include an earlier injection in the next batch. Remove only
     // our own messages, even when this step cannot deliver a replacement.
     const messages = pending.messages.filter(message => !isRecall(message))
     const decision = messages.length === pending.messages.length ? pending : { ...pending, messages }
-    if (process.env.HINDSIGHT_DISABLE_HOOKS || signal.aborted) return decision
-    const cwd = workspace(step)
+    if (!cwd || process.env.HINDSIGHT_DISABLE_HOOKS || signal.aborted) return decision
     const latest = decision.messages.findLast(message => ['user', 'goal'].includes(message?.source?.kind))
-    const prompt = latest && promptOf([latest])
-    if (!cwd || !prompt) return decision
-    const sid = agent.session.header.id
+    const continuation = prior && prior.agent === agent && prior.session === session && prior.sid === sid &&
+      prior.cwd === cwd && prior.turn === turn && prior.index + 1 === index
+    const prompt = latest ? promptOf([latest]) : continuation && prior.prompt
+    if (!prompt) return decision
     const previous = started.get(agent)
-    const mode = previous?.id === sid && previous?.cwd === cwd ? 'prompt' : 'firstPrompt'
-    const result = await read('dsh', cwd, mode, prompt).catch(hookFailure)
-    if (agent.session !== session || session.deriveMessages?.().some(isRecall)) return { kind: 'reject' }
-    if (!result?.context || signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS ||
-        step.agent !== agent || cwd !== workspace(step) || sid !== agent.session.header.id) return decision
-    if (!result.failed) started.set(agent, { id: sid, cwd })
+    const mode = previous?.session === session && previous?.id === sid && previous?.cwd === cwd ? 'prompt' : 'firstPrompt'
+    const binding = { expected: latest ? undefined : prior.binding }
+    const result = await read('dsh', cwd, mode, prompt, undefined, binding).catch(hookFailure)
+    if (!sameScope() || session.deriveMessages?.().some(isRecall)) return { kind: 'reject' }
+    if (signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS) return decision
+    if (sid && Number.isSafeInteger(turn) && turn > 0 && Number.isSafeInteger(index) && index > 0 &&
+        result && binding.verified) {
+      queries.set(signal, { agent, session, sid, cwd, turn, index, prompt, binding: binding.verified })
+    }
+    if (!result?.context) return decision
+    if (!result.failed) started.set(agent, { session, id: sid, cwd })
     return { ...decision, messages: [...decision.messages, injectionMessage(result.context)] }
   }, { prepend: true })
   ctx.inject(['tools'], ({ tools }) => {

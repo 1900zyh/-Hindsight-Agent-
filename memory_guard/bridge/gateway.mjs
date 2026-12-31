@@ -1,5 +1,6 @@
 // The isolated adapter accepts no bank, client or executable from a prompt or a tool call.
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { localPath, matching, resolveMapping, verifyBranch, within } from './identity.mjs'
@@ -92,11 +93,14 @@ export function currentQuery(raw) {
 
 // Neither a session id nor a revision alone is a cache key. Bypass the original
 // caches and check the resolved project and commit sequence again before use.
-export async function readContext(client, cwd, mode, query = '', call = invoke) {
+export async function readContext(client, cwd, mode, query = '', call = invoke, binding) {
   let target, text
   try {
     if (typeof query !== 'string') throw unavailable()
     target = scope(client, cwd, mode)
+    // A DSH continuation may carry a prompt from before an awaited tool.
+    // Check the selected target before sending that prompt to any reader.
+    if (binding?.expected !== undefined && binding.expected !== scopeFingerprint(target)) throw unavailable()
     const prompt = mode === 'prompt' || mode === 'firstPrompt'
     text = prompt && !target.auto ? '' : currentQuery(query)
     if (!text && query && (!prompt || target.auto)) throw unavailable()
@@ -116,8 +120,14 @@ export async function readContext(client, cwd, mode, query = '', call = invoke) 
     if (current.home !== target.home || current.project !== target.project || current.root !== target.root ||
         current.stamp !== target.stamp || current.pinned !== target.pinned ||
         current.branch !== target.branch || current.zone !== target.zone || current.auto !== target.auto) throw unavailable()
+    if (binding) binding.verified = scopeFingerprint(target)
   } catch { throw unavailable() }
   if (failure) throw failure
   return { revision: snapshot.revision, context: snapshot.context,
     decision: snapshot.method !== 'context' ? snapshot.answer : undefined }
+}
+
+function scopeFingerprint({ home, client, project, root, stamp, pinned, branch, zone, auto }) {
+  const fields = [home, client, project, root, stamp, pinned, branch, zone, auto]
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 }

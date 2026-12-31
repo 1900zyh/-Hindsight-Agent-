@@ -75,13 +75,30 @@ def suite(name, args, env, *, node=False):
     return dict(count=len(tests), tests=tests, diagnostics=diagnostics)
 
 
+def dsh_steps(sdk, env):
+    """Capture the offline SDK loop separately from model and timing evidence."""
+    run = subprocess.run(['node', 'tests_guard/dsh_steps.mjs', str(sdk.resolve(strict=True))],
+                         cwd=ROOT, env=env, stdout=subprocess.PIPE, encoding='utf-8', timeout=60, check=True)
+    data = json.loads(run.stdout)
+    versions, samples = data['versions'], data['results']
+    if (not versions.get('dsh-agent-loop') or
+            [row['scenario'] for row in samples] != ['correction', 'read-failure'] or
+            any(row['stale'] is not False or row['modelCalls'] != 2 or row['toolCalls'] != 1 for row in samples)):
+        raise ValueError('incomplete DSH tool-step receipt')
+    receipt = dict(scenario='M017', stage='synthetic-dsh-tool-steps', synthetic=True,
+                   providers='scripted', generations=0, versions=versions, samples=samples)
+    tests = ['M017 DSH SDK tool step ' + row['scenario'] for row in samples]
+    print('dsh_steps', len(tests), flush=True)
+    return dict(count=len(tests), tests=tests, diagnostics=[receipt])
+
+
 def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=False, dsh_sdk_root=None):
     env = dict(os.environ, MEMORY_GUARD_TEST_PACKAGE=str(package.resolve()),
                MEMORY_GUARD_PYTHON=sys.executable, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
     args = [sys.executable, '-B', '-X', 'utf8', '-m']
     with ThreadPoolExecutor(max_workers=3) as pool:
-        client = pool.submit(suite, 'node', ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs'],
-                             env.copy(), node=True)
+        node = ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs', 'tests_guard/test_dsh_steps.mjs']
+        client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
         if skip_m099:
             unit.append('--skip-m099')
@@ -106,6 +123,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             trials[module] = exercise(module)
         results.update((module, trials[module]) for module in modules)
         results['node'] = client.result()
+    if dsh_sdk_root:
+        results['dsh_steps'] = dsh_steps(dsh_sdk_root, env)
     if ui_root is not None:
         env['HS_WEB_ROOT'] = str(ui_root.resolve(strict=True))
         for module in ('recent_ui', 'privacy_ui'):
