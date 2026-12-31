@@ -162,6 +162,34 @@ class HostHistory(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(str(result), '甲|乙|hs-')
         self.engine.get_document.assert_not_called()
 
+    async def test_M017_M088_lower_ranked_correction_keeps_the_top_five_miss(self):
+        from memory_guard.verified_history import recall_decision
+        fixed = await self.add_source('fixed', '丙', 5, 'correct')
+        self.now = day(6)
+        wrong = SimpleNamespace(id=self.old.fact_id, fact_type='world')
+        exact = SimpleNamespace(id=fixed.fact_id, fact_type='world')
+        results = [wrong] * 5 + [SimpleNamespace(id=self.observation, fact_type='observation'), exact]
+        self.engine.recall_async.return_value = SimpleNamespace(results=results)
+        args = (self.ledger, self.sources, [self.old, self.new, fixed], CURRENT, self.claim)
+        result = await recall_decision(*args, branch='release')
+        self.assertEqual(result['raw_top5_ids'], [self.old.fact_id] * 5)
+        self.assertEqual(result['retrieved'], [])
+        self.assertEqual(result['correction_ranks'], {fixed.source: 7})
+        self.assertEqual(result['injected'], [fixed.source])
+        self.assertEqual(result['answer'], '丙')
+        self.engine.recall_async.assert_awaited_once()
+        for options in (dict(when=day(5)), dict(observations_only=True)):
+            result = await recall_decision(*args, branch='release', **options)
+            self.assertEqual(result['correction_ranks'], {})
+            self.assertEqual(result['injected'], [])
+        self.documents.pop('fixed')
+        missing = await recall_decision(*args, branch='release')
+        self.assertEqual(missing['stage'], 'not_injected')
+        self.assertNotIn('丙', missing['context'])
+        self.assertEqual(missing['injected'], [])
+        results.pop()
+        self.assertEqual((await recall_decision(*args, branch='release'))['correction_ranks'], {})
+
     async def test_M089_explicit_consent_is_separate_from_mixed_search(self):
         with self.assertRaises(ValueError):
             self.host(allow=True)

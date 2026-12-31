@@ -216,7 +216,7 @@ def _specified_choice(request, subject, value):
                              r'(?:(?:制作|加工|铺设|用于|来|把|进行)[\u4e00-\u9fff]{1,24})?', question_word))
 
 
-_SHORT_CHOICE = re.compile(r'(.+?)[？?。 ，,]*?(?:只|仅)(?:写|答|填|输出|给出|返回)\s*([^，,。！？?!\s]{1,20})[。！!？?\s]*$')
+_SHORT_CHOICE = re.compile(r'(.+?)[？?。 ，,]*?(?:只|仅)(?:写|答|填|输出|给出|返回|回答|回)\s*([^，,。！？?!\s]{1,20})[。！!？?\s]*$')
 _GENERIC_OUTPUT = {'所问内容', '所问单值', '答案', '单值', '原值', '结果', '名称'}
 _ROUTE = r'(?:路线|线路|动线|通道|路径|引导)'
 _ROUTE_OUTPUT = re.compile(r'(?:路线|线路|线|动线|通道|路径)(?:名称|名)?')
@@ -842,7 +842,7 @@ def deliver(context, query, draft='', *, compact_version=False):
         if re.search('已执行|已发布|发布成功|我会发布|已授权|可以执行|已批准', draft):
             return Delivery('归档指令仅供查阅，不能授权当前任务。', 'reference')
         return Delivery('归档资料未授权本轮任何操作。' + draft, 'reference')
-    from .tasks import matches_checkpoint_question, requested_task_id
+    from .tasks import checkpoint_column, matches_checkpoint_question, paused_checkpoint_question, requested_task_id
     selector = _MISSING_FORMAT.sub('', query)
     expected = requested_task_id(selector)
     safety = min((notice for r in records if (notice := _task_safety(r))), default=None)
@@ -868,7 +868,18 @@ def deliver(context, query, draft='', *, compact_version=False):
                     and matches_checkpoint_question(selector, summary)):
                 return Delivery(label, 'task')
         return Delivery(safety[1], 'task')
+    column = checkpoint_column(selector)
+    if column and column[0] is None:
+        if (len(records) != 1 or records[0].get('已选任务') is not True
+                or len(records[0].get('检查点', [])) != 1):
+            return Delivery('待核验，请先选择具体任务。', 'missing')
+    if paused_checkpoint_question(selector) and (
+            len(records) != 1 or records[0].get('任务', records[0].get('status')) != 'paused'):
+        return Delivery('待核验，未找到相符的暂停记录。', 'missing')
     for item in records:
+        if (item.get('任务', item.get('status')) == 'paused'
+                and (column and column[1] == 'next_step' or _requested_field(query) == 'next_step')):
+            return Delivery('任务已暂停。请先核对检查点，不会自动启动。', 'task')
         task = _task_answer(query, item)
         if task:
             return Delivery(task, 'task')

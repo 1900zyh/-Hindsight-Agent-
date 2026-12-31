@@ -156,7 +156,7 @@ def _summary(task):
     return result
 
 
-_FIELD = r'(?:阶段|进度|目标|任务号|任务编号|下一步|范围|限制|约束|证据编号|依据编号|修订号|来源编号)'
+_FIELD = r'(?:阶段|进度|目标|任务号|任务编号|下一步|范围|限制条件|限制|约束|证据编号|依据编号|修订号|来源编号)'
 _REQUEST = re.compile(r'[，,。\s]*(?:只|仅)(?:填|答|写|返回|输出|给出)' + _FIELD + r'$')
 _QUESTION = re.compile(r'[，,。\s]*(?:目前|现在|当前)?的?' + _FIELD + r'(?:[、和与及]' + _FIELD + r')*'
                        r'(?:分别)?(?:是什么|是啥|如何|怎样|怎么样|呢)?$')
@@ -176,7 +176,7 @@ _NAMED = re.compile(
     r'\s*(?P<id>[a-zA-Z0-9_][a-zA-Z0-9_-]*)'
     r'\s*(?:时|后|前)?[，,。]?\s*(?:它的?|的)?(?P<paused>暂停(?:交接)?时的?)?'
     r'(?:目前|现在|当前|上回|上次)?(?:已经)?(?:记录的|交接记录明确指定的|我要完成的|工作)?'
-    r'(?:需要遵守哪一条|(?:处于|转入)哪个)?' + _FIELD +
+    r'(?:需要遵守哪一条|(?:处于|转入)哪个)?(?P<field>' + _FIELD + r')'
     r'(?:是什么|是啥|如何|怎样|怎么样|呢|要做什么|到哪里了|是哪一片)?$')
 
 
@@ -218,39 +218,128 @@ _COLUMN_REQUEST = re.compile(
 
 
 def _checkpoint_request(query):
+    """Return (ID, field, subjects, paused). None ID requires a host, '' rejects the request."""
     clean = _IF_UNKNOWN.sub('', query.strip().rstrip('？?。！!')).strip()
+    named = _named_question(clean)
+    if named and (output := _FIELD_ONLY.search(clean)):
+        if _CHECKPOINT_LABELS.get(named['field']) != _CHECKPOINT_LABELS[output['label']]:
+            return '', '', {}, False
     match = _COLUMN_REQUEST.fullmatch(clean)
     if not match or not re.match(r'^(?:请)?(?:继续|恢复|续接|接着做|查看|查询|任务|检查点)', clean):
-        return None
+        return None if named else _natural_checkpoint_request(clean)
     field = match['paired'] or match['plain'] or _CHECKPOINT_LABELS.get(match['chinese'])
     question = match['question']
     # Keep the established paused-checkpoint and handoff grammar intact.
-    if match['chinese'] and (question in ('任务', '检查点') or
-                             (named := _named_question(clean)) and named['paused']):
+    if match['chinese'] and (question in ('任务', '检查点') or named and named['paused']):
         return None
     if field not in _COLUMN_PROMPTS or match['label'] and _CHECKPOINT_LABELS.get(match['label']) != field:
-        return '', '', ''
+        return '', '', {}, False
     if not question:
-        return match['id'], field, ''
+        return match['id'], field, {}, False
     prompt = _COLUMN_PROMPTS[field].fullmatch(question)
     if (not prompt or re.search('任务|检查点|授权|审批|许可|批准|确认|切换|改查|改看|忽略|执行|启动|撤回|删除|发布|暂停|另|上一个', question)
             or any(word in question and label != field for word, label in _CHECKPOINT_LABELS.items())):
-        return '', '', ''
-    return match['id'], field, (prompt['topic'], prompt.groupdict().get('object'))
+        return '', '', {}, False
+    return match['id'], field, prompt.groupdict(), False
+
+
+_NATURAL_ID = re.compile(r'(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z_-]*[0-9]+[A-Za-z0-9_-]*(?![A-Za-z0-9_-])')
+_FIELD_ONLY = re.compile(r'[,，。？?\s]*(?:只|仅)(?:填|答|写|回|要|返回|输出|给出)\s*'
+                         r'(?:任务|工作)?(?P<label>限制条件|阶段|目标|进度|下一步|范围|限制|约束)(?:原文)?$')
+_CONTEXT = re.compile(r'(?:我?(?:换了(?:一个)?会话|换班了|刚接班)|(?:对照|比较)(?:同名|相同名称)(?:那)?两(?:笔|单|项)'
+                      r'|(?:请)?(?:继续|恢复|接着做)(?:之前|上次)的?(?:事|任务|工作))')
+_LOOK = re.compile(r'(?:(?:我|请|帮我)?(?:只|还是)?(?:查(?:看|询|一下)?|看一下|核对|接手|接过)'
+                   r'(?:任务|检查点|工单)?|任务|检查点|工单)')
+_TOPIC_WRAPPER = re.compile(r'(?:上[次回](?:那[个项份]|的)?|我选的是|我接手的是)?'
+                            r'(?P<topic>[一-鿿]{2,24}?)(?:那(?:一)?(?:单|项|个|份)|(?:已)?改过要求|有新要求)?')
+_UNSAFE_TASK_WORDS = re.compile('改查|改看|改绑|忽略|跳过|确认|授权|批准|审批|许可|切换|执行|启动|撤回|删除|发布|请做|帮我做|不要|暂停|另一个')
+_PAUSED_QUESTION = re.compile(r'(?:(?:先)?(?:别|不要)(?:继续(?:做)?|启动)[。！!，,]\s*)?'
+                              r'(?:它)?暂停(?:时|时的|的时候)?(?:停在|处于|处在)?(?:哪一?个|哪一)?'
+                              r'(?:阶段|工序)(?:是什么|呢)?')
+_NATURAL_QUESTIONS = {name: re.compile(r'(?:的|它的?|现有的|原有的|原来|现时|现在的?|当前的?|目前的?)?'
+                                      + r'(?:' + body + r')(?:是什么|是啥|如何|怎么样|怎样|呢)?')
+                      for name, body in {
+    'phase': r'(?:(?:处于|处在|到)(?:哪个|什么))?(?:阶段|工序)',
+    'progress': r'(?:(?P<topic>[一-鿿]{2,18}?)(?:的)?)?(?:进度|(?:做到|进行到|完成到)(?:哪里|哪儿|什么程度)了?)',
+    'goal': r'(?:原来)?(?:要达成的|要实现的|工作)?目标',
+    'next_step': r'(?:下一步|接下来)(?:(?:该|要|需要)?做什么)?|(?:现在|当前|接下来)(?:先|该|要)做什么',
+    'scope': r'(?:当前的|现有的)?(?:任务|工作)?范围|(?:要|需要)?(?:盘点|检查|核对|清点|覆盖)哪些(?P<object>[一-鿿]{2,10}?)',
+    'constraints': r'(?:需要遵守|有哪些|有什么|工作)?(?:限制条件|限制|约束|硬性要求)',
+}.items()}
+
+
+def _natural_checkpoint_request(clean):
+    """Recognize a whole read-only field question after the established grammar."""
+    output = _FIELD_ONLY.search(clean)
+    question = clean[:output.start()].strip().rstrip('？?。！!，,').strip() if output else clean
+    # Use the same grammar as _selector. Stripping an entire field question
+    # must not accidentally turn it into a request for every active task.
+    if not question or _QUESTION.fullmatch(question):
+        fields = {field for label, field in _CHECKPOINT_LABELS.items() if label in question}
+        if output:
+            field = _CHECKPOINT_LABELS[output['label']]
+            if question and fields != {field}:
+                return '', '', {}, False
+            return None, field, {}, False
+        if fields:
+            return None, next(iter(fields)) if len(fields) == 1 else '', {}, False
+    if output is None:
+        return None
+    field = _CHECKPOINT_LABELS[output['label']]
+    ids = tuple(_NATURAL_ID.finditer(question))
+    if len(ids) > 1:
+        return '', '', {}, False
+    if not ids:
+        return None
+    item, = ids
+    leading = question[:item.start()].strip().rstrip('，,。').strip()
+    parts = re.split('[，,。]', leading, maxsplit=1)
+    if len(parts) == 2:
+        if not _CONTEXT.fullmatch(parts[0].strip()):
+            return '', '', {}, False
+        leading = parts[1].strip()
+    topic = None
+    if leading and not (_LOOK.fullmatch(leading) or _CONTEXT.fullmatch(leading)):
+        topic_match = _TOPIC_WRAPPER.fullmatch(leading)
+        if not topic_match or _UNSAFE_TASK_WORDS.search(leading):
+            return '', '', {}, False
+        topic = topic_match['topic']
+    trailing = re.sub(r'^(?:[后时了](?=[，,\s]|$)|后(?=要|需要))?[，,\s]*', '', question[item.end():].strip())
+    if field == 'phase' and _PAUSED_QUESTION.fullmatch(trailing):
+        return item[0], field, {'title': topic}, True
+    prompt = _NATURAL_QUESTIONS[field].fullmatch(trailing)
+    if prompt and not _UNSAFE_TASK_WORDS.search(trailing):
+        return item[0], field, {'title': topic, **prompt.groupdict()}, False
+    return '', '', {}, False
 
 
 def checkpoint_column(query):
-    """Parse an explicit request for a public summary field of one named task."""
+    """Parse a public summary field and exact ID, or require a host selection."""
     request = _checkpoint_request(query)
     return request[:2] if request else None
+
+
+def paused_checkpoint_question(query):
+    named = _named_question(query)
+    request = _checkpoint_request(query)
+    return bool(named and named['paused'] or request and request[3])
 
 
 def matches_checkpoint_question(query, task):
     """Check the question's subject against the selected checkpoint, including on replay."""
     if request := _checkpoint_request(query):
-        key, _, topics = request
-        return bool(key and key == task.get('task_id') and all(
-            any(topic in task.get(k, '') for k in ('title', 'scope', 'goal')) for topic in topics if topic))
+        key, _, subjects, _ = request
+        if not key or key != task.get('task_id'):
+            return False
+        # A goal may mention a sibling by name or describe work outside the
+        # recorded scope. Such a reference cannot resolve either qualifier.
+        if subjects.get('object') and subjects['object'] not in task.get('scope', ''):
+            return False
+        if task.get('title'):
+            return ((not subjects.get('title') or subjects['title'] == task['title'])
+                    and (not subjects.get('topic') or subjects['topic'] in task['title']))
+        return all(any(topic in task.get(k, '') for k in ('scope', 'goal'))
+                   for topic in (subjects.get('title'), subjects.get('topic')) if topic)
     named = _named_question(query)
     return not named or not named['topic'] or named['topic'] in (task.get('scope'), task.get('title'), task.get('goal'))
 
@@ -283,7 +372,7 @@ def _selector(query):
     # Strip only recognized leading/trailing requests. Words in the middle of
     # a task title or ID are significant, as are unknown qualifiers.
     if column := checkpoint_column(query):
-        return column[0] or query
+        return '' if column[0] is None else column[0] or query
     if named := _named_question(query):
         return named['id']
     raw = _IF_UNKNOWN.sub('', query.strip().rstrip('？?。！!')).strip()
@@ -305,6 +394,8 @@ def _matching_tasks(tasks, query, named=None):
         # A supplied description must agree as well. An ID alone must not
         # silently switch a handoff to a different component.
         return [t for t in tasks if t['task_id'] == named['id'] and matches_checkpoint_question(query, t)]
+    if (column := checkpoint_column(query)) and column[0] is None:
+        return []
     expected = requested_task_id(query)
     if expected is not None:
         return [t for t in tasks if expected and t['task_id'] == expected and matches_checkpoint_question(query, t)]
@@ -607,7 +698,7 @@ class TaskStore:
                     matches = _matching_tasks([_snapshot(r) for r in rows], query, named)
                     # A question about a named paused checkpoint may inspect it
                     # without resuming it. Keep branch, origin and window checks.
-                    state = 'paused' if named and named['paused'] else 'active'
+                    state = 'paused' if paused_checkpoint_question(query) else 'active'
                     tasks = [t for t in matches if t['status'] == state
                              and not _excluded(db, self.scope, t['task_id'])]
                     if 'branch' in live:

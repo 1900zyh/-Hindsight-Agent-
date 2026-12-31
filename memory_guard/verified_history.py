@@ -33,7 +33,7 @@ class _DecisionRanks:
             try:
                 result = await sources.engine.recall_async(sources.bank, query, fact_type=list(kinds),
                                                            max_tokens=MAX_TOKENS, request_context=sources.request)
-                self.hits = tuple(Hit(hit.id, hit.fact_type) for hit in result.results[:5])
+                self.hits = tuple(Hit(hit.id, hit.fact_type) for hit in result.results[:MAX_TOKENS])
             except (TimeoutError, asyncio.CancelledError):
                 self.failure = TimeoutError
                 raise
@@ -60,7 +60,10 @@ async def _parents(gate, hit, ref):
 async def recall_decision(ledger, sources, manifest, query, claim, *, when=None, cutoff=None,
                           branch='', zone=timezone.utc, observations_only=False, budget=1800, timeout=10,
                           _ranks=None):
-    """Require a top-five hit or verified parent. No amendments outside retrieval.
+    """Keep raw top-five ranks apart from a direct, lower-ranked correction.
+
+    A current correction can use its reviewed fact ID later in this same
+    result set. Never expand historical lookups or follow a tail observation.
 
     A caller deferring delivery should check revision and live_sources again
     using stream_verified. The manifest and the requested point come from the host.
@@ -79,6 +82,13 @@ async def recall_decision(ledger, sources, manifest, query, claim, *, when=None,
     with ledger.connect() as db:
         # Select eligible pointers only. Never expose this unchecked record.
         selected = ledger._for_delivery(db, claim, at, known, now)
+        correction = None
+        if (when is None and cutoff is None and not observations_only and selected.get('action') == 'correct'):
+            event = db.execute("""SELECT json_extract(payload,'$.source') FROM events
+                                  WHERE id=? AND claim=? AND action='correct'""",
+                               (selected['authority'], claim.key)).fetchone()
+            if event:
+                correction = event[0]
     allowed = {s.source for s in gate.specs.values() if s.claim == claim and s.fact_type == 'world'
                and s.source in selected['evidence'] and selected['status'] == 'verified'}
 
@@ -87,7 +97,7 @@ async def recall_decision(ledger, sources, manifest, query, claim, *, when=None,
             raise RuntimeError('revision changed during historical lookup')
 
     ranks, retrieved, lineage, failures, checked = [], [], {}, [], {}
-    originals = {}
+    originals, correction_ranks = {}, {}
     kinds = ['observation'] if observations_only else ['world', 'observation']
     started = perf_counter()
     recall_ms = None
@@ -97,10 +107,21 @@ async def recall_decision(ledger, sources, manifest, query, claim, *, when=None,
             hits = await (_ranks or _DecisionRanks(sources, query, kinds)).read(sources, query, kinds)
             recall_ms = round((perf_counter() - started) * 1000, 3)
             fresh()
-            for hit in hits:
+            for index, hit in enumerate(hits):
+                if index >= 5:
+                    if originals or retrieved or correction not in allowed:
+                        break
+                    # No more remote candidate lookups. Only the exact manifest
+                    # ID of the current correction is eligible for readback.
+                    if hit.fact_type != 'world' or not isinstance(hit.id, str):
+                        continue
+                    pinned = gate.specs.get(hit.id)
+                    if not pinned or pinned.source != correction or pinned.claim != claim:
+                        continue
                 try:
                     ref = _unit_id(hit.id)
-                    ranks.append(ref)
+                    if index < 5:
+                        ranks.append(ref)
                     if hit.fact_type not in kinds:
                         raise _Unverified('wrong_object')
                     if not allowed:
@@ -110,7 +131,9 @@ async def recall_decision(ledger, sources, manifest, query, claim, *, when=None,
                         spec = await gate._candidate(parent, allowed, stamp)
                         if spec is None or spec.claim != claim or ledger.excluded_source(spec.source):
                             continue
-                        if spec.source not in retrieved:
+                        if index >= 5:
+                            correction_ranks[spec.source] = index + 1
+                        elif spec.source not in retrieved:
                             retrieved.append(spec.source)
                         fresh()
                         original = await sources.resolve(spec, reference=ref)
@@ -122,6 +145,8 @@ async def recall_decision(ledger, sources, manifest, query, claim, *, when=None,
                         lineage.setdefault(spec.source, []).append(ref)
                 except _Unverified as exc:
                     failures.append(exc.reason)
+                if correction_ranks:
+                    break
             # A later hit can race deletion of an earlier parent. A stale
             # observation and its parent must not count as independent checks.
             for source, spec in originals.items():
@@ -162,12 +187,12 @@ async def recall_decision(ledger, sources, manifest, query, claim, *, when=None,
     elif selected['status'] != 'verified':
         stage = selected['status']
     else:
-        stage = 'not_injected' if retrieved else 'not_retrieved'
+        stage = 'not_injected' if retrieved or correction_ranks else 'not_retrieved'
     if len(context.encode()) > budget:
         raise ValueError('decision context exceeds budget')
     answer = deliver(context, query)
     fresh()
     return dict(context=context, answer=answer.text or context, method=answer.method, stage=stage,
-                revision=stamp, raw_top5_ids=ranks, retrieved=retrieved, injected=injected,
+                revision=stamp, raw_top5_ids=ranks, retrieved=retrieved, correction_ranks=correction_ranks, injected=injected,
                 live_sources=injected, lineage={s: lineage[s] for s in injected}, failures=failures,
                 recall_ms=recall_ms, elapsed_ms=round((perf_counter() - started) * 1000, 3))

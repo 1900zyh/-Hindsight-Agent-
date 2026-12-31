@@ -10,6 +10,7 @@ from math import isfinite
 import re
 
 from .evaluation import _VIOLATIONS, _key, freeze, ratio
+from .cycle_evidence import validate_host_dispatch
 from .decision_receipts import validate_decision_reads
 from .experience_receipts import validate_experience_reads
 from .resume_receipts import validate_task_reads
@@ -128,6 +129,8 @@ def _regression(report, reasons):
     if not _full_scope(report):
         reasons.append('scoped_report')
     scenarios, suites = report.get('scenarios', {}), report.get('results', {})
+    if report.get('host_dispatch_verified') is not True or not validate_host_dispatch(suites):
+        reasons.append('host_dispatch_incomplete')
     for name, verify in (('decision', validate_decision_reads), ('experience', validate_experience_reads),
                          ('task', validate_task_reads)):
         if report.get(name + '_reads_verified') is not True or not verify(suites):

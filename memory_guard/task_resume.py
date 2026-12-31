@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 from .checkpoint_time import notice
 from .ledger import Scope, encode, fingerprint
 from .reader import _state
-from .tasks import TaskStore, _check, _known, _matching_tasks, _named_question, _selector, requested_task_id
+from .tasks import (TaskStore, _check, _known, _matching_tasks, _named_question, _selector,
+                    checkpoint_column, paused_checkpoint_question, requested_task_id)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -79,6 +80,8 @@ def _project(result, live):
         if status in ('ready', 'paused') and not (changed or unchecked):
             # No raw environment, historical grant, process handle or plan.
             row['检查点'] = [{k: v for k, v in summary.items() if k not in ('branch', 'authorization_source')}]
+            if status == 'paused':
+                row['检查点'][0].pop('next_step', None)
         else:
             row['检查点'] = [_identity(summary) | {k: summary[k] for k in ('constraints', 'risk') if k in summary}]
     return row
@@ -102,6 +105,10 @@ def _resume(store, selector, request, live, window, observations):
         check = store.resume(task_id=selected, environment=live, _timeout=.3)
         if check['status'] in ('degraded', 'missing'):
             return check
+        # A direct host selection bypasses the store's state filter. Never
+        # probe an active run in response to a question about a pause.
+        if paused_checkpoint_question(selector) and check['status'] != 'paused':
+            return {'status': 'missing'}
         if not _matching_tasks([check['task']], selector, _named_question(selector)):
             return {'status': 'missing'}
     probe = None
@@ -138,6 +145,11 @@ def read_task(ledger, branch, lookup, query, *, selector=None, window=None, budg
         if message:
             result = dict(status='degraded', notice=message)
     row = _project(result, live)
+    # A replay of a named checkpoint does not prove that the host selected
+    # it for a later, otherwise anonymous question.
+    if (request.task_id is not None and (column := checkpoint_column(selector)) and column[0] is None
+            and len(row['检查点']) == 1 and row['检查点'][0]['task_id'] == request.task_id):
+        row['已选任务'] = True
     context = encode(row)
     if len(context.encode()) > budget:
         context = encode({'任务': 'degraded', '检查点': [], '允许执行': False,

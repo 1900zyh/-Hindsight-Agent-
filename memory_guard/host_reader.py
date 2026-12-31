@@ -48,7 +48,7 @@ _PROGRESS_REASONS = {
 class VerifiedHostReader:
     def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None,
                  experience_lookup=None, reviewed_diagnostics=None, task_lookup=None, allow_decision_recall=None,
-                 correction_lookup=None):
+                 correction_lookup=None, branch_labels=()):
         """Optionally rank reviewed sources for queries the host clears for search.
 
         The predicate runs before sending any query to the engine, which may
@@ -59,6 +59,11 @@ class VerifiedHostReader:
         self._scope, self._bank = ledger.scope, sources.bank
         self._engine, self._request = sources.engine, sources.request
         self._branch, self._zone = branch, time_zone
+        if (not isinstance(branch_labels, (tuple, list)) or branch_labels and not branch
+                or any(not isinstance(label, str) or not label.strip() or label != label.strip()
+                       or not label.isprintable() or len(label) > 64 for label in branch_labels)):
+            raise ValueError('expected reviewed labels for a bound branch')
+        self._branch_labels = tuple(branch_labels)
         self._specs = tuple(specs)
         self._allow_mixed_recall = allow_mixed_recall
         self._allow_decision_recall = allow_decision_recall
@@ -84,7 +89,8 @@ class VerifiedHostReader:
 
     def _calendar(self, query):
         return read_calendar(self._ledger, query, branch=self._branch, time_zone=self._zone,
-                             budget=1800, task_lookup=self._task_lookup, decision_claims=self._decisions)
+                             budget=1800, task_lookup=self._task_lookup, decision_claims=self._decisions,
+                             branch_labels=self._branch_labels)
 
     def _calendar_or_task(self, query):
         snapshot = self._calendar(query)
@@ -143,7 +149,7 @@ class VerifiedHostReader:
             known = at if cutoff == '当时' else now
             with self._ledger.connect() as db:
                 local = self._ledger._for_delivery(db, claim, at, known, now, checked={})
-            if local['status'] == 'verified':
+            if local['status'] == 'verified' and (not plan.alias_source or plan.alias_source in local['evidence']):
                 item = describe_time(claim, dict(local, until=None), at, known, now, plan.zone)
                 lines.append(encode(item))
                 answers.append(point_answer(item, plan.show_clock, query if single else ''))
@@ -164,6 +170,13 @@ class VerifiedHostReader:
                 answer = context
                 if single:
                     method = result['stage']
+            elif plan.alias_source and plan.alias_source not in result['injected']:
+                # A second receipt for the same value cannot attest to a nickname.
+                context = answer = '待核验。别名来源尚未核验。'
+                lines.append(context)
+                answers.append(answer)
+                method = 'missing'
+                continue
             elif single and _short(query) and result['method'] != 'context':
                 answer = result['answer']
                 method = result['method']

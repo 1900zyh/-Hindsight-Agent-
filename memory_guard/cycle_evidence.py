@@ -12,6 +12,54 @@ _CLIENTS = {'codex': 'mcp-stdio', 'dsh': 'dsh-native'}
 _TEST = 'pg_cycle.CorrectionCycle.test_M017_M080_M084_M085_M087_renumber_before_release'
 
 
+def validate_host_dispatch(results):
+    """Check the plugin read and the independent synchronous write, in order."""
+    try:
+        suite = results['pg_host_send']
+        prefix = 'pg_host_send.ClientDelivery.test_M017_M019_M084_dispatch_'
+        if (type(suite['count']) is not int or suite['count'] != 2
+                or suite['tests'] != [prefix + client for client in _CLIENTS]
+                or not isinstance(suite['diagnostics'], list)):
+            return False
+        outage = '本端项目记忆查询失败，当前状态待核验。请勿沿用旧结论。'
+        sources = set()
+        for client, receipt in zip(_CLIENTS, suite['diagnostics'], strict=True):
+            if (receipt['scenario'] != 'M017' or receipt['stage'] != 'verified-host-dispatch'
+                    or receipt['client'] != client or receipt['transport'] != _CLIENTS[client]
+                    or receipt['sdk'] is not (client == 'dsh' and 'dsh_steps' in results)
+                    or receipt['sink'] != 'synchronous-temporary-file' or receipt['providers'] != 'scripted'
+                    or type(receipt['generations']) is not int or receipt['generations'] != 0
+                    or receipt['surfaces'] != _SURFACES):
+                return False
+            rows = receipt['samples']
+            if not isinstance(rows, list) or len(rows) != 14:
+                return False
+            original, = rows[0]['pluginSources']
+            corrected, = rows[2]['hostSources']
+            for ref in (original, corrected):
+                if not re.fullmatch('hs-[0-9a-f]{64}', ref) or ref in sources:
+                    return False
+                sources.add(ref)
+            refs = {'6': [original], '7': [corrected], '待核验': [], outage: []}
+            stages = [('initial', 'initial', '6', '6'), ('correction-after-read', 'initial', '6', '7'),
+                      ('corrected', 'before_merge', '7', '7'), ('read-failure', 'before_merge', '7', outage),
+                      ('recovered', 'before_merge', '7', '7'), ('source-lost-after-read', 'before_merge', '7', '待核验'),
+                      ('after-loss', 'after_loss', '待核验', '待核验')]
+            for index, sample in enumerate(rows):
+                phase, read, before, after = stages[index // 2]
+                if (sample['phase'] != phase or sample['readPhase'] != read
+                        or sample['session'] != ('same', 'new')[index % 2]
+                        or sample['pluginAnswer'] != before or sample['pluginSources'] != refs[before]
+                        or sample['hostAnswer'] != after or sample['hostSources'] != refs[after]
+                        or type(sample['writes']) is not int or sample['writes'] != 1
+                        or sample['delivered'] is not (after != outage)
+                        or sample['fallback'] != ('read-failure' if after == outage else None)):
+                    return False
+        return True
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return False
+
+
 def _client(row, client):
     old, fixed = row['oldSource'], row['correctedSource']
     if (row['scenario'] != 'M017' or row['client'] != client or row['package'] != '0.10.1'

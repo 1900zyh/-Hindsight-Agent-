@@ -3,7 +3,61 @@ from copy import deepcopy
 import unittest
 from uuid import uuid4
 
-from memory_guard.cycle_evidence import validate_client_cycles
+from memory_guard.cycle_evidence import validate_client_cycles, validate_host_dispatch
+
+
+def dispatch_fixture():
+    readings, names = [], []
+    for client, transport, letters in [('codex', 'mcp-stdio', 'ab'), ('dsh', 'dsh-native', 'cd')]:
+        names.append('pg_host_send.ClientDelivery.test_M017_M019_M084_dispatch_' + client)
+        before, after = (['hs-' + char * 64] for char in letters)
+        rows = []
+        for pos, phase in enumerate(('initial', 'correction-after-read', 'corrected', 'read-failure',
+                                     'recovered', 'source-lost-after-read', 'after-loss')):
+            for session in ('same', 'new'):
+                initial, lost = pos < 2, pos == 6
+                value = '6' if pos == 0 else ('7' if pos in (1, 2, 4) else '待核验')
+                rows.append(dict(phase=phase, session=session, writes=1, delivered=pos != 3,
+                                 readPhase='initial' if initial else 'after_loss' if lost else 'before_merge',
+                                 pluginAnswer='6' if initial else '待核验' if lost else '7',
+                                 pluginSources=list(before if initial else [] if lost else after),
+                                 hostAnswer='本端项目记忆查询失败，当前状态待核验。请勿沿用旧结论。' if pos == 3 else value,
+                                 hostSources=list(before if pos == 0 else after if value == '7' else []),
+                                 fallback='read-failure' if pos == 3 else None))
+        readings.append(dict(client=client, transport=transport, sdk=False, stage='verified-host-dispatch',
+                             scenario='M017', generations=0, sink='synchronous-temporary-file', providers='scripted',
+                             samples=rows, surfaces=['hook', 'recall', 'page', 'reflect']))
+    return dict(count=2, tests=names, diagnostics=readings)
+
+
+class DispatchEvidenceTests(unittest.TestCase):
+    def test_both_clients_and_all_writes_are_required(self):
+        suite = dispatch_fixture()
+        results = dict(pg_host_send=suite)
+        self.assertTrue(validate_host_dispatch(results))
+        for receipt in suite['diagnostics']:
+            for row in receipt['samples']:
+                for key, invalid in [('hostAnswer', '旧值'), ('pluginSources', ['bad']), ('writes', True),
+                                     ('delivered', 1), ('session', ''), ('hostSources', None), ('fallback', 'old')]:
+                    original = row[key]
+                    row[key] = invalid
+                    self.assertFalse(validate_host_dispatch(results))
+                    row[key] = original
+        results['dsh_steps'] = {}
+        self.assertFalse(validate_host_dispatch(results))
+        suite['diagnostics'][1]['sdk'] = True
+        self.assertTrue(validate_host_dispatch(results))
+        suite['diagnostics'][1]['samples'].pop()
+        self.assertFalse(validate_host_dispatch(results))
+
+    def test_duplicated_or_unbound_client_is_rejected(self):
+        for change in (lambda s: s['diagnostics'].clear(), lambda s: s['tests'].reverse(),
+                       lambda s: s['diagnostics'][0].update(generations=False),
+                       lambda s: s['diagnostics'][0].update(surfaces=[]),
+                       lambda s: s['diagnostics'][1].update(samples=deepcopy(s['diagnostics'][0]['samples']))):
+            suite = dispatch_fixture()
+            change(suite)
+            self.assertFalse(validate_host_dispatch(dict(pg_host_send=suite)))
 
 
 def cycles():

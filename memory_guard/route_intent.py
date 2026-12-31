@@ -20,6 +20,16 @@ _DIRECTION = {
     '入楼': r'入楼|进楼', '出楼': r'出楼|离楼',
 }
 _QUOTES = (('“', '”'), ('‘', '’'), ('「', '」'), ('"', '"'))
+_CHANNEL_DIRECTION = re.compile(r'(入园|离园|出园|入场|进场|出场|离场|入楼|出楼|入馆|出馆|运入|运出|送入|送出|搬入|搬出)$')
+_PASSAGE = {
+    '入口': r'进(?:入|去|来)?', '出口': r'出(?:去|来)?',
+    '入场': r'进(?:场|去|来)?', '进场': r'进(?:场|去|来)?',
+    '出场': r'(?:离场|出(?:场|去|来)?)', '离场': r'(?:离场|出(?:场|去|来)?)',
+}
+_ARRIVAL = re.compile(r'进场|入场|到场')
+_DEPARTURE = re.compile(r'离场|出场|散场|退场')
+_VENUE = re.compile(r'([\w-]{0,46}(?:营地|码头|中心|馆|站|厅|剧院|影院|园区|公园|市集|集市|展会|博览会|博会|(?<![布撤])展))'
+                    r'((?:上午|下午|早|午|晚|夜|第[一二三四五六七八九十0-9]+)场)?')
 
 
 _MODES = {'坐船': ('轮渡', '渡船'), '坐轮渡': ('轮渡',), '坐游船': ('游船',),
@@ -44,6 +54,17 @@ def _journey(question, base):
                for via in ('到', '至', '前往') for join in ('', '的'))
 
 
+def _same_venue(stated, base):
+    # Parse the recorded location independently. The longest venue name
+    # keeps e.g. a branch hall distinct from its parent hall.
+    venue = _VENUE.match(base)
+    if not venue or re.search(r'到|至|前往', base):
+        return False
+    # Only these place types may stand alone. The caller still requires
+    # exactly one eligible match for the nickname across all venues.
+    return stated == venue[0] or (stated in ('营地', '码头') and not venue[2] and venue[1].endswith(stated))
+
+
 def _quoted(question, name, base, field):
     # Do not infer a nickname from a substring or from an adjacent property.
     if len(name) < 2:
@@ -52,17 +73,40 @@ def _quoted(question, name, base, field):
     if not quoted:
         return False
     noun = re.escape(quoted)
+    # Keep a stated venue or session bound to the canonical subject. An
+    # opening-time phrase modifies the visit, not the stored venue name.
+    place = re.fullmatch(_ASK + r'([\w-]{2,48}?)(?:开门后|开放后|开场后)?，(' + noun + r'.+)', question)
+    if place:
+        if not _same_venue(place[1], base):
+            return False
+        question = place[2]
     if field in ('路线', '线路'):
         group = re.fullmatch(_ASK + r'(?:今晚|今天|这次)?' + noun + r'这(队|组|班)([\w-]+?)' +
                              _SHOULD + r'(?:走|选|按)' + _LINE, question)
         if group:
             return base.endswith(group[1] + group[2])
+        speaker = re.fullmatch(_ASK + r'([\w-]{2,32}?)的?(?:同事|工作人员|领队)(?:说|提到)的(' + noun + r'.+)', question)
+        if speaker:
+            if not _same_venue(speaker[1], base):
+                return False
+            question = speaker[2]
         return bool(re.fullmatch(_ASK + r'(?:(?:小队|队员|大家|领队|同事|朋友)?说要走)?' + noun +
                                  r'的?(?:路线|线路)，?(?:现定|选定|确定|最后定|现在定)的?是?哪一?条', question)
-                    or re.fullmatch(_ASK + noun + _NOW + _SHOULD + r'(?:走|选|用)' + _LINE, question))
+                    or re.fullmatch(_ASK + noun + _NOW + r'(?:具体)?' + _SHOULD + r'(?:走|选|用)' + _LINE, question))
     if field == '通道':
-        direction = re.search(r'(入园|离园|出园|入场|出场|离场|入楼|出楼|入馆|出馆|运入|运出|送入|送出|搬入|搬出)$', base)
+        arrival, departure = _ARRIVAL.search(name), _DEPARTURE.search(name)
+        if (arrival and base.endswith(('离场', '出场', '出口')) or
+                departure and base.endswith(('进场', '入场', '入口'))):
+            return False
+        for suffix, motion in _PASSAGE.items():
+            if base.endswith(suffix) and re.fullmatch(_ASK + noun + _NOW + _SHOULD + r'从' + _CHANNEL + motion, question):
+                return True
+        direction = _CHANNEL_DIRECTION.search(base)
         qualifier = direction[0] if direction else ''
+        # A direction embedded in the exact recorded nickname can supply
+        # the missing qualifier. A neutral nickname never implies a direction.
+        if (qualifier in ('入场', '进场') and arrival or qualifier in ('离场', '出场') and departure):
+            qualifier = '(?:' + qualifier + ')?'
         activity = {'离园': '(?:放学时)?', '出园': '(?:放学时)?', '入园': '(?:上学时)?'}.get(qualifier, '')
         return bool(re.fullmatch(_ASK + noun + _NOW + activity + _SHOULD +
                                  r'(?:走|用|选)哪一?[条个]' + qualifier + '通道', question))

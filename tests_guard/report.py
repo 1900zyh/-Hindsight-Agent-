@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from .chains import run_drills, validate_drills
-from memory_guard.cycle_evidence import validate_client_cycles
+from memory_guard.cycle_evidence import validate_client_cycles, validate_host_dispatch
 from .evidence import evaluate_case, read_answers, recall_metrics
 from memory_guard.experience_receipts import validate_experience_reads
 from memory_guard.resume_receipts import validate_task_reads
@@ -133,14 +133,14 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             unit.append('--skip-m099')
         results = {'python': suite('python', unit, env)}
         modules = ('pg_refresh', 'pg_cost', 'pg_sources', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
-                   'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
+                   'pg_host_send', 'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
                    'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
                    'pg_trace_policy_catalog', 'pg_session_erasure', 'pg_prompt')
         if skip_m099:
             modules = tuple(name for name in modules if name not in ERASURE_SUITES)
         def exercise(module):
             cmd = args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())]
-            if dsh_sdk_root and module in ('pg_cycle', 'pg_prompt'):
+            if dsh_sdk_root and module in ('pg_cycle', 'pg_prompt', 'pg_host_send'):
                 cmd += ['--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))]
             return suite(module, cmd, env)
         # Each module owns a different ephemeral cluster. Avoid overlapping the
@@ -212,6 +212,7 @@ def report(results, answers=None, reviews=None, *, initial=None, drills=None, sk
                   diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
                   recall=recall_metrics(results), source_checked=initial is not None,
                   drills=drills, drills_verified=drills_verified, client_cycles_verified=clients_verified,
+                  host_dispatch_verified=validate_host_dispatch(results),
                   experience_reads_verified=validate_experience_reads(results),
                   task_reads_verified=validate_task_reads(results),
                   decision_reads_verified=validate_decision_reads(results),

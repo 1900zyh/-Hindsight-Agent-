@@ -8,6 +8,7 @@ from memory_guard.evaluation import freeze, ratio, score
 from memory_guard.ledger import fingerprint
 from memory_guard.readiness import BlindRunReview, HostTimingReview, assess_readiness, check_blind_plan
 from tests_guard.test_decision_receipts import fixture as decision_fixture
+from tests_guard.test_cycle_evidence import dispatch_fixture
 from tests_guard.test_experience_receipts import fixture as experience_fixture
 from tests_guard.test_resume_receipts import fixture as resume_fixture
 
@@ -30,6 +31,10 @@ def regression():
         suite['count'] = len(suite['tests'])
         for key in keys:
             report['scenarios'][key]['tests'].setdefault(group, []).extend(range(offset + 1, suite['count'] + 1))
+    report['results']['pg_host_send'] = dispatch_fixture()
+    report['host_dispatch_verified'] = True
+    for case in ('M017', 'M019', 'M084'):
+        report['scenarios'][case]['tests']['pg_host_send'] = [1, 2]
     return report
 
 
@@ -87,6 +92,12 @@ class ReadinessTests(unittest.TestCase):
         for kind in ('task', 'current'):
             self.assertTrue(result['ratios'][kind]['point_met'])
             self.assertFalse(result['ratios'][kind]['lower_met'])
+
+    def test_green_summary_cannot_replace_synchronous_dispatch_evidence(self):
+        self.report['results']['pg_host_send']['diagnostics'][0]['samples'][2]['hostAnswer'] = '6'
+        result = self.assess()
+        self.assertIn('host_dispatch_incomplete', result['pilot']['reasons'])
+        self.assertFalse(result['pilot']['ready'])
 
     def test_checkpoint_hits_cannot_hide_ranked_search_misses(self):
         rows = [dict(id=c['id'], answer=c['expected'], status='answered' if c['expected'] else 'unknown',

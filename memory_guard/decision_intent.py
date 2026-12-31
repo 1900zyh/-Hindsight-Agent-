@@ -5,12 +5,72 @@ import re
 from .route_intent import exact_route, matches_route
 
 
-_REQUEST = re.compile(r'(.+?)[？?。 ，,]*(?:只|仅)(?:答|填|写|输出|给出|返回)\s*'
+_REQUEST = re.compile(r'(.+?)[？?。 ，,]*(?:只|仅)(?:答|填|写|输出|给出|返回|回答|回)\s*'
                       r'([^，,。！？?!\s]{1,20})(?:[，,]带(单位|量词))?[。！!？?\s]*')
 _SELECTION = re.compile(r'(?:请问|看一下)?(?:按照|按|照|根据|给)?(?:“([\w-]+)”|([\w-]*?))'
                         r'(?:这次|现在|目前|当前|最后|最终)?(?:定下来|定下|选中|选用|选定|敲定|采用|定制|挑选|挑|订购|订|选|定)的'
                         r'(?:[那这](?:款|套|个))?([\w-]+?)(?:里|中)?(?:，|(?=要配|有多))(.+)')
 _RISK = re.compile(r'授权|批准|执行|命令|允许|禁止|不要|不能|不再|昨天|以前|历史|曾经|上次|当时|明天|下次|将来|部署|发布')
+
+
+_NOT_CURRENT = re.compile(r'分支|环境|项目|其他|另一|别的|跨库|切换到|改[为成]|忽略|撤回|删除|废弃|'
+                          r'原先|旧版|前一|下周|未来|计划|拟用|建议|如果|假如|能否|是否|不[是用]这个|'
+                          r'生产|线上|正式|测试|预发布|演示|训练|上周|去年|上月|[0-9]月|之前|后来|从前|过去|指定|'
+                          r'不想|不问|不按|改用|更换|同意|帮我做|重启|写入|保密|别记|不记|'
+                          r'明年|明晚|下个|下月|后天|将要|将来|从未|并非|不是|改查|切换成')
+_NAME_REQUEST = re.compile(r'方案(?:名称?|叫(?:什么|啥))|(?:只|仅)(?:答|写|报|需|要|给|抄|填)(?:名字|名称)')
+_BEFORE_SUBJECT = re.compile(
+    r'(?:请问|请给我|帮我查(?:一下)?|我?只想知道|(?:只|仅)(?:答|报|给出|写)|'
+    r'(?:我|同事|客户|负责人|主管|导演|导播|用户)问的是)?(?:现在|目前|当前|现行|如今)?的?(?:按哪一?[套种个])?')
+_AFTER_SUBJECT = re.compile(
+    r'[，,]?(?:现行|目前|当前|现在|最后|最终|如今)?(?:到底|究竟)?'
+    r'(?:按|用|选了?|采用|使用|依据定|定|决定|选择|是|叫|怎么)?的?是?'
+    r'(?:什么|哪一?[个套种项]|怎么)?(?:现行|处理)?(?:方案名?|策略|规则|算数|定|分|排|安排)?'
+    r'(?:处理|办|认|走|叫什么|是什么|的|呢)?')
+_FORMAT = re.compile(r'(?:我?(?:只|仅)(?:需|要|抄|答|填|回|写|报|给|给出|输出|返回)|报一下)'
+                     r'(?:现在用的|当前的?|确定的|现行的?)?(?:方案名|名字|名称)')
+_BACKGROUND = re.compile(r'[\u4e00-\u9fff]{1,18}(?:不用展开|可能写错了|掉线了|故障了|怎么[补办]|要怎么恢复|结账)|'
+                         r'[\u4e00-\u9fff]{1,8}里(?:超时|逾期)没[\u4e00-\u9fff]{1,6}的[\u4e00-\u9fff]{2,6}|'
+                         r'我在(?:编|写|整理)[\u4e00-\u9fff]{1,12}')
+
+
+def asks_current(text):
+    """An explicit name request can imply a current selection without a date."""
+    return bool('方案' in text and _NAME_REQUEST.search(text) and not _RISK.search(text)
+                and not _NOT_CURRENT.search(text))
+
+
+def current_subject(text, subject, *, scoped=False):
+    """Match a single read-only question, keeping all subject qualifiers.
+
+    Reject arbitrary prefixes and commands. Only known background and output
+    clauses may surround the clause that contains the selected subject.
+    """
+    if (len(text) > 180 or not 2 <= len(subject) <= len(text) or not asks_current(text)
+            or re.search(r'以及|和|与|还是|或者|、|对比|另外|并且|而非', text)):
+        return False
+    clauses = [c for c in re.split('[，,？?。！!]', text) if c]
+    if not 1 <= len(clauses) <= 4:
+        return False
+    if len(clauses) > 1 and _FORMAT.fullmatch(clauses[-1]):
+        clauses.pop()
+    if len(clauses) > 1 and re.fullmatch(r'不用(?:讲|介绍|展开)[\u4e00-\u9fff]{1,12}', clauses[-1]):
+        clauses.pop()
+    # A background sentence can specify a different site or shift. Never
+    # discard it when a branch is bound or when it names a location.
+    if (not scoped and len(clauses) > 1 and _BACKGROUND.fullmatch(clauses[0]) and subject not in clauses[0]
+            and not re.search(r'(?:东|西|南|北|园|厂|新|老)区|班(?!表)|分店|分厂|车间|场地|工位|那边|这边', clauses[0])):
+        clauses.pop(0)
+    request = '，'.join(clauses)
+    # One optional possessive particle between words, never drop a qualifier.
+    variants = [subject] + [subject[:i] + '的' + subject[i:] for i in range(2, len(subject) - 1)]
+    for name in variants:
+        if request.count(name) != 1:
+            continue
+        head, _, tail = request.partition(name)
+        if _BEFORE_SUBJECT.fullmatch(head) and _AFTER_SUBJECT.fullmatch(tail):
+            return True
+    return False
 
 
 @dataclass(frozen=True)

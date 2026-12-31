@@ -8,7 +8,7 @@ import re
 from uuid import NAMESPACE_URL, uuid5
 
 from memory_guard.answers import ANSWER_RULES, present
-from memory_guard.cycle_evidence import validate_client_cycles, validate_engine_cycle
+from memory_guard.cycle_evidence import validate_client_cycles, validate_engine_cycle, validate_host_dispatch
 from memory_guard.experience_receipts import validate_experience_reads
 from memory_guard.resume_receipts import validate_task_reads
 from memory_guard.decision_receipts import validate_decision_reads
@@ -337,6 +337,8 @@ def evaluate_case(case, row, results, answers, reviews):
             failures.append('更正、换号、重启及恢复的交付记录不一致。')
         elif not validate_client_cycles(results):
             gaps.append('双端更正后的钩子和工具读回记录缺失或不一致。')
+    if case in ('M017', 'M019', 'M084') and not validate_host_dispatch(results):
+        gaps.append('双端读取后更正、故障与原件失效的同步发送回执缺失或不一致。')
     if case == 'M029' and not validate_experience_reads(results):
         gaps.append('缺少双端在新旧会话中完整且一致的排障读回回执。')
     if case in ('M008', 'M010', 'M035') and not validate_task_reads(results):
