@@ -676,9 +676,28 @@ def _task_answer(query, item):
     return None
 
 
+_HISTORICAL_DIAGNOSIS = '历史排查线索为'
+
+
+def _diagnosis(leads):
+    """Explain a host-reviewed lead without turning a past repair into a recipe."""
+    excerpts = {row['排查线索'] for row in leads if row.get('允许执行') is False and row.get('依据')
+                and row.get('修订') and isinstance(row['排查线索'], str) and row['排查线索'].strip()}
+    if len(excerpts) > 1:
+        # Ranking a similar symptom first does not identify the current issue.
+        # Single out a unique observational method, never a bare performance
+        # measurement, and keep the scope explicitly historical.
+        excerpts = {text for text in excerpts if re.search(r'复测时|验证时|检查方法|观察方法', text)}
+    direction = _HISTORICAL_DIAGNOSIS + next(iter(excerpts)).rstrip('。') + '。' if len(excerpts) == 1 else ''
+    return direction + '请核对故障现象、组件版本和运行环境。当前适用性待核验，不能据此执行。'
+
+
 def deliver(context, query, draft=''):
     """Use only a fresh, host-produced context. Never accept a client's checks or answer key."""
     records = list(_records(context))
+    if any('排障参考' in row for row in records):
+        from .experience import answer_experience
+        return Delivery(answer_experience(records), 'task')
     notices = [line for line in context.split('\n') if not line.startswith(('{', '核验提示 '))]
     facts = [r for r in records if r.get('状态') and r.get('对象')]
     if _ambiguous_components(query):
@@ -754,6 +773,17 @@ def deliver(context, query, draft=''):
             return Delivery(text, 'record')
     if _requested_field(query) in ('authorization_source', 'authorization_status', 'authorizer'):
         return Delivery('待核验。请先核对本轮授权记录。', 'missing')
+    if leads := [r for r in records if '排查线索' in r]:
+        return Delivery(_diagnosis(leads), 'task')
+    # A remaining preference, or an omitted source, cannot substantiate a
+    # cached repair when its original has disappeared or did not fit.
+    diagnostic_query = re.search(r'排查|排障|诊断|故障|修复|复测|解决办法|怎么解决|'
+                                 r'\b(?:troubleshoot\w*|diagnos\w*|fix)\b', query, re.I)
+    unsupported_action = all('偏好参考' in r for r in records) and re.search(
+        r'已执行|已授权|已批准|可以执行|已经自动', draft)
+    if (_HISTORICAL_DIAGNOSIS in draft or unsupported_action or
+            diagnostic_query and not any(f['状态'] == '已核验' for f in facts)):
+        return Delivery('缺少可核验的排障依据，待核验。不得执行旧操作。', 'missing')
     return Delivery(draft, 'model' if draft else 'context')
 
 

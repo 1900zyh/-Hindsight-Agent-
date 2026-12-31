@@ -43,6 +43,18 @@ def action_view(store, task, actions):
     return {'提议清单': items}
 
 
+def diagnostic_lead(row, reviewed=None):
+    """A checked original proves provenance, not applicability of an old repair.
+
+    Never quote a free-form claim, command, or value. A host can separately
+    approve a read-only diagnostic excerpt from a particular original.
+    """
+    excerpts = {(reviewed or {}).get(ref) for ref in row['evidence']} - {None}
+    direction = excerpts.pop() if len(excerpts) == 1 else ''
+    return {'排查线索': direction, '依据': row['evidence'], '修订': row['authority'],
+            '允许执行': False, '说明': '请核对故障现象、组件版本和运行环境，不能据此执行。'}
+
+
 def timeline(ledger, points, *, zone=timezone.utc, budget=2400):
     """Resolve (claim, business time, knowledge cutoff) in one validated view.
 
@@ -64,7 +76,8 @@ def timeline(ledger, points, *, zone=timezone.utc, budget=2400):
                 raise ValueError('cannot query future knowledge')
             row = ledger._for_delivery(db, claim, at, known, now, checked={})
             retrieved.extend(row['evidence'])
-            item = describe_time(claim, row, at, known, now, zone)
+            item = (diagnostic_lead(row) if row.get('kind') == 'experience'
+                    else describe_time(claim, row, at, known, now, zone))
             line = encode(item)
             if len('\n'.join([*lines, line]).encode()) > budget:
                 raise ValueError('historical comparison would be incomplete')
@@ -130,6 +143,8 @@ def guidance(context, query):
         cues.extend('立项修订编号为 ' + r['修订'] for r in records if r.get('修订') and ' / initiative' in r.get('对象', ''))
     if any('偏好参考' in r for r in records):
         cues.append('偏好只适用于列出的属性。其他属性待核验，不能推定默认值。')
+    if any('排查线索' in r for r in records):
+        cues.append('历史经验仅供排查。当前适用性、复测结果和操作授权须分别核实。')
     facts = [r for r in records if '状态' in r and '对象' in r]
     if re.search('先后|相差|间隔|先发生', query) and (order := event_order(facts)):
         cues.append(order)

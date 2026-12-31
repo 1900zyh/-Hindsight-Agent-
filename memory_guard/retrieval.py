@@ -74,7 +74,12 @@ class _RankedSources:
 class RecallGate:
     """One authorized bank. No write, automatic retry or fallback to another client."""
 
-    def __init__(self, ledger: Ledger, sources: HindsightSources, manifest, *, branch=''):
+    def __init__(self, ledger: Ledger, sources: HindsightSources, manifest, *, branch='', reviewed_diagnostics=None):
+        """Bind optional host-reviewed observational excerpts to immutable source IDs.
+
+        These must come from the trusted host's independent review, never a
+        tool argument, model, retrieval result, or automatically extracted text.
+        """
         if ledger.scope != sources.scope:
             raise ValueError('resolver scope mismatch')
         self.ledger, self.sources, self.branch = ledger, sources, branch
@@ -91,6 +96,11 @@ class RecallGate:
                 continue
             self.specs[spec.fact_id] = spec
             self.documents.setdefault(spec.document_id, []).append(spec)
+        originals = {s.source: s.value for s in self.specs.values() if s.kind == s.fact_type == 'experience'}
+        self._diagnostics = dict(reviewed_diagnostics or {})
+        if any(ref not in originals or not isinstance(text, str) or not text.strip() or not text.isprintable()
+               or len(text) > 320 or text not in originals[ref] for ref, text in self._diagnostics.items()):
+            raise ValueError('diagnostic excerpt does not match reviewed experience')
 
     def _permitted(self, query, overlay):
         # Do not revisit a blocked or superseded original, even for ranking.
@@ -130,6 +140,7 @@ class RecallGate:
         raw_top5, grouped = [], {}
         seen = set()
         related = []
+        experience_hit = False
         # Preserve the raw five for diagnostics. Use a bounded suffix from
         # this same result set to replace duplicates and unsupported hits.
         for rank, hit in enumerate(islice(hits, MAX_TOKENS)):
@@ -137,9 +148,15 @@ class RecallGate:
                 ref = _unit_id(hit.id)
                 if rank < 5:
                     raw_top5.append(ref)
-                if not allowed or ref in seen:
+                if ref in seen:
                     continue
                 seen.add(ref)
+                direct = self.specs.get(ref)
+                if (direct and hit.fact_type == direct.fact_type and _eligible(query, direct.claim)
+                        and 'experience' in (direct.kind, direct.fact_type)):
+                    experience_hit = True
+                if not allowed:
+                    continue
                 if hit.fact_type == 'observation':
                     if ref in self.known_units:
                         raise _Unverified('wrong_object')
@@ -162,6 +179,8 @@ class RecallGate:
                     # Never take exclusive details from the observation. Only
                     # the separately verified, still-live parents are eligible.
                     candidates[spec.source] = spec
+                    if 'experience' in (spec.kind, spec.fact_type):
+                        experience_hit = True
                     if hit.fact_type == 'experience':
                         related.append(spec.source)
                     lineage.setdefault(spec.source, []).append(ref)
@@ -173,7 +192,8 @@ class RecallGate:
         if initial != _state(self.ledger):
             raise RuntimeError('revision changed during recall')
         output = await read_verified(self.ledger, ranked, ranked.select(candidates.values(), amendments), query,
-                                     branch=self.branch, budget=budget, _related=related)
+                                     branch=self.branch, budget=budget, _related=related,
+                                     _reviewed_diagnostics=self._diagnostics, _experience_hit=experience_hit)
         if initial != output['checked_from']:
             raise RuntimeError('revision changed during recall')
         output['raw_top5_ids'] = raw_top5

@@ -62,6 +62,7 @@ _FIELDS = frozenset('title goal scope phase progress next_step constraints evide
                     'test deployment branch'.split())
 _STATES = ('active', 'paused', 'planned', 'completed')
 _UNKNOWN = frozenset(('', '?', 'unknown', 'null', 'none', 'n/a', '未知', '不详', '待核实', '待核验'))
+_HISTORICAL_EXPERIENCE = object()
 
 
 def _json(value):
@@ -957,10 +958,28 @@ class TaskStore:
                            (turn_ref, key, stamp))
             return key
 
-    def experiences(self, issue, *, component='', version='', environment=None, limit=5):
-        """Match the entire recorded scope, including any build and retry constraints."""
+    def experiences(self, issue, *, component='', version='', environment=None, limit=5,
+                    valid_conditions=_HISTORICAL_EXPERIENCE):
+        """Match the recorded scope and any invalidation conditions.
+
+        Omitting valid_conditions preserves the historical view of recorded
+        results. For current recommendations the trusted host supplies a tuple
+        of (experience ID, exact condition text) pairs it checked and found
+        inactive. Pass an empty tuple when no conditions have been checked.
+        """
         if environment is not None and not isinstance(environment, dict):
             raise ValueError('environment requires a mapping')
+        confirmed = {}
+        historical = valid_conditions is _HISTORICAL_EXPERIENCE
+        if not historical:
+            if type(valid_conditions) is not tuple:
+                raise ValueError('valid_conditions requires a tuple of ID and condition pairs')
+            for pair in valid_conditions:
+                if (type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not int
+                        or not 0 < pair[0] <= 2**63 - 1 or pair[0] in confirmed
+                        or not isinstance(pair[1], str) or not pair[1].strip()):
+                    raise ValueError('expected unique experience IDs and nonempty condition text')
+                confirmed[pair[0]] = pair[1]
         if not self.path.exists():
             return []
         env = _json(environment or {})
@@ -990,13 +1009,18 @@ class TaskStore:
                 latest = key not in seen and ('superseded' not in r.keys() or r['superseded'] == 0)
                 if proof:
                     seen.add(key)
-                applicable = exact and proof and latest and r['result'] == 'success'
+                condition = r['invalid_when']
+                # An unconfirmed condition cannot make an older judgment the
+                # latest one. Resolve supersession before checking the condition.
+                in_scope = exact and proof and latest
+                condition_cleared = historical or not condition or confirmed.get(r['id']) == condition
+                applicable = in_scope and condition_cleared and r['result'] == 'success'
                 direction = r['direction'] if applicable else _diagnostic_direction(r)
                 item = dict(id=r['id'], issue=issue, direction=direction, component=r['component'],
                             version=r['version'], applicable=applicable, execute=False, requires_authorization=True,
                             result=r['result'] if proof else 'unverified', evidence=r['evidence'] if proof else '')
-                if exact and proof and latest:
-                    item.update(attempt=r['attempt'], verification=r['verification'], invalid_when=r['invalid_when'])
+                if in_scope and condition_cleared:
+                    item.update(attempt=r['attempt'], verification=r['verification'], invalid_when=condition)
                     item['复测结果'] = '成功' if r['result'] == 'success' else '失败'
                 if not proof and r['origin'] == 'assistant':
                     item['说明'] = '仅有助手自述，缺少测试记录或用户确认，结果待核验。'

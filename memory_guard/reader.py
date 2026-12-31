@@ -8,7 +8,7 @@ from contextlib import closing
 from dataclasses import asdict
 
 from .ledger import Claim, encode, fingerprint
-from .answers import present
+from .answers import diagnostic_lead, present
 
 LABELS = {'initiative': '立项', 'deployment': '部署', 'acceptance': '验收',
           'decision': '决定', 'configuration': '配置', 'code': '代码', 'risk': '风险',
@@ -571,7 +571,8 @@ def _extras(ledger, query, branch):
                 yield {'偏好参考': values}
 
 
-def read(ledger, query='', *, operation='context', branch='', budget=1800, _checked=None, _related=None):
+def read(ledger, query='', *, operation='context', branch='', budget=1800, _checked=None, _related=None,
+         _diagnostics=None, _experience_hit=False):
     if operation not in ('revision', 'context') or not isinstance(query, str):
         raise ValueError('invalid read')
     revision = _state(ledger)
@@ -596,6 +597,7 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
         else:
             preferences = extra
     limited = data['limited']
+    omitted_lead = False
     for item in data['results']:
         claim = Claim(**item['claim'])
         record = {'对象': claim.label(), '状态': {'verified': '已核验', 'withdrawn': '已撤回',
@@ -606,7 +608,11 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
             # Never let a second verified record hide a conflict on the
             # requested build or an attempt-specific withdrawal.
             record['范围'] = {k: v for k, v in asdict(claim).items() if v}
-        if item['status'] == 'verified':
+        lead = item['status'] == 'verified' and (item['kind'] == 'experience'
+                or any(source in (_diagnostics or {}) for source in item['evidence']))
+        if lead:
+            record = diagnostic_lead(item, _diagnostics)
+        elif item['status'] == 'verified':
             record.update(值=item['value'], 依据=item['evidence'], 修订=item['authority'])
             if (claim.attribute in RELEASE_FIELDS or _requested_field(query)) and claim.subject.casefold() not in query.casefold():
                 aliases = [a for a in item['aliases'] if a.casefold() in query.casefold()]
@@ -618,8 +624,6 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
                 record['转述会话'] = item['via']
             if '转述会话' in record or re.search('独立(?:证据|来源|原件|验证)', query):
                 record['独立原件数'] = len(item['evidence'])
-            if item.get('related'):
-                record['说明'] = '语义相关的排查方向，须核对适用环境，不能据此执行。'
             if claim.attribute == 'decision' and ('理由' in query or '为什么' in query or '为何' in query):
                 record['理由'] = item.get('reason') or '未核实'
             if claim.attribute == 'deployment':
@@ -635,7 +639,10 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
             evidence.extend(record.get('依据', []))
         else:
             limited = True
-    if preferences:
+            omitted_lead |= lead
+    # A sole preference cannot stand in for a diagnostic lead that was
+    # withheld for space or whose original could no longer be verified.
+    if preferences and not ((omitted_lead or _experience_hit) and len(lines) == 1):
         line = encode(preferences)
         if len('\n'.join([*lines, line]).encode()) <= budget:
             lines.append(line)
@@ -654,7 +661,8 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
             'retrieved': data['evidence'], 'injected': list(dict.fromkeys(evidence))}
 
 
-async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=1800, _related=None):
+async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=1800, _related=None,
+                        _reviewed_diagnostics=None, _experience_hit=False):
     """Check a host-selected set of remote facts at the actual delivery boundary.
 
     The caller selects reviewed manifests. Never pass a tool argument as specs.
@@ -664,7 +672,7 @@ async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=
         raise ValueError('wrong project')
     initial = _state(ledger)
     head = ledger.revision
-    checked, failures = {}, {}
+    checked, failures, diagnostics = {}, {}, {}
     for spec in specs:
         if spec.scope != ledger.scope or spec.bank_id != resolver.bank:
             raise ValueError('source scope mismatch')
@@ -673,6 +681,8 @@ async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=
         result = await resolver.resolve(spec)
         if result['status'] == 'verified':
             checked[spec.source] = (spec.claim.key, spec.value, spec.kind)
+            if spec.kind == 'experience' or spec.fact_type == 'experience':
+                diagnostics[spec.source] = (_reviewed_diagnostics or {}).get(spec.source)
         else:
             failures[spec.source] = result['status']
     if _state(ledger) != initial:
@@ -688,11 +698,11 @@ async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=
             for ref, cause in permanent.items():
                 db.execute('''INSERT OR IGNORE INTO source_holds SELECT ?,? WHERE EXISTS
                               (SELECT 1 FROM events WHERE json_extract(payload,'$.source')=?)''', (ref, cause, ref))
-    result = read(ledger, query, branch=branch, budget=budget, _checked=checked, _related=_related)
+    result = read(ledger, query, branch=branch, budget=budget, _checked=checked, _related=_related,
+                  _diagnostics=diagnostics, _experience_hit=_experience_hit)
     if ledger.revision != head or (not permanent and result['revision'] != initial):
         raise RuntimeError('revision changed during source check')
     result['checked_from'] = initial
-    result['live_sources'] = [s for s in result['injected'] if s in checked]
     result['source_failures'] = failures
     if 'timeout' in failures.values():
         warning = '部分来源查询超时，请勿根据旧记录推断当前状态。'
@@ -701,6 +711,7 @@ async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=
             result['context'] = body
         else:
             result.update(context=warning if len(warning.encode()) <= budget else '', injected=[])
+    result['live_sources'] = [s for s in result['injected'] if s in checked]
     return result
 
 

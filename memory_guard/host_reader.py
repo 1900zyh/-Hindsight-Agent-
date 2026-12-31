@@ -9,13 +9,15 @@ from __future__ import annotations
 
 from .calendar_read import read_calendar
 from .delivery import deliver
+from .experience import read_experience
 from .hindsight import SourceSpec
 from .reader import _state, read_verified, stream_verified
 from .retrieval import RecallGate
 
 
 class VerifiedHostReader:
-    def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None):
+    def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None,
+                 experience_lookup=None, reviewed_diagnostics=None):
         """Optionally rank reviewed sources for queries the host clears for search.
 
         The predicate runs before sending any query to the engine, which may
@@ -28,15 +30,18 @@ class VerifiedHostReader:
         self._branch, self._zone = branch, time_zone
         self._specs = tuple(specs)
         self._allow_mixed_recall = allow_mixed_recall
+        self._experience_lookup = experience_lookup
         self._busy = False
         self._pending = None
         if (not isinstance(branch, str) or sources.scope != self._scope or
                 (allow_mixed_recall is not None and not callable(allow_mixed_recall)) or
+                (experience_lookup is not None and not callable(experience_lookup)) or
                 any(type(s) is not SourceSpec or s.scope != self._scope or s.bank_id != self._bank
                     for s in self._specs) or len({s.source for s in self._specs}) != len(self._specs)):
             raise ValueError('invalid host binding')
-        self._recall = (RecallGate(ledger, sources, self._specs, branch=branch)
-                        if allow_mixed_recall is not None else None)
+        self._recall = (RecallGate(ledger, sources, self._specs, branch=branch,
+                                   reviewed_diagnostics=reviewed_diagnostics)
+                        if allow_mixed_recall is not None or reviewed_diagnostics is not None else None)
 
     def _check(self, client, project, branch):
         if ((client, project, branch) != (self._scope.client, self._scope.project, self._branch)
@@ -56,6 +61,11 @@ class VerifiedHostReader:
             if operation == 'revision':
                 if pending is None or query:
                     raise PermissionError('missing matching context')
+                if 'diagnosis' in pending:
+                    question, stamp = pending['diagnosis']
+                    current = read_experience(self._ledger, branch, self._experience_lookup, question)
+                    if current is None or current['binding'] != stamp:
+                        raise RuntimeError('diagnostic environment changed before delivery')
                 marker = object()
                 checked, = [part async for part in stream_verified(
                     self._ledger, pending, [marker], self._sources, self._specs)]
@@ -67,13 +77,16 @@ class VerifiedHostReader:
                 raise ValueError('invalid host read')
             # Never use current source data to fill a historical gap.
             snapshot = read_calendar(self._ledger, query, branch=branch, time_zone=self._zone, budget=1800)
-            if (snapshot is None and query.strip() and self._recall is not None
+            if snapshot is None:
+                snapshot = read_experience(self._ledger, branch, self._experience_lookup, query)
+            if (snapshot is None and query.strip() and self._allow_mixed_recall is not None
                     and self._allow_mixed_recall(query) is True):
                 # Leave time for the gateway to receive an explicit timeout
                 # instead of letting the pending request exceed its deadline.
                 snapshot = await self._recall.recall(query, mixed=True, timeout=2.5)
             if snapshot is None:
-                snapshot = await read_verified(self._ledger, self._sources, self._specs, query, branch=branch)
+                snapshot = await read_verified(self._ledger, self._sources, self._specs, query, branch=branch,
+                    _reviewed_diagnostics=self._recall._diagnostics if self._recall is not None else None)
             response = dict(revision=snapshot['revision'], context=snapshot['context'])
             if snapshot.get('method', 'context') == 'context':
                 answer = deliver(snapshot['context'], query)
@@ -84,6 +97,8 @@ class VerifiedHostReader:
             if _state(self._ledger) != snapshot['revision']:
                 raise RuntimeError('stale host read')
             self._pending = dict(revision=snapshot['revision'], live_sources=tuple(snapshot.get('live_sources', ())))
+            if 'binding' in snapshot:
+                self._pending['diagnosis'] = query, snapshot['binding']
             return response
         finally:
             self._busy = False

@@ -214,7 +214,8 @@ class RecallExperiment(unittest.IsolatedAsyncioTestCase):
     async def project(self, query, labels):
         # The gate has the full reviewed manifest. It has to follow the actual
         # ranked unit IDs without access to the fixture's expected answers.
-        gate = RecallGate(self.ledger, self.sources, self.specs.values())
+        gate = RecallGate(self.ledger, self.sources, self.specs.values(),
+                          reviewed_diagnostics=getattr(self, 'reviewed_diagnostics', None))
         candidates = {spec.source: spec for spec in self.specs.values()}
         hits = [Hit(*self.rows[label][:2]) for label in labels]
         # Keep the pure observation arm free of the live amendment overlay.
@@ -443,6 +444,9 @@ class RecallExperiment(unittest.IsolatedAsyncioTestCase):
         await self.seed(rows)
         await self.register([(key, Claim(body.split('，')[0], '复测方法'), body, 'fact')
                              for key, _, body, _ in rows])
+        # All seven synthetic observations were reviewed as read-only leads,
+        # including every distractor. No approval depends on rank or target.
+        self.reviewed_diagnostics = {self.specs[key].source: body for key, _, body, _ in rows}
         run = await self.compare('换页时界面突然变黑', 'flicker', diagnostic_leads=True)
         self.assertIn('逐帧检查', run['mixed']['context'])
         self.assertTrue(run['mixed']['hit'])

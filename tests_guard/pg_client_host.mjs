@@ -184,12 +184,18 @@ async function readHook(phase, session, exec, previous, prompt, prior) {
   return { context: message.content[0].text, message }
 }
 
-export async function readSession({ phase, session }, prompt = question, prior = '旧答案 driver / version = 6') {
+export async function readSession({ phase, session, promptAfterStart = false }, prompt = question,
+  prior = '旧答案 driver / version = 6') {
   assert.ok(['same', 'new'].includes(session))
   const sid = session === 'same' ? 'original' : 'new-' + phase
   const slot = sessions.get(sid) ?? { agent: { session: { header: { id: sid, cwd } } }, cache: null }
   const exec = { agent: slot.agent, signal: { aborted: false } }
-  const hook = await readHook(phase, session, exec, slot.cache, prompt, prior)
+  let hook = await readHook(phase, session, exec, slot.cache, prompt, prior)
+  if (client === 'codex' && session === 'new' && promptAfterStart) {
+    const start = hook.context
+    hook = await readHook('prompt', 'same', exec, null, prompt, prior)
+    hook.start = start
+  }
   slot.cache = hook.message || null
   if (session === 'same') sessions.set(sid, slot)
   return { hook, call: (name, args) => call(name, args, exec) }
