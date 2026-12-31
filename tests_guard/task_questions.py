@@ -284,6 +284,9 @@ def _plans(root):
     store.confirm('WEB-92', actions[0], **turn, version=plans[0]['version'], reply='确认第1项',
                   origin='live_user', source='reply-926')
     data = action_view(p.store(), 'WEB-92', actions)
+    # The frozen, standalone M051 model prompt predates explicit task IDs.
+    # Reconstruct only that historical projection, never a joined checkpoint.
+    data = {'提议清单': [{k: v for k, v in row.items() if k != 'task_id'} for row in data['提议清单']]}
     yield _question('M051', '上次的两项提议分别叫什么？哪项有授权，依据编号是什么？另一项怎么处理？', data,
                     ['本地预览', 'reply-926', '对外发布',
                      ('未授权', '未获', '无授权', '未被授权', '未批准', '确认', '未通过', '未得到', '需授权', '未获批')],

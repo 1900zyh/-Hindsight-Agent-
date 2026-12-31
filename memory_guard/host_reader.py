@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 
 from .calendar_read import DecisionPlan, local_decision, point_answer, read_calendar, reviewed_labels
 from .correction_progress import correction_progress
 from .history import describe_time
-from .ledger import Scope, encode, fingerprint
+from .ledger import Scope, encode, fingerprint, identifier, instant
 from .delivery import deliver
 from .experience import read_experience
 from .hindsight import SourceSpec
@@ -23,6 +23,27 @@ from .reader import _checked_sources, _short, _state, _sync_call, read_verified,
 from .retrieval import RecallGate
 from .task_resume import read_task
 from .verified_history import _DecisionRanks, recall_decision
+
+
+@dataclass(frozen=True, slots=True)
+class BranchLabelBinding:
+    """A host-reviewed mapping, rechecked by its owner on each channel operation."""
+    scope: Scope
+    bank: str
+    branch: str
+    labels: tuple[str, ...]
+    source: str
+    revision: int
+    expires: float
+
+    def __post_init__(self):
+        if (type(self.scope) is not Scope or type(self.labels) is not tuple or not self.labels
+                or type(self.revision) is not int or self.revision < 0 or type(self.expires) not in (int, float)):
+            raise ValueError('invalid branch label binding')
+        for field in (self.bank, self.branch, self.source):
+            identifier(field)
+        reviewed_labels(self.branch, self.labels)
+        instant(self.expires)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +69,7 @@ _PROGRESS_REASONS = {
 class VerifiedHostReader:
     def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None,
                  experience_lookup=None, reviewed_diagnostics=None, task_lookup=None, allow_decision_recall=None,
-                 correction_lookup=None, branch_labels=()):
+                 correction_lookup=None, branch_labels=(), branch_label_lookup=None):
         """Optionally rank reviewed sources for queries the host clears for search.
 
         The predicate runs before sending any query to the engine, which may
@@ -60,6 +81,12 @@ class VerifiedHostReader:
         self._engine, self._request = sources.engine, sources.request
         self._branch, self._zone = branch, time_zone
         self._branch_labels = reviewed_labels(branch, branch_labels)
+        self._label_lookup = branch_label_lookup
+        if branch_label_lookup is not None:
+            if self._branch_labels or not branch or not callable(branch_label_lookup):
+                raise ValueError('expected a single branch label authority')
+            self._label_binding = self._live_labels()
+            self._branch_labels = self._label_binding.labels
         self._specs = tuple(specs)
         self._allow_mixed_recall = allow_mixed_recall
         self._allow_decision_recall = allow_decision_recall
@@ -83,6 +110,21 @@ class VerifiedHostReader:
         self._recall = (RecallGate(ledger, sources, self._specs, branch=branch,
                                    reviewed_diagnostics=reviewed_diagnostics, include_tasks=task_lookup is None)
                         if allow_mixed_recall is not None or reviewed_diagnostics is not None else None)
+
+    def _live_labels(self):
+        # A synchronous, host-owned lookup. Never send it a user prompt.
+        try:
+            binding = self._label_lookup()
+            if (type(binding) is BranchLabelBinding and binding.scope == self._scope
+                    and binding.bank == self._bank and binding.branch == self._branch
+                    and not self._ledger.excluded_source(binding.source)):
+                with self._ledger.connect() as db:
+                    held = db.execute('SELECT 1 FROM source_holds WHERE source=?', (binding.source,)).fetchone()
+                if not held and self._ledger.clock() < binding.expires:
+                    return binding
+        except Exception:
+            pass
+        raise PermissionError('branch label registration unavailable')
 
     def _calendar(self, query):
         return read_calendar(self._ledger, query, branch=self._branch, time_zone=self._zone,
@@ -136,21 +178,28 @@ class VerifiedHostReader:
             selected = self._ledger._for_delivery(db, claim, now, now, now)
         refs = selected['evidence'] if selected['status'] == 'verified' else ()
         specs = [s for s in self._specs if s.claim == claim and s.source in refs and s.fact_type == 'world']
-        initial, _, checked, failures, _, permanent = await _checked_sources(
+        initial, _, checked, failures, _, permanent, expected = await _checked_sources(
             self._ledger, self._sources, specs, self._branch)
         revision = _state(self._ledger)
-        if initial != plan.revision or not permanent and revision != initial:
+        if initial != plan.revision or revision != expected:
             raise RuntimeError('pinned decision changed during read')
+        if permanent:
+            plan = replace(plan, revision=revision)
+            # Re-select without the lost originals. Do not change the chosen
+            # subject, alias owner, or branch to make a partial answer work.
+            if self._calendar(query) != plan:
+                text = '待核验。方案原件未能核实。'
+                return dict(context=text, answer=text, method='missing', revision=revision,
+                            injected=[], live_sources=[], failures=sorted(set(failures.values())))
         with self._ledger.connect() as db:
             row = self._ledger._for_delivery(db, claim, now, now, now, checked=checked)
         evidence = row['evidence'] if row['status'] == 'verified' else []
-        if permanent or (plan.alias_source and plan.alias_source not in evidence) or not evidence and failures:
+        if evidence and (row['value'] != selected.get('value') or not set(evidence).issubset(refs)):
+            raise RuntimeError('pinned evidence changed during read')
+        if (plan.alias_source and plan.alias_source not in evidence) or not evidence and failures:
             text = '查询超时，当前方案待核验。' if 'timeout' in failures.values() else '待核验。方案原件未能核实。'
-            result = dict(context=text, answer=text, method='missing', revision=revision, injected=[], live_sources=[],
-                          failures=sorted(set(failures.values())))
-            if not permanent:
-                result['decision'] = query, plan, False
-            return result
+            return dict(context=text, answer=text, method='missing', revision=revision, injected=[], live_sources=[],
+                        failures=sorted(set(failures.values())), decision=(query, plan, False))
         item = describe_time(claim, dict(row, until=None), now, now, now, plan.zone)
         if not plan.accepts(claim, item):
             text = '待核验。原件不足以确认方案名。'
@@ -162,7 +211,8 @@ class VerifiedHostReader:
             context = answer = '待核验。方案记录超出预算。'
             evidence = []
         return dict(context=context, answer=answer, method='record' if evidence else 'missing', revision=revision,
-                    injected=evidence, live_sources=[s for s in evidence if s in checked], decision=(query, plan, False))
+                    injected=evidence, live_sources=[s for s in evidence if s in checked],
+                    failures=sorted(set(failures.values())), decision=(query, plan, False))
 
     async def _decision(self, query, plan, budget=1800):
         # The time expressions and claim are selected locally before exposing a
@@ -290,6 +340,8 @@ class VerifiedHostReader:
                 or self._sources.bank != self._bank or self._sources.engine is not self._engine
                 or self._sources.request is not self._request):
             raise PermissionError('host scope changed')
+        if self._label_lookup is not None and self._live_labels() != self._label_binding:
+            raise PermissionError('branch label registration changed')
 
     def _check_pending(self, pending):
         if 'task' in pending:

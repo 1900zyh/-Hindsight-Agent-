@@ -252,6 +252,39 @@ test('a revision or mapping change during delivery suppresses the answer', async
   await assert.rejects(readContext('codex', a, 'tool'), /unavailable/)
 })
 
+test('M017 local snapshot and independent revision share one child and reject mismatches', t => {
+  const { a, ingest, env } = fixture(t)
+  ingest('codex', 'alpha', 'LOCAL_CURRENT')
+  const script = `
+    import assert from 'node:assert/strict'
+    import cp from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+    const run = cp.execFile
+    let launches = 0, fault
+    cp.execFile = (file, args, options, done) => {
+      launches++
+      return run(file, args, options, (err, stdout) => {
+        assert.ifError(err)
+        const pair = JSON.parse(stdout)
+        assert.equal(pair.check.revision, pair.snapshot.revision)
+        if (fault === 'changed') pair.check.revision++
+        if (fault === 'missing') delete pair.check
+        if (fault === 'invalid') pair.check.context = pair.snapshot.context
+        done(null, JSON.stringify(pair))
+      })
+    }
+    syncBuiltinESMExports()
+    const { readContext, QueryFailure } = await import('./memory_guard/bridge/gateway.mjs')
+    const read = () => readContext('codex', process.argv[1], 'prompt', '测试')
+    assert.match((await read()).context, /LOCAL_CURRENT/)
+    for (fault of ['changed', 'missing', 'invalid']) await assert.rejects(read(), QueryFailure)
+    assert.equal(launches, 4)
+  `
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, a],
+    { env, cwd: root, encoding: 'utf8', windowsHide: true, timeout: 12000 })
+  assert.equal(result.status, 0, result.stderr)
+})
+
 test('M088 M089 host time zone controls historical decisions and cannot change at delivery', async t => {
   const { a, config, save, ingest } = fixture(t)
   const claim = { subject: '离线同步', attribute: 'decision' }

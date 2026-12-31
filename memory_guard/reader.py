@@ -523,19 +523,25 @@ def search(ledger, query='', *, branch='', limit=5, kinds=None, timeout=False, _
                     revision=rev, cache_key=fingerprint([asdict(ledger.scope), branch, query, rev, at, known, results]))
 
 
-def _state(ledger, *, deadlines=None):
+def _state(ledger, *, deadlines=None, pending_holds=()):
     # Time boundaries may change eligibility without any write.
     with ledger.connect() as db:
         now = ledger.clock()
         row = db.execute('''SELECT max(rev),max(CASE WHEN effective<=? THEN effective END),
+          max(CASE WHEN recorded<=? THEN recorded END),
           max(CASE WHEN json_extract(payload,'$.until')<=? THEN json_extract(payload,'$.until') END)
-          FROM events''', (now, now)).fetchone()
+          FROM events''', (now, now, now)).fetchone()
         if deadlines is not None:
             future = db.execute('''SELECT min(CASE WHEN effective>? THEN effective END),
+              min(CASE WHEN recorded>? THEN recorded END),
               min(CASE WHEN json_extract(payload,'$.until')>? THEN json_extract(payload,'$.until') END)
-              FROM events''', (now, now)).fetchone()
+              FROM events''', (now, now, now)).fetchone()
             deadlines.append((ledger.clock, now, min((t for t in future if t is not None), default=None)))
         stamps = [tuple(r) for r in db.execute('SELECT source FROM source_holds ORDER BY source')]
+        if pending_holds:
+            # Predict only additions. Every other part of this snapshot must
+            # still match after failed originals have been quarantined.
+            stamps = sorted(set(stamps).union((source,) for source in pending_holds))
         # Two copies can share the head, last event and clock, yet differ on
         # the fact being read. Recheck the whole ordered history, including
         # assigned times, event identities and redactions that keep the same ID.
@@ -809,12 +815,13 @@ async def _checked_sources(ledger, resolver, specs, branch, _reviewed_diagnostic
                 diagnostics[spec.source] = (_reviewed_diagnostics or {}).get(spec.source)
         else:
             failures[spec.source] = result['status']
-    if _state(ledger) != initial:
-        raise RuntimeError('revision changed during source check')
     # A confirmed disappearance must also invalidate concurrent streams,
     # previously verified pages and other readers of this bank. Do not
     # quarantine an unrelated source on a transient lookup failure.
     permanent = {k: v for k, v in failures.items() if v not in ('timeout', 'unavailable')}
+    expected = _state(ledger, pending_holds=permanent) if permanent else initial
+    if _state(ledger) != initial:
+        raise RuntimeError('revision changed during source check')
     if permanent:
         with ledger.connect(write=True) as db:
             if ledger._revision(db) != head:
@@ -822,7 +829,7 @@ async def _checked_sources(ledger, resolver, specs, branch, _reviewed_diagnostic
             for ref, cause in permanent.items():
                 db.execute('''INSERT OR IGNORE INTO source_holds SELECT ?,? WHERE EXISTS
                               (SELECT 1 FROM events WHERE json_extract(payload,'$.source')=?)''', (ref, cause, ref))
-    return initial, head, checked, failures, diagnostics, permanent
+    return initial, head, checked, failures, diagnostics, permanent, expected
 
 
 async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=1800, _related=None,
@@ -832,7 +839,7 @@ async def read_verified(ledger, resolver, specs, query='', *, branch='', budget=
     The caller selects reviewed manifests. Never pass a tool argument as specs.
     Missing/failed sources are omitted without blocking unrelated local records.
     """
-    initial, head, checked, failures, diagnostics, permanent = await _checked_sources(
+    initial, head, checked, failures, diagnostics, permanent, _ = await _checked_sources(
         ledger, resolver, specs, branch, _reviewed_diagnostics)
     result = read(ledger, query, branch=branch, budget=budget, _checked=checked, _related=_related,
                   _diagnostics=diagnostics, _experience_hit=_experience_hit, _include_tasks=_include_tasks)

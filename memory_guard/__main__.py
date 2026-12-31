@@ -59,10 +59,19 @@ def dispatch(mode, home, request):
         tasks = TaskStore(ledger.directory / 'tasks.sqlite3', scope.client, scope.project)
         return tasks.checkpoint(turn_ref=turn_ref, **data)
     if mode == 'bridge' and set(data) <= {'operation', 'query', 'branch', 'time_zone'}:
-        if data.get('operation', 'context') == 'context':
+        operation = data.get('operation', 'context')
+        if operation in ('context', 'checked_context'):
             from .delivery import respond
             query, branch = data.get('query', ''), data.get('branch', '')
-            return respond(ledger, query, branch=branch, time_zone=data.get('time_zone'))
+            snapshot = respond(ledger, query, branch=branch, time_zone=data.get('time_zone'))
+            if operation == 'context':
+                return snapshot
+            # Open the authority again, just like a separate revision request.
+            # Do not return even a provisional answer if its revision changed.
+            check = read(Ledger(home, scope), operation='revision', branch=branch)
+            if check['revision'] != snapshot['revision']:
+                raise RuntimeError('revision changed before local delivery')
+            return dict(snapshot=snapshot, check=check)
         data.pop('time_zone', None)
         return read(ledger, **data)
     raise ValueError('invalid command')

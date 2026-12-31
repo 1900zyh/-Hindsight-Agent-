@@ -331,15 +331,20 @@ class Ledger:
         if not valid:
             return missing
         row = valid[-1]
+        # Surviving evidence for the same decision value does not re-register
+        # a nickname or relationship from a superseded or unavailable event.
+        metadata = claim.attribute != 'decision' or row['id'] == current[-1]['id']
         # Preserve the correction receipt when a second source corroborates it.
         control = next((r for r in reversed(valid) if r['action'] in ('change', 'correct')), row)
         end = next((r['effective'] for r in rows if r['effective'] > at), None)
         if row['until'] is not None:
             end = min(row['until'], end) if end is not None else row['until']
-        return dict(status='verified', claim=asdict(claim), value=row['value'], reason=control['reason'],
+        return dict(status='verified', claim=asdict(claim), value=row['value'],
+                    reason=control['reason'] if metadata else None,
                     effective=row['effective'], until=end, recorded=row['recorded'], event=row['id'],
                     evidence=sorted({r['source'] for r in valid}), revision=row['rev'],
-                    aliases=row['aliases'], links=row['links'], kind=row['kind'], action=control['action'],
+                    aliases=row['aliases'] if metadata else [], links=row['links'] if metadata else [],
+                    kind=row['kind'], action=control['action'],
                     via=sorted({r['via'] for r in valid if r.get('via')}), authority=control['id'])
 
     def _for_delivery(self, db, claim, at, known, now, *, checked=None):

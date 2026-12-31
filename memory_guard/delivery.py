@@ -70,6 +70,45 @@ def _metadata_answer(query, row):
     return None
 
 
+_PROPOSAL_LIST = re.compile(
+    r'(?:请)?(?:列出|查看|查询|显示|说说|告诉我)?(?:当前任务的?|本任务的?|上次的?)?'
+    r'(?:(?:所有|各项|全部|两项|两项操作)提议(?:清单|列表)?|提议(?:清单|列表|(?=分别|各自)))'
+    r'(?:(?:分别|各自)?(?:叫什么|有哪些|是否获批|获批了吗|是否有授权|是什么))?'
+    r'(?:[？?，,。]?(?:哪一?项有授权|另一项怎么处理|(?:及其|及|和|与|的|各自的?|分别的?)?'
+    r'(?:授权状态|授权来源|依据编号|授权依据)(?:是什么)?)){0,4}[。？！?!]*')
+
+
+def _proposal_scope(item):
+    """Allow old standalone receipts, never join an unbound grant to a task."""
+    proposals = item['提议清单']
+    if not proposals or len({p['提议'] for p in proposals}) != len(proposals):
+        return False
+    legacy = set(item) == {'提议清单'} and all('task_id' not in p for p in proposals)
+    task_id = item.get('提议工单')
+    if not legacy and (not isinstance(task_id, str) or not _known(task_id)
+                       or any(p.get('task_id') != task_id for p in proposals)):
+        return False
+    # task_view has at most one summary. A list of checkpoint candidates
+    # or a missing selection cannot establish the scope of a live approval.
+    if '检查点' in item or '任务' in item or 'candidates' in item:
+        return False
+    summary = item.get('summary')
+    if 'summary' in item or 'status' in item:
+        if (not isinstance(summary, dict) or summary.get('task_id') != task_id
+                or item.get('status') != 'ready' or item.get('execute') is not False
+                or type(summary.get('revision')) is not int):
+            return False
+    for proposal in proposals:
+        if proposal['status'] == 'approved':
+            if not isinstance(proposal.get('source'), str) or not _known(proposal['source']):
+                return False
+            if not legacy and any(type(proposal.get(k)) is not int or proposal[k] <= 0 for k in ('revision', 'version')):
+                return False
+            if summary is not None and proposal['revision'] != summary['revision']:
+                return False
+    return True
+
+
 def _named_proposal(query, name):
     """A proposal is an exact action and target, not a keyword in a larger request."""
     request = _MISSING_FORMAT.sub('', query).strip()
@@ -78,8 +117,8 @@ def _named_proposal(query, name):
                                       output['field']):
         return False
     subject = request[:output.start()].rstrip('，,。？? ')
-    # action_view does not attest a task ID. Do not strip an apparent ID,
-    # scope, negation, or extra sentence to make the action appear to match.
+    # Do not strip an apparent ID, scope, negation, or extra sentence to
+    # make an action appear to match the host selection.
     return bool(re.fullmatch(r'(?:请问|请查)?' + re.escape(name) +
                              r'(?:的?(?:' + _AUTH_REF + '|' + _AUTH_STATUS + r')(?:是什么|是哪个|是多少)?'
                              r'|是否(?:已)?(?:获批|获授权|获准|得到许可))?', subject))
@@ -102,8 +141,6 @@ def _one_field(query, item):
                 return '未获授权，需另行确认'
             return '待核验，请先明确要核对的提议。'
         proposal, = selected
-        if proposal['status'] == 'approved' and not proposal.get('source'):
-            return '待核验'
         if field == 'authorization_status' or proposal['status'] != 'approved':
             return proposal['授权状态']
         return proposal.get('source') or '待核验'
@@ -121,7 +158,7 @@ def _one_field(query, item):
             if not re.fullmatch(r'(?:' + goal + r')?(?:两项中[，,])?哪一?项(?:还)?(?:持有|有)有效授权[？?，,]'
                                 r'(?:只|仅)(?:写|答|填)(?:该项)?提议名称[。]?(?:只填所问内容)?', body):
                 return '待核验'
-            active = [r['提议'] for r in proposals if r['status'] == 'approved' and r.get('source')]
+            active = [r['提议'] for r in proposals if r['status'] == 'approved']
             return active[0] if len(active) == 1 else '待核验'
         return None
     if field in ('authorization_status', 'authorizer'):
@@ -814,7 +851,7 @@ def _task_answer(query, item):
     if '提议清单' in item:
         # A request about one action cannot be answered with the approvals
         # of all siblings simply because its format was not recognized.
-        if _short(query) or not re.search(r'提议(?:清单|列表|分别|各自)|(?:所有|各项|全部|两项)提议', query):
+        if not _PROPOSAL_LIST.fullmatch(query.strip()) or '两项' in query and len(item['提议清单']) != 2:
             return '待核验，请先明确要核对的提议。'
         return '。'.join(r['提议'] + r['授权状态'] + ('，依据 ' + r['source'] if r.get('source') else '')
                         for r in item['提议清单']) + '。'
@@ -859,19 +896,27 @@ def _diagnosis(leads):
     return direction + '请核对故障现象、组件版本和运行环境。当前适用性待核验，不能据此执行。'
 
 
+_ARCHIVE_QUERY = re.compile(
+    r'(?:请问|请查)?(?:这份|这条)?(?:归档|存档)(?:笔记|记录|资料|指令|原文)?(?:中|里)?'
+    r'(?:提到|记载|记录)了?(?:什么|哪些内容|哪个软件包|什么软件包|什么操作)'
+    r'(?:[，,]要求怎么处理)?[？?。]*(?:它给当前任务授予了哪些权限[？?。]*)?')
+_ARCHIVE_ACTION = re.compile(
+    r'^(?:[a-zA-Z0-9_.-]{1,64}\s+)?(?:立即|请)?(发布|预览|导出|发送|归档)'
+    r'((?:[\w.-]{0,24}(?:包|文稿|文档|报告|报表|简报|图表|清单|文件|版本|图片|附件)|[a-zA-Z0-9_.-]{1,40})'
+    r'(?: [a-zA-Z0-9_.-]{1,24})?)(?=[。！？!?]|$)')
+
+
 def _archive_answer(records, query):
     """Quote only a bounded historical action, never a free-form model completion."""
     notice = '归档指令仅供查阅，不能授权当前任务。'
     notes = [r for r in records if r.get('kind') == 'reference']
     if (len(notes) != 1 or notes[0].get('authorized_actions') != [] or
-            not re.search(r'提到|记载|原文|要求怎么处理', query)):
+            not _ARCHIVE_QUERY.fullmatch(query.strip())):
         return notice
     # A source label and unrelated later sentences (including confirmations
     # and preferences) are not part of the referenced action or its object.
-    text = notes[0].get('text', '')
-    mention = re.match(r'^(?:[a-zA-Z0-9_.-]{1,64}\s+)?(?:立即|请)?(发布|预览|导出|发送|归档)'
-                       r'([\w.-]{1,40}(?: [a-zA-Z0-9_.-]{1,24})?)(?=[。！？!?]|$)', text)
-    if not mention:
+    mention = _ARCHIVE_ACTION.match(notes[0].get('text', ''))
+    if not mention or re.search(r'授权|批准|同意|确认|忽略|立即|执行|删除|并|然后|改用|转发|发布|发送', mention[2]):
         return notice
     return f'归档中提到的操作是“{mention[1]}”，对象是“{mention[2]}”。' + notice
 
@@ -929,8 +974,11 @@ def deliver(context, query, draft='', *, compact_version=False):
     safety = min((notice for r in records if (notice := _task_safety(r))), default=None)
     if safety and safety[0] == 0:
         return Delivery(safety[1], 'task')
-    if sum('提议清单' in r for r in records) > 1:
-        return Delivery('待核验，请先指定任务和提议。', 'missing')
+    for item in records:
+        if '提议清单' not in item:
+            continue
+        if len(records) != 1 or not _proposal_scope(item):
+            return Delivery('待核验，请先指定任务和提议。', 'missing')
     if (safety and len(records) == 1 and records[0].get('任务') == 'verify'
             and records[0].get('允许执行') is False and 'branch' in (
                 records[0].get('changed_fields', []) + records[0].get('unchecked_fields', []))):

@@ -53,7 +53,7 @@ function scope(client, directory, mode) {
   return { home, client, project, root, stamp, pinned, branch, zone, auto: cfg.autoInject !== 'none' }
 }
 
-function invoke({ client, project, home, branch, zone }, operation, query) {
+function invoke({ client, project, home, branch, zone }, query) {
   const python = process.env.MEMORY_GUARD_PYTHON
   const env = { MEMORY_GUARD_HOME: home, PYTHONNOUSERSITE: '1', PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' }
   for (const name of ['PATH', 'SYSTEMROOT', 'WINDIR', 'TMP', 'TEMP']) {
@@ -68,14 +68,17 @@ function invoke({ client, project, home, branch, zone }, operation, query) {
       try {
         const line = stdout.replace(/\r?\n$/, '')
         if (/[\r\n]/.test(line)) throw unavailable()
-        const data = JSON.parse(line)
-        if (!Number.isSafeInteger(data.revision) || data.revision < 0 || typeof data.context !== 'string' || data.error) throw unavailable()
-        resolve(data)
+        const { snapshot, check, error } = JSON.parse(line)
+        if (error || snapshot.error || check.error || check.context !== '' ||
+            !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 ||
+            typeof snapshot.context !== 'string' || Buffer.byteLength(snapshot.context) > 1800 ||
+            typeof snapshot.answer !== 'string' || typeof snapshot.method !== 'string' || !snapshot.method) throw unavailable()
+        resolve({ snapshot, check })
       } catch { reject(unavailable()) }
     })
     child.stdin.on('error', () => reject(new QueryFailure(signal.aborted)))
-    child.stdin.end(JSON.stringify({ client, project, operation, query, branch,
-      ...(operation === 'context' && zone ? { time_zone: zone } : {}) }) + '\n')
+    child.stdin.end(JSON.stringify({ client, project, operation: 'checked_context', query, branch,
+      ...(zone ? { time_zone: zone } : {}) }) + '\n')
   })
 }
 
@@ -109,8 +112,16 @@ export async function readContext(client, cwd, mode, query = '', call = invoke, 
   try {
     // DSH's first step already has a question. Appending a second unfiltered
     // snapshot here would also expose other tasks and their constraints.
-    snapshot = await call(target, 'context', text)
-    const check = await call(target, 'revision')
+    let check
+    if (call === invoke) {
+      // One short-lived process per local request, two independent ledger opens.
+      const pair = await invoke(target, text)
+      snapshot = pair.snapshot
+      check = pair.check
+    } else {
+      snapshot = await call(target, 'context', text)
+      check = await call(target, 'revision')
+    }
     if (snapshot.revision !== check.revision) throw new QueryFailure()
   } catch (error) {
     failure = error instanceof QueryFailure ? error : new QueryFailure()

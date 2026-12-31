@@ -39,8 +39,10 @@ def action_view(store, task, actions):
     for action in actions:
         approval = store.authorization(task, action)
         label = {'approved': '已授权', 'used': '本次授权已使用'}.get(approval['status'], '未获授权，需另行确认')
-        items.append(dict(提议=action, 授权状态=label, **approval))
-    return {'提议清单': items}
+        # Keep the task on each item as well as the enclosing selection. Two
+        # different tasks can have the same revision and identical actions.
+        items.append(dict(task_id=task, 提议=action, 授权状态=label, **approval))
+    return {'提议工单': task, '提议清单': items}
 
 
 def diagnostic_lead(row, reviewed=None):

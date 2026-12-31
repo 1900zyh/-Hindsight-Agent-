@@ -48,6 +48,34 @@ class CheckpointTimeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_M017_checked_context_reopens_before_returning_either_result(self):
+        from memory_guard.delivery import respond
+        self.init()
+        self.save()
+        pair = self.bridge(operation='checked_context')
+        self.assertEqual(pair['snapshot'], self.bridge())
+        self.assertEqual(pair['check'], dict(context='', revision=pair['snapshot']['revision']))
+        opened = []
+
+        def amend(ledger, *args, **kwargs):
+            opened.append(ledger)
+            answer = respond(ledger, *args, **kwargs)
+            self.save(base=1, progress='updated')
+            return answer
+
+        def verify(ledger, **kwargs):
+            from memory_guard.reader import read
+            opened.append(ledger)
+            return read(ledger, **kwargs)
+
+        request = dict(self.scope, query='继续', operation='checked_context')
+        with patch('memory_guard.delivery.respond', amend), patch('memory_guard.__main__.read', verify):
+            with self.assertRaisesRegex(RuntimeError, 'revision changed'):
+                dispatch('bridge', self.home, request)
+        self.assertEqual(len(opened), 2)
+        self.assertIsNot(opened[0], opened[1])
+        self.assertIn('updated', self.bridge(operation='checked_context')['snapshot']['context'])
+
     def test_M038_M077_reopen_missing_file_time_only_no_writes_or_dispatch(self):
         for client in ('codex', 'dsh'):
             with self.subTest(client=client):
