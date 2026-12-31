@@ -123,7 +123,41 @@ def _replace(text, old, new):
 
 
 def _helper(file):
-    return Path(__file__).with_name(file).read_text(encoding='utf-8').rstrip() + '\n'
+    """Reproduce the v3 bootstrap before parity.py and ui_layout.py run.
+
+    The v3 hashes, rollback archive and refresh_all base depend on the original
+    bytes. The newer components need HsManualExtract, unavailable at this step.
+    ui_layout.py reads the unmodified current sources for the final dashboard.
+    """
+    text = Path(__file__).with_name(file).read_text(encoding='utf-8').rstrip() + '\n'
+    if file == 'panel.js':
+        text = _replace(text, 'margin:0 20px; padding:16px 0;', 'margin:0 20px; padding:13px 0;')
+        text = _replace(text, 'column-gap:24px; margin-bottom:16px;', 'column-gap:24px; margin-bottom:10px;')
+        text = _replace(text, '.hs-dsh-panel .dsh-history { margin-top:13px;gap:10px;font-size:12px; }\n', '')
+        text = _replace(text, "'已暂停' : '学习已开启'",
+                        "'已暂停' : last?.result === 'error' ? '最近一次失败' : '学习已开启'")
+        text = _replace(text, "'历史事件  '", "'最近事件  '")
+        start = text.index('      jsx(HsManualExtract,')
+        end = text.index("        jsx('span',{className:'dsh-last'", start)
+        text = _replace(text, text[start:end], """      s.jsxs('div',{className:'dsh-row',children:[
+        data && jsx('span',{className:'dsh-state','data-result':!data.enabled?'skipped':last?.result==='error'?'error':'ok',children:state}),
+""")
+        text = _replace(text, "      ]}),\n      last && jsx('ol',{id:'hs-'+profile.owner+'-log'", """        jsx('button',{className:'dsh-action',type:'button',onClick:refresh,children:'刷新状态'}),
+        last && jsx('button',{className:'dsh-action',type:'button','aria-expanded':expanded,'aria-controls':'hs-dsh-log',
+          onClick:()=>toggle(!expanded),children:expanded?'收起记录':'运行记录'})
+      ]}),
+      last && jsx('ol',{id:'hs-dsh-log'""")
+    elif file == 'detail.js':
+        text = _replace(text, '.hs-preferences .hp-extraction {margin:0 0 20px;}\n', '')
+        start = text.index("draft.localOnly?\n") + len("draft.localOnly?\n")
+        end = text.index('\n', start)
+        text = _replace(text, text[start:end], "              '本机偏好仍会进入 '+title+' 的模型上下文。已同步的旧副本将被撤下。':")
+        text = _replace(text, "        summary && button('toggle',",
+                        "        button('refresh',busy==='list'?'刷新中…':'刷新',()=>request({action:'list'}),'','refresh',!!busy),\n"
+                        "        summary && button('toggle',")
+        start = text.index("    h('div',{className:'hp-extraction'},")
+        text = _replace(text, text[start:text.index('    !draft && issue,', start)], '')
+    return text
 
 
 def with_status(dashboard):

@@ -1,0 +1,144 @@
+"""Run all isolated suites and export the reviewed case-to-test index."""
+import argparse
+import base64
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from .evidence import evaluate_case, read_answers, recall_metrics
+from memory_guard.erasure_status import summarize_erasure
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def suite(name, args, env, *, node=False):
+    run = subprocess.run(args, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         timeout=240, encoding='utf-8', errors='replace')
+    tests, diagnostics = [], []
+    for line in run.stdout.splitlines():
+        if name == 'python':
+            if line.startswith('# guard-unit '):
+                tests.append(line.removeprefix('# guard-unit '))
+            continue
+        if node and line.startswith('# guard-receipt '):
+            diagnostics.append(json.loads(base64.b64decode(line[len('# guard-receipt '):], validate=True)))
+            continue
+        if line.startswith('# guard-evidence '):
+            diagnostics.append(json.loads(line[len('# guard-evidence '):]))
+            continue
+        if node:
+            match = re.match(r'^ok [0-9]+ - (.+)$', line)
+        else:
+            match = re.match(r'^(test_\w+) \(([^)]+)\) \.\.\. ok$', line)
+        if match:
+            tests.append(match[1] if node else match[2].replace('__main__', name))
+    total = re.search(r'^# tests (\d+)' if node else r'^Ran (\d+) tests? in ', run.stdout, re.M)
+    if (run.returncode or not total or not tests or int(total[1]) != len(tests)
+            or node and ('# skipped 0' not in run.stdout or '# todo 0' not in run.stdout)):
+        lines = [line for line in run.stdout.splitlines() if not line.startswith(('# guard-receipt ', '# guard-evidence '))]
+        print('\n'.join(lines)[-9500:], file=sys.stderr)
+        raise RuntimeError(name + ' failed or incomplete')
+    print(name, len(tests), flush=True)
+    return dict(count=len(tests), tests=tests, diagnostics=diagnostics)
+
+
+def run_suites(package, binaries, *, ui_root=None, ui_python=None):
+    env = dict(os.environ, MEMORY_GUARD_TEST_PACKAGE=str(package.resolve()),
+               MEMORY_GUARD_PYTHON=sys.executable, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
+    args = [sys.executable, '-B', '-X', 'utf8', '-m']
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        client = pool.submit(suite, 'node', ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs'],
+                             env.copy(), node=True)
+        results = {'python': suite('python', args + ['tests_guard.unit_receipts'], env)}
+        modules = ('pg_refresh', 'pg_sources', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
+                   'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_guarded')
+        def exercise(module):
+            return suite(module, args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())], env)
+        # Each module owns a different ephemeral cluster. Avoid overlapping the
+        # timed semantic comparison with migrations on the other clusters.
+        others = [module for module in modules if module != 'pg_recall']
+        trials = dict(zip(others, pool.map(exercise, others), strict=True))
+        trials['pg_recall'] = exercise('pg_recall')
+        results.update((module, trials[module]) for module in modules)
+        results['node'] = client.result()
+    if ui_root is not None:
+        env['HS_WEB_ROOT'] = str(ui_root.resolve(strict=True))
+        for module in ('recent_ui', 'privacy_ui'):
+            results[module] = suite(module, [str(ui_python or sys.executable), '-B', '-X', 'utf8',
+                                            '-m', 'tests_guard.' + module], env)
+    return results
+
+
+def source_hashes():
+    files = [p for folder in ('memory_guard', 'tests_guard') for p in (ROOT / folder).rglob('*')
+             if p.suffix in ('.py', '.mjs', '.json') and p.is_file()]
+    files.extend(ROOT / name for name in (
+        'web-ui/folders.py', 'web-ui/site_redesign.py', 'web-ui/qa/folders_test.py',
+        'manager/DesktopHeader.js', 'web-ui/site_shell.js', 'web-ui/agent-folders.js',
+        'web-ui/site_chinese.py', 'web-ui/qa/check.py', 'web-ui/qa/agent_fixtures.py', 'web-ui/qa/fixtures.py',
+        'dsh-preferences/dashboard/client.js', 'dsh-preferences/dashboard/manual_extract.js',
+        'dsh-preferences/dashboard/extraction_layout.css', 'dsh-preferences/tests/test_dashboard.py',
+        'personal_prefs/semantic.py', 'dsh-preferences/dashboard/detail.js', 'dsh-preferences/dashboard/patch.py',
+        'dsh-preferences/tests/test_ui_layout.py', 'dsh-preferences/tests/test_preference_transport.py'))
+    return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+            for p in sorted(files)}
+
+
+def report(results, answers=None, reviews=None, *, initial=None):
+    root = Path(__file__).parent
+    notes = json.loads((root / 'coverage_notes.json').read_text(encoding='utf-8'))
+    if list(notes) != ['M%03d' % i for i in range(1, 101)]:
+        raise ValueError('incomplete case list')
+    counts = Counter()
+    for case, row in notes.items():
+        row['tests'] = {name: [i for i, test in enumerate(s['tests'], 1)
+                               if case in re.findall(r'M[0-9]{3}', test) and 'test_evaluation.' not in test]
+                        for name, s in results.items()}
+        if not any(row['tests'].values()):
+            raise ValueError('missing executed test for ' + case)
+        # These are reviewed gaps against each original scenario. Successful
+        # execution of a named test alone does not satisfy a scenario.
+        evaluate_case(case, row, results, answers or {}, reviews or {})
+        counts[row['result']] += 1
+    hashes = source_hashes()
+    if initial is not None and hashes != initial:
+        raise RuntimeError('source set changed during evaluation')
+    erasure = summarize_erasure(results)
+    return dict(timestamp=datetime.now(timezone.utc).isoformat(), results=results, counts=dict(counts),
+                diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
+                recall=recall_metrics(results), erasure=erasure, source_checked=initial is not None,
+                stop=erasure['stop'] or any(r['result'] != '通过' for r in notes.values()),
+                scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--package', type=Path, required=True)
+    parser.add_argument('--pg-bin', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--ui-root', type=Path)
+    parser.add_argument('--ui-python', type=Path)
+    parser.add_argument('--answer-receipt', type=Path, help='unchanged suite used to freeze local inputs')
+    parser.add_argument('--answers', type=Path, help='local_eval .jsonl plus sibling .inputs.json')
+    parser.add_argument('--joint', type=Path, help='pg_local results for the same model and runner')
+    parser.add_argument('--reviews', type=Path, help='explicit, answer-specific manual checks')
+    args = parser.parse_args()
+    if bool(args.answers) != bool(args.answer_receipt) or ((args.reviews or args.joint) and not args.answers):
+        parser.error('supply --answers with --answer-receipt, or omit model evidence')
+    if any(p and args.output.resolve() == p.resolve() for p in (args.answer_receipt, args.answers,
+            args.answers and args.answers.with_suffix('.inputs.json'), args.joint, args.reviews)):
+        parser.error('cannot overwrite the original model evidence')
+    initial = source_hashes()
+    answers = read_answers(args.answer_receipt, args.answers, args.joint) if args.answers else None
+    reviews = json.loads(args.reviews.read_bytes()) if args.reviews else None
+    data = report(run_suites(args.package, args.pg_bin, ui_root=args.ui_root, ui_python=args.ui_python),
+                  answers, reviews, initial=initial)
+    args.output.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(data['counts'])

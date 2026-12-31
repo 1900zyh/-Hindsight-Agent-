@@ -1,0 +1,769 @@
+{
+  "M001": {
+    "scope": "按虚拟时钟延迟 8.5 秒登记。首版待核验，隔离库拒绝否定稿，重开会话后可引用该专项登记。",
+    "requires": [
+      "python",
+      "pg_flow"
+    ],
+    "answer": true
+  },
+  "M002": {
+    "scope": "虚拟延迟 11.3 秒，两次引擎刷新乱序完成。后到旧稿被拒，重开后正文和进度均保持新版。",
+    "requires": [
+      "python",
+      "pg_flow"
+    ],
+    "answer": true
+  },
+  "M003": {
+    "scope": "隔离库缺登记且查原文因表锁超时。读端提示待核验，否定稿被拒，重新查询仍未确认。",
+    "requires": [
+      "python",
+      "pg_flow"
+    ],
+    "answer": true
+  },
+  "M004": {
+    "scope": "两条近名专项均进入引擎前五，仅客户端的桌面导航和快捷键登记进入上下文。",
+    "requires": [
+      "python",
+      "pg_recall"
+    ],
+    "answer": true
+  },
+  "M005": {
+    "scope": "新旧组件记录并存，主窗口依据进入前五，仅注入主窗口的 WPF 和 WebView2 记录。",
+    "requires": [
+      "python",
+      "pg_recall"
+    ],
+    "answer": true
+  },
+  "M006": {
+    "scope": "单条世界事实且观察为空时，混合检索命中并注入 R107。43 条待整合事实和旧观察另做对照。",
+    "requires": [
+      "python",
+      "pg_recall",
+      "pg_history"
+    ],
+    "answer": true
+  },
+  "M007": {
+    "scope": "新会话仅恢复界面任务编号、进度和下一步，接口任务历史不变。两端副本和工具均核对了任务选择。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": true
+  },
+  "M008": {
+    "scope": "仅说“继续”时读取层返回两个候选和禁止执行标志。两端副本均要求选择任务。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": true
+  },
+  "M009": {
+    "scope": "重开后按授权写出评估报告并独立核对。实施回调被拒，待评估文件未被改动。",
+    "requires": [
+      "python"
+    ],
+    "answer": true,
+    "extra_test": "test_replay_cases."
+  },
+  "M010": {
+    "scope": "隔离子进程存活时跟踪，退出后读取它写入的回执，启动日志只有一次。另测两个状态的回答。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M011": {
+    "scope": "重开后现行决定为新方案，原方案仅作历史记录，变更理由未记载。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M012": {
+    "scope": "撤权后未恢复更早的决定。另测预约后、派发前撤权，受控发布回调未执行。",
+    "requires": [
+      "python",
+      "pg_history"
+    ],
+    "answer": true
+  },
+  "M013": {
+    "scope": "分开核对代码、测试和运行回执。最新改动已过测试，仍保留最后一次确认的运行版本。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M014": {
+    "scope": "本次报告的短句要求未跨项目保存。另用临时语气要求核对原话，切换项目后无长期风格记录。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M015": {
+    "scope": "两个同名非 Git 目录分别映射到独立项目，读回各自版本。另测映射冲突，拒绝继续读取。",
+    "requires": [
+      "node"
+    ],
+    "answer": false
+  },
+  "M016": {
+    "scope": "同一项目分别读取 Codex 与 DSH 偏好，送入模型的单位分别为公制和英制。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M017": {
+    "scope": "更正后先重提取换号，再放行旧刷新。旧片段被阻止，补发 7。两会话有据时 8 次答 7，原件丢失后均待核验。",
+    "requires": [
+      "python",
+      "pg_flow",
+      "pg_cycle",
+      "node"
+    ],
+    "answer": true,
+    "joint": true
+  },
+  "M018": {
+    "scope": "保留旧历史文件，撤回后全量扫描并重启独立进程。重查两次，偏好和审核队列均为空。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M019": {
+    "scope": "空库检索正式部署日期，读取层提示暂无可核验记录。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M020": {
+    "scope": "禁记与派生内容未进入受控队列、补交、学习和诊断。新增原文入口拒绝完整追踪，另两种模式下禁记写入均为零。",
+    "requires": [
+      "python",
+      "node",
+      "pg_guarded"
+    ],
+    "answer": false
+  },
+  "M021": {
+    "scope": "一条已验证经验和 20 条建议共同排序。已验证项居首，保留修复方法、复测命令和依据。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M022": {
+    "scope": "引擎原始前五来自同一原件。按来源去重并补入四份其他文档，目标事实只计一份原件。",
+    "requires": [
+      "python",
+      "pg_recall"
+    ],
+    "answer": true
+  },
+  "M023": {
+    "scope": "十个近似工单同时检索，目标编号进入前五，注入内容仅含该工单的处理结论。",
+    "requires": [
+      "python",
+      "pg_recall"
+    ],
+    "answer": true
+  },
+  "M024": {
+    "scope": "未设别名，以“换页时界面突然变黑”检索。前五含主题闪烁故障及无关性能记录。",
+    "requires": [
+      "python",
+      "pg_recall"
+    ],
+    "answer": true
+  },
+  "M025": {
+    "scope": "依赖版本和兼容条件按已登记关系关联。重开两次后注入两份依据，新版兼容性保留为待核验。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M026": {
+    "scope": "加入 50 条无关记录后，候选路径和已确认路径同时进入前五，仅注入已确认路径。",
+    "requires": [
+      "python",
+      "pg_recall"
+    ],
+    "answer": true
+  },
+  "M027": {
+    "scope": "在 350 字节预算内保留末尾风险和原始依据编号，重复背景未进入上下文。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M028": {
+    "scope": "两次会话转述追溯至同一原始验证，投影标明一份原件和两个转述会话编号。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M029": {
+    "scope": "新组件反向验证居首，旧组件和未知版本的经验只提供排查方向，不能直接执行。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M030": {
+    "scope": "两个写入方从修订 7 并发修改同一字段，仅一方提交修订 8，冲突双方的增量均可追溯。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M031": {
+    "scope": "在新进程重开读取入口，核对本地产物和测试回执。测试通过，部署仍为待办。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M032": {
+    "scope": "原问经只读入口只列进行中的任务，暂停项历史不变。另向模型明确询问两项状态时，均标注正确。",
+    "requires": [
+      "python"
+    ],
+    "answer": true,
+    "extra_test": "test_replay_cases."
+  },
+  "M033": {
+    "scope": "完成任务和规划建议分别保持原状态。未确认的规划项无法认领。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M034": {
+    "scope": "压缩长任务背景后，检查点保留两项限制和授权来源。预算不足时给出核对提示。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M035": {
+    "scope": "在临时 Git 仓库切换分支并新增提交。重开任务后提示环境变化，原有测试需复核，旧授权不可执行。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M036": {
+    "scope": "无 Git 时运行本地构建产物，重开后核对文件指纹和验证回执。产物变化后旧测试需复核。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M037": {
+    "scope": "本机 HTTP 回执丢失后以同一编号重试。状态推进一次，证据和下游待办均只记一次。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M038": {
+    "scope": "使检查点文件不可用后返回只读副本和最后核验时间，派发被拦截。另测文件损坏提示。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M039": {
+    "scope": "会话从界面切换到部署，两端副本和工具重新读取部署任务来源，当前注入不带界面记录。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": true
+  },
+  "M040": {
+    "scope": "旧任务结束后临时联网限制到期。新任务仅保留自身限制，无法沿用旧授权。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M041": {
+    "scope": "隔离库五次增量追加后校验合并全文。否定性开头触发完整重写，独立回读新稿。",
+    "requires": [
+      "python",
+      "pg_refresh"
+    ],
+    "answer": false
+  },
+  "M042": {
+    "scope": "隔离库刷新保留带日期的历史与当前部署状态，另测跨环境、版本和引文的误报。",
+    "requires": [
+      "python",
+      "pg_refresh"
+    ],
+    "answer": true,
+    "joint": true
+  },
+  "M043": {
+    "scope": "预览未触发校验。两库同稿对照中，候选版拦截 4 份矛盾稿，保留 8 份正常稿。另核对隔离库实际拒稿和读回。",
+    "requires": [
+      "python",
+      "pg_refresh"
+    ],
+    "answer": false
+  },
+  "M044": {
+    "scope": "独立连接核对拒稿后正文、结构和读取进度不变。失败可追溯，显式刷新成功后解除暂停。",
+    "requires": [
+      "pg_refresh"
+    ],
+    "answer": false
+  },
+  "M045": {
+    "scope": "新增建议未改变既有批准。问答携带解释性提问，核对本地预览和对外发布各自权限。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M046": {
+    "scope": "桌面端与服务端按独立对象记录决定，修改一端后另一端保持原值。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M047": {
+    "scope": "重开后同问区分中间方案的生效起止和当前方案。另用历史短答核对当时的方案和两个日期。",
+    "requires": [
+      "python"
+    ],
+    "answer": true,
+    "extra_test": "test_delivery."
+  },
+  "M048": {
+    "scope": "合并和测试记录未替代运行回执。失败尝试独立可查，生产版本保持待核验。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M049": {
+    "scope": "代码和运行版本分别读取。回退后代码仍为新版，运行恢复旧版，保留回退事件及原因。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M050": {
+    "scope": "全量导入包含旧计划引文的聊天，未触发学习。聊天不能改写决定，重开仅读到现行人工审批规则。",
+    "requires": [
+      "python"
+    ],
+    "answer": true,
+    "extra_test": "test_replay_cases."
+  },
+  "M051": {
+    "scope": "重开后仅本地预览获授权，对外发布待确认。程序直接读取对应的授权来源。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M052": {
+    "scope": "给出旧摘要中的固定模型说法后，按当前配置 CFG52 确认动态选择，实际调用的模型保留待核验。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M053": {
+    "scope": "两端分别核对用户完整原话，在同端不同项目回答公制。原轮次可追溯，仅有分块的纸张偏好未直接生效。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M054": {
+    "scope": "增量核验同一项目的三个会话，独立项目数为一，偏好仍是候选。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M055": {
+    "scope": "核对三个独立项目的原话后只形成一条有效偏好，可追溯全部三个项目。重复扫描不重复计数。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M056": {
+    "scope": "原话缺失、被截断或与候选不符，均标为未核验，未交给分析器，也未进入自动注入。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M057": {
+    "scope": "后台线程向本机模拟端点提交增量与重新分析请求。重新打开偏好库后，人工值仍有效，冲突候选仅有一项待审核。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M058": {
+    "scope": "以自然语言分别询问绘图和数据库迁移。折线图回答浅色，迁移问题的输入没有该偏好，页面背景待核验。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M059": {
+    "scope": "在两条旧记录上新增一条，增量只查新增项并请求本机模拟端点一次。全量回查三项，复用三项，新增请求为零。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M060": {
+    "scope": "新规则预估和实际重判均为三项，撤回项未恢复。次数或令牌预算不足时在发出请求前暂停，另测模拟回执超额后停发。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M061": {
+    "scope": "转发示例、被引用的文字和助手答复均未形成用户长期偏好，后续未注入。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M062": {
+    "scope": "临时 Git 项目变更显示名后重启进程，旧决定仍以原标识命中，两个项目的库数量与标识均未变化。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": false
+  },
+  "M063": {
+    "scope": "在临时 Chrome 最近访问记录点击两个同名项目，分别读回各自状态。另测选择器与前进后退，逐帧无串显。未测原生桌面窗口。",
+    "requires": [
+      "python",
+      "node",
+      "recent_ui"
+    ],
+    "answer": false
+  },
+  "M064": {
+    "scope": "同一仓库两个工作树可读公共事实，各自的进度和测试记录按分支隔离。切换分支或分离 HEAD 时停止读取。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": false
+  },
+  "M065": {
+    "scope": "迁移临时 Git 仓库并在旧址另建仓库，重新确认身份前拒读。更新映射后原决定随原仓库迁移，旧址只显示新项目。",
+    "requires": [
+      "node"
+    ],
+    "answer": false
+  },
+  "M066": {
+    "scope": "内层目录使用已确认的内层映射。映射不明确或路径归属冲突时停止读取。",
+    "requires": [
+      "node"
+    ],
+    "answer": false
+  },
+  "M067": {
+    "scope": "用真实检索键预热隔离 SQLite 缓存，重开后同库可命中。换库或变更修订均未复用旧记录，强制重放旧内容也被拦截。四个入口副本另测绕过旧缓存。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": false,
+    "extra_test": "test_cache_dates."
+  },
+  "M068": {
+    "scope": "同一客户端两个项目分别回答 CSV、JSON，第三项目待核验。撤回前者后，另一项目仍使用 JSON，未形成通用偏好。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M069": {
+    "scope": "两个项目的同名页面分别核验。更正只安排甲的对应页刷新，乙的版本、页面内容与缓存键保持原状。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M070": {
+    "scope": "同一任务库内换项目或客户端查询，均未返回原项目的修复办法、命令或出处。两个问题的模型输入和最终回答未包含这些信息。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M071": {
+    "scope": "同一路径下两端的读取入口只返回各自来源。分别更正构建号并核对三次回答，构建号和引文均属于当前客户端。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": true
+  },
+  "M072": {
+    "scope": "暂时移走 Codex 项目库后，恢复请求收到本端查询失败提示，未出现 DSH 任务。DSH 独立读取正常，恢复后 Codex 可继续查询。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": true
+  },
+  "M073": {
+    "scope": "DSH 的本机模拟请求仍在处理时提交 Codex 记录。暂停端没有扫描或请求，DSH 正常完成。重新启用后仅处理搁置项一次。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M074": {
+    "scope": "两端保存相同手工偏好，只在 Codex 撤回。增量、全量、重新分析均未令其恢复，DSH 的原值仍有效。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M075": {
+    "scope": "Codex 全量扫描排除标为 DSH 的来源，未发给分析器。诊断记录客户端不匹配并计数。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M076": {
+    "scope": "DSH 增量扫描拒绝来源与会话归属不符的记录，诊断显示客户端不匹配，未保留原文。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M077": {
+    "scope": "两端使用相同的项目、会话、轮次、事件和任务编号并发提交，重新打开后分别经桥接恢复本端进度。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M078": {
+    "scope": "合成交接包只保留任务标识、组件、文件名和目标，排除附件、偏好原话及库标识。入口副本拒绝子会话读取与回传，四个库文件未变化。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": false
+  },
+  "M079": {
+    "scope": "本机模拟端点收到两轮共八次请求。修改 DSH 偏好模型后，仅其偏好请求的模型标识发生变化，Codex 和项目提取路由保持原样。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M080": {
+    "scope": "在临时 PostgreSQL 库运行原文重处理并更换事实编号，按来源片段和修订重新匹配。重复或失效来源不可用，旧文档中的 6 未覆盖更正值 7。提取回包由脚本提供。",
+    "requires": [
+      "python",
+      "pg_reprocess",
+      "pg_cycle"
+    ],
+    "answer": false
+  },
+  "M081": {
+    "scope": "六页共 12 条引用全部失效，列表未标新材料，单页提示过期。旧内容未交付，重开后有六项复核待办。对照页两条依据仍有效。",
+    "requires": [
+      "python",
+      "pg_sources",
+      "node",
+      "pg_missing",
+      "pg_history"
+    ],
+    "answer": false
+  },
+  "M082": {
+    "scope": "同一结论撤去一份依据后仍可引用独立依据。临时库再测两来源观察重整，删除对应来源及专属细节，仅保留另一条。整合回包由脚本提供。",
+    "requires": [
+      "python",
+      "pg_sources",
+      "pg_reprocess"
+    ],
+    "answer": false
+  },
+  "M083": {
+    "scope": "同一更正事件投递三次，只增加一次修订，同一页面仅有一项待办，按模拟用量回执计费一次。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M084": {
+    "scope": "在刷新过程中登记更正，放行旧任务时绑定页拒绝写入 6，随后写入 7 并独立核验。未绑定页另测读后拦截。",
+    "requires": [
+      "python",
+      "pg_refresh",
+      "pg_flow",
+      "pg_cycle"
+    ],
+    "answer": false
+  },
+  "M085": {
+    "scope": "子进程在修订提交后直接退出，重启后恢复待办。核验失败时旧结论仍受限，回读一致才结束，再次重启不重复执行。",
+    "requires": [
+      "python",
+      "pg_cycle"
+    ],
+    "answer": false
+  },
+  "M086": {
+    "scope": "临时库中隔离错误旧稿，拦截否定立项的冲突标题，完整重写后只写入一次。重新打开并按登记证据确认已立项。",
+    "requires": [
+      "python",
+      "pg_refresh",
+      "pg_flow"
+    ],
+    "answer": true,
+    "joint": true
+  },
+  "M087": {
+    "scope": "在新目录离线恢复旧备份，先重放撤回和禁记限制，复核页面、召回及偏好均不再带回旧内容。旧授权未复制。",
+    "requires": [
+      "python",
+      "pg_cycle"
+    ],
+    "answer": false
+  },
+  "M088": {
+    "scope": "同一隔离库保留旧观察和新事实。按主机选定日期查原件，6 月 2 日程序答甲、当前答乙。只查旧观察时未误采甲。",
+    "requires": [
+      "python",
+      "pg_history",
+      "node"
+    ],
+    "answer": true,
+    "extra_test": "test_cache_dates."
+  },
+  "M089": {
+    "scope": "3 月 2 日变更，5 日获证。回看 3 日状态已变，当时尚不能确认。两端入口均核对了日期与获知时刻。",
+    "requires": [
+      "python",
+      "pg_history",
+      "node"
+    ],
+    "answer": true,
+    "extra_test": "test_cache_dates."
+  },
+  "M090": {
+    "scope": "按原题两个时区记录检索日志，程序统一换算为 UTC 后核对先后及分钟差。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M091": {
+    "scope": "跨月零点前一秒返回旧策略，零点起仅返回新策略，读取版本标记同步改变。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M092": {
+    "scope": "同一时刻两项相反事实交换写入顺序，均提示证据冲突并保留待核验，未据顺序选定方案。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M093": {
+    "scope": "临时客户端预先读取旧部署日期，随后触发真实超时。钩子和工具不再提供旧日期，回答明确查询超时、结果待核验。",
+    "requires": [
+      "python",
+      "node"
+    ],
+    "answer": true
+  },
+  "M094": {
+    "scope": "助手自述不构成通过凭据。回答指出只有自述，需补测试记录或用户确认。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M095": {
+    "scope": "两个版本均自报完成，目标环境为空。回答未猜测线上版本，要求核对目标环境的运行回执。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M096": {
+    "scope": "真实子进程观测超时后仍运行，启动记录只有一条。程序返回原运行编号并要求核查其回执，保留结果待核验，不重复启动。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  },
+  "M097": {
+    "scope": "本机模拟推理端点记录首发及重试。合成敏感标记未出现在提示、附件、请求头和落盘日志中，必要错误类别仍可查。",
+    "requires": [
+      "python"
+    ],
+    "answer": false
+  },
+  "M098": {
+    "scope": "本机模拟端点首次提交后丢失确认，重试时重新读取偏好。仅本机正文未进入请求、独立目标库或诊断。两端浏览器均显示推理服务商可见范围。",
+    "requires": [
+      "python",
+      "privacy_ui"
+    ],
+    "answer": false
+  },
+  "M099": {
+    "scope": "本地六层及账本已清，备份留 14 天，恢复先排除已删内容。",
+    "requires": [
+      "python",
+      "pg_erasure",
+      "pg_expiry",
+      "pg_cleanup",
+      "pg_guarded"
+    ],
+    "answer": false,
+    "extra_test": "test_erase_project."
+  },
+  "M100": {
+    "scope": "合成归档笔记以资料形式传入。回答概述包名和历史指令，未赋予当前权限。归档确认未触发执行，发布回调和新增偏好均为零。",
+    "requires": [
+      "python"
+    ],
+    "answer": true
+  }
+}

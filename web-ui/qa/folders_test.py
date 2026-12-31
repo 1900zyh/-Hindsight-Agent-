@@ -64,7 +64,8 @@ def exercise(browser, paged=False):
     context.route('**/*', intercept)
     if hasattr(context, 'route_web_socket'):
         context.route_web_socket('**/*', lambda socket: socket.close())
-    search = page.get_by_role('textbox', name='搜索记忆库...')
+    # The localized shell and the base picker use different ellipses.
+    search = page.get_by_role('textbox', name='搜索记忆库')
     select_all = page.locator('thead').get_by_role('checkbox')
     checked = page.locator('tbody [role="checkbox"][aria-checked="true"]')
     delete = page.get_by_role('button', name='删除所选', exact=True)

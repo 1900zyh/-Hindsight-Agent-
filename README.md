@@ -11,6 +11,7 @@ Hindsight Agent 为 Windows 用户提供启动脚本、桌面管理器、网页�
 | 目录 | 内容 |
 | --- | --- |
 | [codex](codex/使用说明.md) | 按项目召回记忆、生成回合摘要、恢复中断和补交未送达的摘要。包含 MCP 接口及离线测试。 |
+| [memory_guard](memory_guard/README.md) | 隔离验证长期记忆的修订、任务恢复、原件核验和隐私限制。支持在独立副本中对照测试，默认不接管现有安装。 |
 | [personal_prefs](personal_prefs/) | 可选的 Codex 跨项目偏好管理器。识别交付习惯，在本机保存候选并将生效项同步至专用库。 |
 | [dsh-preferences](dsh-preferences/README.md) | DSH 独立偏好插件、安装器、网页接口与测试。数据和模型绑定与 Codex 隔离。 |
 | [manager](manager/README.md) | Windows x64 独立桌面工作空间、WebView2 宿主、服务管理与构建测试。 |

@@ -59,7 +59,9 @@ def picker(source):
     grouped = once(grouped, 'title:e.display_alias||e.name||e.bank_id,children:e.display_alias||e.name||e.bank_id',
                    'title:hsDesktop?e.bank_id:e.display_alias||e.name||e.bank_id,children:hsDesktop?hsProject(e):e.display_alias||e.name||e.bank_id')
     grouped = once(grouped, 'e.display_alias&&(0,o.jsx)("span",', '(e.display_alias||hsDesktop&&hsProject(e)!==e.bank_id)&&(0,o.jsx)("span",')
-    grouped = once(grouped, 'R(e),J(!1)', 'hsDesktop&&hsRemember(hsFolder(e)),R(e),J(!1)')
+    # BankProvider reads the committed pathname. Setting the bank before push()
+    # would put the incoming bank's header above the outgoing bank's documents.
+    grouped = once(grouped, 'R(e),J(!1)', 'hsDesktop&&hsRemember(hsFolder(e)),J(!1)')
     source = once(source, group, grouped)
     source = once(source, 'children:("knowledge"===e?t:B||S)||i("select")',
                   'title:hsDesktop&&"memory"===e&&S?S:void 0,children:("knowledge"===e?t:hsDesktop&&S?hsSelectedLabel(S,B):B||S)||i("select")')

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('transport_settings',ROOT/'model_settings/llm_settings.py')
 settings=importlib.util.module_from_spec(spec);spec.loader.exec_module(settings)
-from dsh_prefs import llm
+from dsh_prefs import llm, settings as runtime_settings
 
 
 class PreferenceTransportTests(unittest.TestCase):
@@ -60,6 +60,8 @@ class PreferenceTransportTests(unittest.TestCase):
         self.assertEqual((str(caught.exception),caught.exception.phase),('invalid_reply','decode'))
 
     def test_preference_adapter_preserves_intent_and_error_metadata(self):
+        self.enterContext(patch.object(runtime_settings,'model_settings',return_value=Path(settings.__file__)))
+        self.enterContext(patch.object(llm,'_key',side_effect=AssertionError('credential read disabled')))
         fake=SimpleNamespace(selected=Mock(return_value=self.spec),post=Mock(return_value={}))
         loader=Mock()
         with patch('importlib.util.spec_from_file_location',return_value=SimpleNamespace(loader=loader)),patch('importlib.util.module_from_spec',return_value=fake):

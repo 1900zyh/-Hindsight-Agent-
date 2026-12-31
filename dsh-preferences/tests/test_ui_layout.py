@@ -52,6 +52,28 @@ class UILayoutTests(unittest.TestCase):
                 self.assertIn(b'function HsReviewTasks',after)
                 self.assertIn(b'data-hx-progress',after)
 
+    def test_pinned_v3_bootstrap_upgrades_to_current_privacy_notice(self):
+        import patch as bootstrap
+        import parity
+        # Source components shipped in the original v3 bootstrap (929c33e).
+        for key, name, checksum, suffix in (
+            (bootstrap.DASHBOARD, 'panel.js', '5ae72246485b22bd0589f1b832580088d566ff62d02746d62a52fa1954f9e09c',
+             'function hsFolderIcon(){}'),
+            (bootstrap.DETAIL, 'detail.js', 'b6904f397f5155888d55f026121929ff6773477e30dfcfcb212650cbcffc022f',
+             'let ln="hindsight.memories.subTab";'),
+        ):
+            with self.subTest(name=name):
+                legacy=bootstrap._helper(name)
+                self.assertEqual(ui.sha(legacy.encode()),checksum)
+                self.assertNotIn('HsManualExtract',legacy)
+                client=(bootstrap._helper('client.js')+legacy+suffix).encode()
+                current=ui.render(parity.render_client(client,key),key)
+                self.assertEqual(current,ui.render(current,key))
+                self.assertEqual(current.count(b'function HsManualExtract('),1)
+                if key==bootstrap.DETAIL:
+                    self.assertIn('模型服务商可能看到偏好内容'.encode(),current)
+                    self.assertIn('旧副本会排队撤下'.encode(),current)
+
     def test_unknown_client_changes_are_not_overwritten(self):
         current=self.root/ui.CHUNKS/self.state['scripts'][ui.ASSETS[0]]['file']
         current.write_bytes(b'concurrent work')

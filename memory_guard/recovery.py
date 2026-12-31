@@ -1,0 +1,133 @@
+"""Restore one project offline without reopening the original backup for use.
+
+Run python -m memory_guard.recovery --help for the command line. Capture a
+snapshot first with Ledger.backup(path). Recovery requires the independent,
+current authority and its client privacy store. The backup alone cannot tell
+which claims were later withdrawn.
+
+An isolated copy gets the corrected event history, evidence holds, budget
+usage, pending page bindings and opaque exclusions. No cached page, preference
+body, task, execution grant, session or worker lease is imported. Automatic
+preference learning starts paused. The copy is current at publication, not a
+live replica. Recheck evidence and task state before resuming work.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from itertools import zip_longest
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+from .ledger import Ledger, Scope, encode
+from .privacy import PrivacyStore
+
+
+# Revision alone does not change for a quarantined source, a new page binding,
+# or a charged/uncertain refresh. These must also match at publication time.
+_REPLAY = (
+    'SELECT * FROM events ORDER BY rev',
+    'SELECT * FROM source_holds ORDER BY source',
+    'SELECT * FROM bindings ORDER BY page,claim',
+    'SELECT * FROM usage ORDER BY day,job',
+    'SELECT * FROM worker WHERE slot=0',
+)
+
+
+def _exclusions(path, client):
+    if not path.is_file():
+        raise ValueError('current privacy authority is required')
+    with PrivacyStore(path, client, readonly=True) as privacy:
+        return privacy.tombstones()
+
+
+def _check_copy(current, restored, expected):
+    with restored.connect() as db:
+        if Ledger._revision(current) != expected or Ledger._revision(db) != expected:
+            raise ValueError('changed recovery head')
+        if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+            raise ValueError('damaged staged database')
+        for query in _REPLAY:
+            if any(a != b for a, b in zip_longest(current.execute(query), db.execute(query))):
+                raise ValueError('authority changed during recovery')
+        required = {row[0] for row in current.execute('SELECT DISTINCT page FROM bindings')}
+        queued = {tuple(row) for row in db.execute('SELECT page,rev,state FROM jobs')}
+        if (queued != {(page, expected, 'pending') for page in required}
+                or db.execute('SELECT 1 FROM pages UNION ALL SELECT 1 FROM worker WHERE slot<>0 LIMIT 1').fetchone()):
+            raise ValueError('invalid restored page state')
+
+
+def recover_project(authority: Ledger, backup, destination, *, expected: int) -> Ledger:
+    """Publish a new project root only after checking both current authorities.
+
+    destination must be a new sibling or other unused directory outside the
+    authority's storage. No files are replaced. A changed head or uncertainty
+    aborts publication, leaving both the authority and backup intact.
+    """
+    if type(expected) is not int or expected < 0:
+        raise ValueError('expected an authoritative revision')
+    backup = Path(backup).resolve(strict=True)
+    requested = Path(destination)
+    if not requested.name or requested.name in ('.', '..'):
+        raise ValueError('invalid recovery destination')
+    target = requested.parent.resolve(strict=True) / requested.name
+    if os.path.lexists(target):
+        raise FileExistsError('recovery destination must be new')
+    if target.is_relative_to(authority.directory.parent.parent):
+        raise ValueError('cannot publish inside the authority')
+    if not backup.is_file() or backup.samefile(authority.path):
+        raise ValueError('expected a separate project backup')
+    scope = authority.scope
+    privacy_file = authority.directory.parent / 'privacy.sqlite3'
+    exclusions = _exclusions(privacy_file, scope.client)
+    with tempfile.TemporaryDirectory(prefix='.recovery-', dir=target.parent) as private:
+        stage = Path(private) / 'staged'
+        client_dir = scope.directory(stage).parent
+        client_dir.mkdir(parents=True)
+        # No usable project identity exists here until after exclusions commit.
+        with PrivacyStore(client_dir / 'privacy.sqlite3', scope.client, tombstones=exclusions) as filtered:
+            filtered.configure(learning=False)
+            if filtered.tombstones() != exclusions:
+                raise ValueError('incomplete exclusion replay')
+        restored = authority.restore(backup, stage, expected=expected)
+        # Seal the short comparison + rename interval against writers, including
+        # in WAL mode. BEGIN IMMEDIATE reserves the writer slot without mutating
+        # the privacy database. Close all staged handles before moving on Windows.
+        with closing(sqlite3.connect(privacy_file.as_uri() + '?mode=rw', uri=True, timeout=2)) as guard:
+            guard.execute('BEGIN IMMEDIATE')
+            with authority.connect(write=True) as current:
+                if _exclusions(privacy_file, scope.client) != exclusions:
+                    raise ValueError('privacy changed during recovery')
+                _check_copy(current, restored, expected)
+                if os.path.lexists(target):
+                    raise FileExistsError('recovery destination appeared')
+                stage.rename(target)
+    return Ledger(target, scope, clock=authority.clock)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--home', type=Path, required=True, help='current authoritative memory root')
+    parser.add_argument('--client', choices=('codex', 'dsh'), required=True)
+    parser.add_argument('--project', required=True, help='stable project identifier')
+    parser.add_argument('--backup', type=Path, required=True, help='existing single-project Ledger.backup file')
+    parser.add_argument('--destination', type=Path, required=True, help='new root with an existing parent')
+    parser.add_argument('--expected', type=int, required=True, help='current authoritative revision')
+    args = parser.parse_args(argv)
+    try:
+        authority = Ledger(args.home, Scope(args.client, args.project))
+        recovered = recover_project(authority, args.backup, args.destination, expected=args.expected)
+        print(encode({'status': 'restored', 'revision': recovered.revision, 'learning': False,
+                      'checkpoints_restored': False, 'grants_restored': False}))
+        return 0
+    except (ValueError, OSError, sqlite3.Error) as error:
+        # Do not include file locations, document text or project identifiers.
+        print(encode({'error': type(error).__name__}), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

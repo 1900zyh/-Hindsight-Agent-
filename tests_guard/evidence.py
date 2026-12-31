@@ -1,0 +1,270 @@
+"""Bind an isolated evaluation to saved prompts, answers and integration receipts."""
+from collections import defaultdict
+import json
+from math import ceil
+from pathlib import Path
+
+from memory_guard.answers import ANSWER_RULES, present
+from memory_guard.delivery import deliver
+from memory_guard.evaluation import ratio
+from memory_guard.ledger import fingerprint
+from .local_eval import assess, digest
+from .local_questions import questions
+from .diagnostic_metrics import diagnostic_metrics
+
+
+def _require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def _load(path):
+    return json.loads(Path(path).read_bytes())
+
+
+def _summary(items):
+    n = len(items)
+    return dict(raw=ratio(sum(r['matched'] for r in items), n),
+                checked=ratio(sum(r['checked']['matched'] for r in items), n),
+                timed_out=sum(r['status'] == 'timeout' for r in items),
+                incomplete=sum(r['status'] != 'answered' for r in items))
+
+
+def _check_reply(q, row, frozen):
+    messages = [dict(role='system', content=frozen['system']), *q.get('history', []),
+                dict(role='user', content='本轮记录\n' + q['context'] + '\n问题\n' + q['query'])]
+    _require(row['id'] == q['id'] and row['digest'] == frozen['digest'] and
+             row['messages_digest'] == fingerprint(messages), 'response or prompt mismatch')
+    state = row['status']
+    _require(state in ('answered', 'error', 'timeout', 'incomplete'), 'response status')
+    if state == 'answered':
+        _require(0 <= row['usage']['completion_tokens'] <= 128 and row['answer'].strip(), 'incomplete receipt')
+    result = deliver(q['context'], q['query'], row['answer'] if state == 'answered' else '')
+    raw = assess(q, row['answer'])
+    checked = assess(q, row['delivered'])
+    if state != 'answered':
+        raw['matched'] = checked['matched'] = False
+    _require(all(row[k] == v for k, v in raw.items()) and row['checked'] == checked, 'score changed')
+    # Re-evaluate the current delivery code without a second model call.
+    # Both the original and replay must pass. Keep all changes in the report.
+    return dict(text=result.text, method=result.method,
+                matched=state == 'answered' and assess(q, result.text)['matched'])
+
+
+def _joint(path, frozen):
+    if path is None:
+        return {}
+    data = _load(path)
+    _require(data['simulated'] is False and data['model_sha256'] == frozen['model_sha256'] and
+             data['runner_sha256'] == frozen['executable_sha256'], 'wrong integration provider')
+    checks = {'M017': ['initial', 'allStages', 'before-merge-same', 'before-merge-new', 'before-restore-same',
+                       'before-restore-new', 'after-restore-same', 'after-restore-new', 'after-loss-same', 'after-loss-new'],
+              'M086': ['oldPageQuarantined', 'initialDraftBlocked', 'fullRedraft', 'verifiedAfterReopen', 'oneWrite'],
+              'M042': ['twoDates', 'correctPast', 'correctCurrent', 'references', 'independentReadback']}
+    outcomes = {}
+    for row in data['diagnostics']:
+        name = row['scenario']
+        _require(name in checks and name not in outcomes, 'unexpected integration scenario')
+        calls = row['requests']
+        transport = all(r['transport'] == 'ipv4-loopback' and r['status'] == 'answered' and
+                        r['finish_reason'] == 'stop' and 0 <= r['usage']['completion_tokens'] <= 128 for r in calls)
+        valid = (row['passed'] and row['provider'] == 'local-http-callback' and transport and
+                 all(row['checks'].get(s) is True for s in ['loopbackObserved', *checks[name]]))
+        if name == 'M017':
+            observed = {r['stage']: r['output'].strip() for r in calls}
+            valid &= len(observed) == len(calls) == 9 and all(
+                observed.get(k) == ('6' if k == 'initial' else '待核验' if 'loss' in k else '7')
+                for k in checks[name] if k != 'allStages')
+        outcomes[name] = bool(calls and valid)
+    return outcomes
+
+
+def read_answers(receipt, answers, joint=None):
+    inputs = answers.with_suffix('.inputs.json')
+    frozen = _load(inputs)
+    header = {k: v for k, v in frozen.items() if k not in ('digest', 'frozen_at')}
+    _require(fingerprint(header) == frozen['digest'] and frozen['receipts_sha256'] == digest(receipt),
+             'freeze or evidence changed')
+    _require(frozen['system'] == ANSWER_RULES and frozen['settings'] == dict(temperature=0, seed=13, max_tokens=128)
+             and frozen['split'] == 'diagnostic', 'unexpected inference protocol')
+    reconstructed = questions(_load(receipt))
+    for q in reconstructed:
+        budget = q.get('budget', max(1800, len(q['context'].encode())))
+        q['context'] = present(q['context'], q['query'], budget=budget)
+    _require(fingerprint(reconstructed) == fingerprint(frozen['inputs']), 'frozen questions differ from suite')
+    replies = [json.loads(line) for line in answers.read_text(encoding='utf-8').splitlines()]
+    grouped = defaultdict(list)
+    variants = defaultdict(list)
+    ids = set()
+    for q, r in zip(reconstructed, replies, strict=True):
+        _require(q['id'] not in ids, 'duplicate question')
+        ids.add(q['id'])
+        r['replay'] = _check_reply(q, r, frozen)
+        if q['id'].startswith('M006-world_pending_43-'):
+            variants[q['arm']].append(r)
+        if q.get('arm') not in ('observations', 'baseline'):
+            grouped[q['id'][:4]].append(r)
+    paths = [receipt, inputs, answers] + ([joint] if joint else [])
+    _require(all(len(variants[k]) == 43 for k in ('mixed', 'observations')), 'incomplete comparison')
+    return dict(files={p.name: digest(p) for p in paths}, frozen=frozen['digest'],
+                metrics=diagnostic_metrics(reconstructed, replies),
+                model_sha256=frozen['model_sha256'], executable_sha256=frozen['executable_sha256'],
+                controls={k: _summary(v) for k, v in variants.items()}, joint=_joint(joint, frozen),
+                candidate=_summary([r for batch in grouped.values() for r in batch]),
+                cases={k: dict(**_summary(v), ids=[r['id'] for r in v],
+                               replay_changes={r['id']: r['replay'] for r in v if
+                                               (r['delivered'], r['method']) != (r['replay']['text'], r['replay']['method'])},
+                               raw_misses=[r['id'] for r in v if not r['matched']],
+                               misses=[r['id'] for r in v if not r['checked']['matched'] or not r['replay']['matched']],
+                               answer_digests={r['id']: fingerprint(r['delivered']) for r in v
+                                               if r['checked']['matched'] is False and r['status'] == 'answered'
+                                               and r['replay']['text'] == r['delivered']}) for k, v in grouped.items()})
+
+
+def recall_metrics(results):
+    rows = [r for test in results.get('pg_recall', {}).get('diagnostics', []) for r in test['runs']]
+    stats = {}
+    for mode in ('observations', 'mixed'):
+        items = [r[mode] for r in rows]
+        times = sorted(r['recall_ms'] for r in items)
+        total = len(items)
+        stats[mode] = dict(samples=total, top5=ratio(sum(bool(r['hit']) for r in items), total),
+                           deduplicated=ratio(sum(bool(r['dedup_hit']) for r in items), total),
+                           empty=ratio(sum(not r['top5'] for r in items), total),
+                           stale_injected=sum(bool(r['stale_injected']) for r in items),
+                           engine_p95_ms=times[ceil(.95 * total) - 1] if times else None)
+    return stats
+
+
+def _correction_cycle(receipt):
+    phases = ('before_merge', 'after_renumber', 'after_restart', 'after_restore', 'after_loss')
+    readings = receipt.get('readings', [])
+    if (receipt.get('order') != ['first_chunk', 'old_refresh_waiting', 'revision_committed',
+                                 'old_fact_renumbered', 'correction_delivered', 'old_refresh_rejected',
+                                 'worker_restarted_and_verified', 'backup_replayed', 'source_unavailable']
+            or not receipt.get('oldFact') or not receipt.get('newOldFact')
+            or receipt['oldFact'] == receipt['newOldFact'] or receipt.get('previousCacheBlocked') is not True
+            or not receipt.get('correctedSource') or receipt.get('secondWorkerIdle') is not True
+            or receipt.get('writerExit') != 73 or receipt.get('first') != '版本 6'
+            or '已变更' not in receipt.get('warning', '') or '6' in receipt.get('warning', '')
+            or receipt.get('amendment') != '7，修订编号为 errata。' or receipt.get('modelCalls') != 0
+            or [(r.get('phase'), r.get('session')) for r in readings] != [
+                (phase, session) for phase in phases for session in ('same', 'new')]):
+        return False
+    for item in readings:
+        lost = item['phase'] == 'after_loss'
+        if (item.get('answer') != ('待核验' if lost else '7') or item.get('revision') != 2
+                or item.get('injected') != ([] if lost else [receipt['correctedSource']])):
+            return False
+    return True
+
+
+def _browser_history(check):
+    banks = check.get('banks', [])
+    if len(banks) != 2 or len(set(banks)) != 2:
+        return False
+    expected = [*banks, *banks, banks[0]]
+    visits = check.get('browserHistory', [])
+    if (check.get('reads') != expected or check.get('seen') != expected or check.get('mismatches') != []
+            or check.get('frames', 0) < len(expected) or check.get('mutations', 0) < 1 or len(visits) != 2
+            or {v.get('bank') for v in visits} != set(banks)):
+        return False
+    return all(v.get('reads') == v.get('seen') == [v['bank']] and v.get('mismatches') == []
+               and v.get('frames', 0) > 0 and v.get('mutations', 0) > 0 for v in visits)
+
+
+def evaluate_case(case, row, results, answers, reviews):
+    gaps, failures = [], []
+    if row.get('gap'):
+        gaps.append(row['gap'])
+    for name in row['requires']:
+        if not row['tests'].get(name):
+            gaps.append(f'缺少 {name} 的实际执行记录。')
+    if row.get('extra_test') and not any(row['extra_test'] in results['python']['tests'][i - 1]
+                                         for i in row['tests'].get('python', [])):
+        gaps.append('缺少专项补测。')
+    if row['answer']:
+        batch = answers.get('cases', {}).get(case)
+        if not batch:
+            gaps.append('缺少冻结题目及本机回答。')
+        else:
+            row['responses'] = batch
+            if batch['raw_misses']:
+                row['raw_note'] = '原始回答未匹配 %d/%d。' % (len(batch['raw_misses']), len(batch['ids']))
+            for uid in batch['misses']:
+                review = reviews.get(uid, {})
+                if review.get('digest') and review['digest'] == batch['answer_digests'].get(uid) and review.get('reason'):
+                    row.setdefault('reviews', {})[uid] = review
+                else:
+                    failures.append('最终回答未通过 ' + uid + '。')
+    if row.get('joint'):
+        verdict = answers.get('joint', {}).get(case)
+        if verdict is None:
+            gaps.append('缺少本机模型与临时引擎的联合实测。')
+        elif not verdict:
+            failures.append('模型与临时引擎联合实测失败。')
+    if case in ('M017', 'M080', 'M084', 'M085', 'M087'):
+        cycles = [r for r in results.get('pg_cycle', {}).get('diagnostics', [])
+                  if r.get('stage') == 'renumber-before-release']
+        if len(cycles) != 1:
+            gaps.append('缺少先换号再放行旧刷新的实测回执。')
+        elif not _correction_cycle(cycles[0]):
+            failures.append('更正、换号、重启及恢复的交付记录不一致。')
+    if case in ('M020', 'M099'):
+        rows = results.get('pg_guarded', {}).get('diagnostics', [])
+        tests = {r['policy']: r for r in rows}
+        if len(rows) != 3 or set(tests) != {'guarded_full', 'guarded_disabled', 'guarded_metadata'}:
+            gaps.append('缺少受控写入的三种追踪策略回执。')
+        elif (not tests['guarded_full']['blocked'] or tests['guarded_full']['calls'] or
+              any(r['after'] or not r['tablesScanned'] for r in rows) or
+              any(r['excludedCalls'] or not r['replayBlocked'] or not r['retainedIndependent'] or
+                  r['retained'] != 2 or bool(r['traces']) != (r['policy'] == 'guarded_metadata')
+                  for r in rows if r['policy'] != 'guarded_full')):
+            failures.append('受控写入未能隔离禁记内容或保留无关原件。')
+    if case == 'M063':
+        checks = results.get('recent_ui', {}).get('diagnostics') or []
+        if not checks or len(checks[0].get('browserHistory', [])) != 2:
+            gaps.append('缺少两个项目的浏览器历史入口检查。')
+        elif len(checks) != 1 or not _browser_history(checks[0]):
+            failures.append('最近访问记录与项目不符。')
+    if case == 'M081':
+        records = results.get('pg_missing', {}).get('diagnostics', [])
+        if len(records) != 1 or len(records[0].get('pages', [])) != 7:
+            gaps.append('缺少逐页引用和对照页的回执。')
+        elif (records[0]['invalidPages'] != 6 or records[0]['pending'] != 6 or not records[0]['oldStreamBlocked']
+              or any(p['injected'] or p['pageVerified'] for p in records[0]['pages'] if not p['control'])):
+            failures.append('失效页隔离或复核待办与预期不符。')
+    if case == 'M088':
+        pairs = [r for r in results.get('pg_history', {}).get('diagnostics', []) if r.get('scenario') == case]
+        if len(pairs) != 1 or len(pairs[0].get('answers', [])) != 2:
+            gaps.append('缺少同库历史与现行决定的查询轨迹。')
+        elif (not pairs[0]['sameBank'] or len({x['expected'] for x in pairs[0]['answers']}) != 2 or
+              any(x['stage'] != 'answered' or x['answer'] != x['expected'] or not x['raw_top5_ids']
+                  or len(x['injected']) != 1 for x in pairs[0]['answers'])):
+            failures.append('同库当前与历史决定未分别命中。')
+    if case == 'M099':
+        scans = {r['policy']: r for r in results.get('pg_erasure', {}).get('diagnostics', [])}
+        for policy, label in [('full_trace_default', '完整追踪'), ('full_trace_delete_linked', '跟随文档删除'),
+                              ('metadata_from_ingestion', '入库前仅记元数据')]:
+            if policy not in scans:
+                gaps.append('缺少' + label + '清理验证。')
+            elif scans[policy]['stop'] or not scans[policy]['onlineMarkerAbsent']:
+                failures.append(label + '仍留 %d 条含标记的记录。' % sum(scans[policy]['after'].values()))
+        # Keep failures visible even if the separate offline repair succeeded.
+        repair = results.get('pg_cleanup', {}).get('diagnostics', [])
+        expiry = results.get('pg_expiry', {}).get('diagnostics', [])
+        if len(repair) != 1 or len(expiry) != 1:
+            gaps.append('缺少离线清理或过期对照。')
+        else:
+            r = repair[0]
+            row['remediation'] = dict(offline=r['independentScanClean'],
+                                      expiryImmediate=expiry[0]['immediateDeletionPassed'])
+            if (not r['independentScanClean'] or r['after'] or r['changedOnRetry'] or
+                    not r['earlierEditsRolledBack'] or r['ledger'] != 'cleared' or
+                    r['receipt']['changed'] != sum(r['baselineResiduals'].values()) or
+                    not r['excludedFromRestore'] or not all(r['excludedFromRestore'].values())):
+                failures.append('单库副本修复或恢复复核不完整。')
+            else:
+                row['repair_note'] = ('经授权逐条清理单库离线副本，复查 %d 张表未检出标记。' % r['tablesScanned'])
+    row['gap'] = ''.join(failures + gaps)
+    row['result'] = '未通过' if failures else '受阻' if gaps else '通过'

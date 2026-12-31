@@ -28,6 +28,11 @@ def replace_once(text,old,new):
 
 def render_shell(data):
     text=data.decode('utf8')
+    # Bring already-localized pickers in line with folders.picker. The route
+    # selects the new bank after the previous bank's view has been removed.
+    early='R(e),J(!1);let t=l.get("view")'
+    if early in text:
+        text=replace_once(text,early,'J(!1);let t=l.get("view")')
     if JS_START in text:
         start=text.index(JS_START);end=text.index(JS_END,start)+len(JS_END)
         text=text[:start]+text[end:].lstrip('\n')

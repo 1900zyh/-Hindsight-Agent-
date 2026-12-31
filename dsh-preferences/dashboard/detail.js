@@ -235,7 +235,7 @@ function HsPreferences({bankId,onNavigate}) {
             h('label',null,h('input',{name:'localOnly',type:'checkbox',checked:draft.localOnly,disabled:writing,
               onChange:e=>setDraft({...draft,localOnly:e.target.checked})}),'仅本机使用，不同步到 Hindsight'),
             h('div',{className:'hp-box hp-note'},draft.localOnly?
-              '本机偏好仍会进入 '+title+' 的模型上下文。已同步的旧副本将被撤下。':
+              '匹配时，这条偏好仍会进入 '+title+' 的模型上下文。若使用外部模型，模型服务商可能看到偏好内容。保存后，已同步的旧副本会排队撤下。':
               '保存后会向 Hindsight 同步偏好和场景，可能调用外部向量化服务。请勿填写凭据。')),
         issue,
         h('div',{className:'hp-buttons'},button('cancel','取消',cancel),

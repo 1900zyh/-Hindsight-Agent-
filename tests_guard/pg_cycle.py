@@ -1,0 +1,482 @@
+"""Synthetic corrections through real Hindsight 1.4.1 storage and recovery.
+
+The language and embedding replies come from pg_reprocess and pg_flow. The
+temporary cluster, task executor, page validator, observation consolidation,
+retrieval and recovery run locally. No SQL fixture writes are needed.
+"""
+import argparse
+import asyncio
+from dataclasses import asdict, replace
+import json
+import logging
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+from . import pg_flow, pg_reprocess
+from .pg_refresh import _cluster
+from memory_guard import Claim, Ledger
+from memory_guard.hindsight import HindsightSources
+from memory_guard.pages import Pages
+from memory_guard.privacy import PrivacyStore
+from memory_guard.reader import read_verified, stream, stream_verified
+from memory_guard.recovery import recover_project
+from memory_guard.retrieval import RecallGate
+
+
+# Commit exactly the verified source supplied by the parent, then interrupt
+# the process without giving it an opportunity to refresh the page.
+_COMMIT = '''
+import json, os, sys
+def offline(event, args):
+    if event in ('socket.connect', 'socket.getaddrinfo'):
+        raise PermissionError('no network for ledger writer')
+sys.addaudithook(offline)
+sys.path.insert(0, sys.argv[1])
+from memory_guard import Claim, Ledger, Scope
+record = json.load(sys.stdin)
+record['claim'] = Claim(**record['claim'])
+scope = record['source_scope'] = Scope(**record['source_scope'])
+ledger = Ledger(sys.argv[2], scope)
+ledger.record(event_id='errata', action='correct', expected=1, **record)
+os._exit(73)
+'''
+
+
+class CorrectionCycle(pg_reprocess.Reprocess):
+    evidence = []
+    refresh = pg_flow.SourceFlow.refresh
+    write = pg_flow.SourceFlow.write
+    candidate = staticmethod(pg_flow.SourceFlow.candidate)
+
+    def reopen(self, home):
+        from hindsight_api.models import RequestContext
+        from memory_guard.validator import CandidateValidator
+
+        self.ledger = Ledger(home, self.scope)
+        self.pages = Pages(self.ledger)
+        self.request = RequestContext(internal=True)
+        self.sources = HindsightSources(self.engine, self.request, self.scope, self.bank)
+        validator = CandidateValidator({})
+        validator.bind_page(self.bank, self.page, self.pages)
+        self.engine._operation_validator = validator
+
+    async def correct_and_exit(self, old):
+        corrected = replace(old, document_id='errata', value='7', revision='r2', kind='user')
+        self.script.lines.append(corrected.line)
+        metadata = dict(client=self.scope.client, project=self.scope.project, revision=corrected.revision)
+        document = dict(content=corrected.line, document_id=corrected.document_id, metadata=metadata)
+        [[key]] = await self.engine.retain_batch_async(self.bank, [document], request_context=self.request)
+        fixed = replace(corrected, fact_id=key)
+        result = await self.sources.resolve(fixed)
+        self.assertEqual(result['status'], 'verified')
+        record = result['record']
+        payload = dict(record, claim=asdict(record['claim']), source_scope=asdict(record['source_scope']))
+        child = await asyncio.to_thread(subprocess.run, [sys.executable, '-I', '-B', '-X', 'utf8', '-c', _COMMIT,
+                                       str(Path(__file__).resolve().parents[1]), str(self.home)],
+                                       cwd=self.home, input=json.dumps(payload), capture_output=True,
+                                       encoding='utf8', timeout=15,
+                                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        self.assertEqual(child.returncode, 73, child.stderr)
+        self.assertEqual(self.ledger.revision, 2)
+        return fixed
+
+    async def verified_page(self, spec):
+        saved = await self.write(spec)
+        self.assertEqual(saved.references, (spec.fact_id,))
+        result = await self.sources.verify_page(self.pages, saved, [spec])
+        self.assertEqual(result, dict(status='verified', context=spec.line, sources=[spec.source]))
+        self.assertTrue(self.pages.current(saved)['verified'])
+        self.assertFalse(self.pages.pending())
+        return saved
+
+    def check_value(self, output, expected):
+        refs = [expected.source] if expected else []
+        self.assertEqual((output['retrieved'], output['injected']), (refs, refs))
+        item = json.loads(output['context'].splitlines()[-1])
+        self.assertEqual(item['对象'], 'driver / version')
+        if expected:
+            self.assertEqual((item['状态'], item['值'], item['依据'], item['修订']),
+                             ('已核验', expected.value, refs, expected.document_id))
+            if expected.kind == 'user':
+                self.assertTrue(item['更正'])
+        else:
+            self.assertEqual(item['状态'], '待核验')
+            self.assertNotIn('值', item)
+        if not expected or expected.kind == 'user':
+            self.assertNotIn(self.old.source, output['context'])
+            self.assertNotIn(self.old.line, output['context'])
+            self.assertNotIn('"值":"6"', output['context'])
+
+    async def check_inputs(self, expected, *, session=None):
+        result = await read_verified(self.ledger, self.sources, self.manifest, 'version')
+        self.check_value(result, expected)
+        gate = RecallGate(self.ledger, self.sources, self.manifest)
+        query = 'driver 当前版本号是多少？'
+        mixed = await gate.recall(query, mixed=True)
+        self.assertEqual(mixed['status'], 'ok')
+        self.check_value(mixed, expected)
+        current = await gate.recall(query)
+        self.assertEqual(current['status'], 'ok')
+        self.check_value(current, expected)
+        if session:
+            # The observation index still has only the old value, in both sessions.
+            raw = await self.engine.recall_async(self.bank, query, fact_type=['observation'], max_tokens=2000,
+                                                 request_context=self.request)
+            hit, = raw.results
+            self.assertEqual((hit.id, hit.text), (self.old_observation['id'], self.old_observation['text']))
+            baseline = await gate.recall(query, overlay=False)
+            self.assertEqual(baseline['status'], 'ok')
+            self.check_value(baseline, None)
+            self.assertEqual(current['amendments'], [expected.source])
+            self.assertFalse(baseline['amendments'])
+            self.assertFalse(current['lineage'])  # The old observation does not support 7.
+            for pure, output in ((False, current), (True, baseline)):
+                stage = f'before-merge-{session}' + ('-baseline' if pure else '')
+                self.evidence.append(dict(scenario='M017', stage=stage, query=query, session=session,
+                                          pureObservation=pure, mixed=False, rawObservationIds=[hit.id],
+                                          **{key: output[key] for key in ('context', 'injected', 'retrieved',
+                                                                          'amendments')}))
+        return result
+
+    async def warm(self, backup):
+        self.home = self.ledger.directory.parent.parent
+        self.page = 'status'
+        self.args = self.bank, self.page
+        self.reopen(self.home)
+        with PrivacyStore(self.ledger.directory.parent / 'privacy.sqlite3', self.scope.client):
+            pass
+        self.pages.register(self.page, [Claim('driver', 'version')])
+        self.old = await self.retain('driver', '6')
+        self.old_observation, cached = await self.observe(self.old)
+        self.check_value(cached, self.old)
+        await self.engine.create_mental_model(self.bank, 'Progress', 'version', 'Pending',
+                                              mental_model_id=self.page, request_context=self.request)
+        old_page = await self.verified_page(self.old)
+        self.ledger.backup(backup)
+        return old_page, cached
+
+    async def test_M017_M080_M084_M085_M087_correction_cycle(self):
+        from hindsight_api.engine.memory_engine import MentalModelRefreshError
+
+        root = self.database[0].parent
+        backup = root / 'before-correction.sqlite3'
+        old_page, cached = await self.warm(backup)
+
+        # Leave the old refresh waiting for its scripted answer, then commit the
+        # correction from a different process while this request still has 6.
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(**kwargs):
+            started.set()
+            await release.wait()
+            return self.candidate(self.old.fact_id, self.old.line)
+
+        self.engine.reflect_async = delayed
+        async with asyncio.timeout(35):
+            job = asyncio.create_task(self.refresh())
+            try:
+                await started.wait()
+                fixed = await self.correct_and_exit(self.old)
+                self.manifest = [self.old, fixed]
+                same = await self.check_inputs(fixed, session='same')
+                self.assertNotEqual(cached['revision'], same['revision'])
+                self.assertIn('已变更', next(stream(self.ledger, cached, [self.old.line])))
+                self.assertEqual(self.pages.current(old_page)['context'], fixed.line)
+                self.assertFalse(self.pages.current(old_page)['verified'])
+            except BaseException:
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+                raise
+            release.set()
+            with self.assertRaises(MentalModelRefreshError) as rejected:
+                await job
+            self.assertEqual(rejected.exception.reason, 'candidate_rejected')
+        previous = self.request
+        self.reopen(self.home)
+        self.assertIsNot(self.request, previous)
+        saved = await self.db.fetchrow('''SELECT content, reflect_response->>'refresh_skipped' AS reason
+            FROM mental_models WHERE bank_id=$1 AND id=$2''', *self.args)
+        self.assertEqual((saved['content'], saved['reason']), (old_page.content, 'candidate_rejected'))
+        progress = self.pages.progress('errata')
+        self.assertTrue(progress['old_disabled'] and progress['saved'])
+        self.assertFalse(progress['pages_verified'])
+        self.assertEqual([(r['rev'], r['state']) for r in self.pages.pending()], [(2, 'pending')])
+        self.assertEqual(await self.sources.verify_page(self.pages, old_page, [self.old]),
+                         dict(status='superseded', context=''))
+        await self.check_inputs(fixed, session='new')
+
+        # Re-run the obsolete document itself, while the corrected document
+        # and its authoritative revision stay unchanged.
+        before = len(self.script.calls)
+        await self.engine.reprocess_document(self.bank, self.old.document_id, request_context=self.request)
+        self.assertEqual(self.script.calls[before:], ['retain_extract_facts'])
+        stale = await self.sources.resolve(self.old)
+        self.assertEqual(stale['status'], 'verified')
+        self.assertNotEqual(stale['fact_id'], self.old.fact_id)
+        self.assertEqual(stale['source'], self.old.source)
+        self.assertIsNone(await self.engine.get_memory_unit(self.bank, self.old_observation['id'],
+                                                           request_context=self.request))
+        with self.assertRaisesRegex(ValueError, 'explicit revision required'):
+            self.ledger.record(event_id='reextracted', **stale['record'])
+        self.assertEqual(self.ledger.revision, 2)
+        await self.engine.run_consolidation(self.bank, request_context=self.request)
+        observations = await self.engine.list_memory_units(self.bank, state='valid', fact_type='observation',
+                                                            request_context=self.request)
+        both, = observations['items']
+        self.assertIn(self.old.line, both['text'])
+        self.assertIn(fixed.line, both['text'])
+        row = await self.engine.get_memory_unit(self.bank, both['id'], request_context=self.request)
+        self.assertCountEqual(row['source_memory_ids'], [fixed.fact_id, stale['fact_id']])
+        await self.check_inputs(fixed)
+        written = await self.verified_page(fixed)
+        self.assertTrue(self.pages.progress('errata')['pages_verified'])
+
+        restored = root / 'restored'
+        recover_project(self.ledger, backup, restored, expected=2)
+        self.reopen(restored)
+        self.assertFalse(self.pages.current(old_page)['verified'])
+        self.assertFalse(self.pages.progress('errata')['pages_verified'])
+        self.assertEqual((await self.sources.verify_page(self.pages, written, [fixed]))['status'], 'verified')
+        recovered = await self.check_inputs(fixed)
+
+        # Lose the original between two sends. The live stream has to catch
+        # this before the local reader even sees a hold or revision change.
+        self.assertEqual(recovered['live_sources'], [fixed.source])
+        live = stream_verified(self.ledger, recovered, ['版本', fixed.line], self.sources, self.manifest)
+        self.assertEqual(await anext(live), '版本')
+        deleted = await self.engine.delete_document(fixed.document_id, self.bank, request_context=self.request)
+        self.assertEqual(deleted['document_deleted'], 1)
+        self.assertIn('实时核验', next(stream(self.ledger, recovered, [fixed.line])))
+        warning, = [chunk async for chunk in live]
+        self.assertIn('核验', warning)
+        self.assertNotIn(fixed.line, warning)
+        missing = await read_verified(self.ledger, self.sources, self.manifest, 'version')
+        self.check_value(missing, None)
+        self.assertEqual(missing['source_failures'], {fixed.source: 'missing_document'})
+        self.assertNotEqual(missing['revision'], recovered['revision'])
+        self.assertEqual(self.pages.current(written)['context'], '')
+        self.assertFalse(self.pages.current(written)['verified'])
+        self.assertTrue(self.pages.progress('errata')['old_disabled'])
+        failure = await self.sources.verify_page(self.pages, written, [fixed])
+        self.assertEqual(failure, dict(status='missing_document', context=''))
+        self.assertEqual(self.pages.current(written)['context'], '')
+        self.assertFalse(self.pages.progress('errata')['pages_verified'])
+        await self.engine.run_consolidation(self.bank, request_context=self.request)
+        remaining = await self.engine.list_memory_units(self.bank, state='valid', fact_type='observation',
+                                                        request_context=self.request)
+        raw, = remaining['items']
+        self.assertEqual(raw['text'], self.old.line + '.')
+        self.reopen(restored)
+        pending = await self.check_inputs(None)
+        self.assertEqual(pending['source_failures'], {fixed.source: 'missing_document'})
+        self.assertEqual((await self.sources.resolve(self.old))['fact_id'], stale['fact_id'])
+        self.assertTrue(self.pages.progress('errata')['old_disabled'])
+        self.assertIn('已变更', next(stream(self.ledger, recovered, [fixed.line])))
+        self.evidence.append(dict(scenario='M017', stage='cycle', stages=['M080', 'M084', 'M085', 'M087'],
+                                  providers='scripted', rawAfterLoss=raw['text'], liveStreamAfterLoss=warning,
+                                  initial=self.old.value, afterCorrection=fixed.value, oldFactReplaced=True,
+                                  oldProposal=rejected.exception.reason, childExit=73, rawObservation=both['text'],
+                                  afterRestore=recovered['context'], afterLoss=pending['context']))
+
+    async def test_M017_M080_M084_M085_M087_renumber_before_release(self):
+        # Keep the different order in the model experiment above. This exercise
+        # uses the host answer and holds both streams until the old ID is gone.
+        from concurrent.futures import ThreadPoolExecutor
+        from hindsight_api.engine.memory_engine import MentalModelRefreshError
+        from hindsight_api.models import RequestContext
+        from memory_guard.delivery import deliver
+        from memory_guard.reader import search
+
+        root = self.database[0].parent
+        backup = root / 'before-renumber.sqlite3'
+        old_page, _ = await self.warm(backup)
+        question = 'driver 当前版本号是多少？只答版本号。'
+        original_session = self.sources
+        cached = await RecallGate(self.ledger, original_session, [self.old]).recall(question, mixed=True)
+        self.check_value(cached, self.old)
+        key = search(self.ledger, question)['cache_key'], cached['revision']
+        cache = {key: cached}
+        pinned = await read_verified(self.ledger, self.sources, [self.old])
+        self.check_value(pinned, self.old)
+        initial = deliver(cached['context'], question).text
+        parts = stream_verified(self.ledger, cached, ['版本 ' + initial, '仍采用 ' + initial], self.sources, [self.old])
+        first = await anext(parts)
+        self.assertEqual(first, '版本 6')
+        started, release = asyncio.Event(), asyncio.Event()
+        sequence = ['first_chunk']
+        readings = []
+
+        async def held(**kwargs):
+            previous = self.candidate(self.old.fact_id, self.old.line)
+            started.set()
+            await release.wait()
+            return previous
+
+        async def ask(phase, expected):
+            for session in ('same', 'new'):
+                same = session == 'same'
+                ledger = self.ledger if same else Ledger(self.ledger.directory.parent.parent, self.scope)
+                resolver = original_session if same else HindsightSources(
+                    self.engine, RequestContext(internal=True), self.scope, self.bank)
+                self.assertEqual(resolver.request is original_session.request, same)
+                gate = RecallGate(ledger, resolver, self.manifest)
+                current = await gate.recall(question, mixed=True)
+                # Discovery of a vanished original commits a hold. Later reads
+                # may still retrieve the obsolete fact, but cannot inject it.
+                first_loss = not expected and same
+                self.assertEqual(current['status'], 'partial' if first_loss else 'ok')
+                self.assertEqual(current['source_failures'], {fixed.source: 'missing_document'} if first_loss else {})
+                self.check_value(current, expected)
+                self.assertNotEqual(current['revision'], cached['revision'])
+                lookup = search(ledger, question)['cache_key'], current['revision']
+                self.assertNotEqual(lookup, key)
+                self.assertEqual(cache.setdefault(lookup, current)['injected'], current['injected'])
+                # Check tool-style direct reads and unfiltered fixed background.
+                for query in (question, ''):
+                    fresh = await read_verified(ledger, resolver, self.manifest, query)
+                    self.check_value(fresh, expected)
+                rendered = deliver(current['context'], question, first if same else '')
+                answer, = [x async for x in stream_verified(ledger, current, [rendered.text], resolver,
+                                                            self.manifest)]
+                self.assertEqual(answer, expected.value if expected else '待核验')
+                readings.append(dict(phase=phase, session=session, answer=answer, method=rendered.method,
+                                     recallStatus=current['status'], sourceFailures=current['source_failures'],
+                                     rawTop5=current['raw_top5_ids'], injected=current['injected'],
+                                     elapsedMs=current['elapsed_ms'], revision=ledger.revision))
+
+        self.engine.reflect_async = held
+        async with asyncio.timeout(45):
+            job = asyncio.create_task(self.refresh())
+            try:
+                await started.wait()
+                sequence.append('old_refresh_waiting')
+                fixed = await self.correct_and_exit(self.old)
+                self.manifest = [self.old, fixed]
+                sequence.append('revision_committed')
+                await ask('before_merge', fixed)
+                self.assertFalse(self.pages.current(old_page)['verified'])
+                self.assertEqual(self.pages.current(old_page)['context'], fixed.line)
+                await self.engine.reprocess_document(self.bank, self.old.document_id, request_context=self.request)
+                seen = await self.sources.resolve(self.old)
+                self.assertEqual((seen['status'], seen['source']), ('verified', self.old.source))
+                self.assertNotEqual(seen['fact_id'], self.old.fact_id)
+                self.assertIsNone(await self.engine.get_memory_unit(self.bank, self.old.fact_id,
+                                                                   request_context=self.request))
+                with self.assertRaisesRegex(ValueError, 'explicit revision required'):
+                    self.ledger.record(event_id='reextracted', **seen['record'])
+                self.assertFalse(job.done() or release.is_set())
+                sequence.append('old_fact_renumbered')
+                warning, = [x async for x in parts]
+                self.assertIn('已变更', warning)
+                self.assertNotIn('6', warning)
+                for old in (cache[key], pinned):
+                    blocked, = [x async for x in stream_verified(self.ledger, old, [first], self.sources, self.manifest)]
+                    self.assertEqual(blocked, warning)
+                prompt = 'driver 现在的版本号和修订编号是什么？'
+                latest = await read_verified(self.ledger, original_session, self.manifest, prompt)
+                correction = deliver(latest['context'], prompt, first)
+                sent, = [x async for x in stream_verified(self.ledger, latest, [correction.text],
+                                                          original_session, self.manifest)]
+                self.assertEqual(sent, '7，修订编号为 errata。')
+                await ask('after_renumber', fixed)
+                sequence.append('correction_delivered')
+                release.set()
+                with self.assertRaises(MentalModelRefreshError) as rejected:
+                    await job
+                self.assertEqual(rejected.exception.reason, 'candidate_rejected')
+                sequence.append('old_refresh_rejected')
+            finally:
+                if not job.done():
+                    job.cancel()
+                    await asyncio.gather(job, return_exceptions=True)
+        stored = await self.db.fetchrow('''SELECT content, reflect_response->>'refresh_skipped' AS reason
+            FROM mental_models WHERE bank_id=$1 AND id=$2''', *self.args)
+        self.assertEqual((stored['content'], stored['reason']), (old_page.content, 'candidate_rejected'))
+        await self.engine.run_consolidation(self.bank, request_context=self.request)
+        # The original writer exited before touching the queue. A newly started
+        # thread reads only durable state. Its engine call runs on the loop
+        # owning the PostgreSQL pool and goes through the normal validator.
+        loop = asyncio.get_running_loop()
+
+        def resume_one():
+            pages = Pages(Ledger(self.home, self.scope))
+            pending = pages.pending(due_only=True)
+            if not pending:
+                return None
+            self.assertEqual([(r['page'], r['rev']) for r in pending], [(self.page, 2)])
+            self.assertFalse(pages.progress('errata')['pages_verified'])
+            result = asyncio.run_coroutine_threadsafe(self.verified_page(fixed), loop).result(20)
+            self.assertTrue(pages.progress('errata')['pages_verified'])
+            return result
+
+        self.reopen(self.home)
+        with ThreadPoolExecutor(1) as worker:
+            written = await loop.run_in_executor(worker, resume_one)
+        self.assertEqual(written.revision, 2)
+        with ThreadPoolExecutor(1) as worker:
+            self.assertIsNone(await loop.run_in_executor(worker, resume_one))
+        saved = await self.db.fetchrow('''SELECT content, reflect_response->'based_on'->'world'->0->>'id' AS ref
+            FROM mental_models WHERE bank_id=$1 AND id=$2''', *self.args)
+        self.assertEqual((saved['content'].strip(), saved['ref']), (fixed.line, fixed.fact_id))
+        await ask('after_restart', fixed)
+        sequence.append('worker_restarted_and_verified')
+        restored = root / 'replayed-after-renumber'
+        recover_project(self.ledger, backup, restored, expected=2)
+        self.reopen(restored)
+        self.assertFalse(self.pages.current(old_page)['verified'])
+        self.assertEqual((await self.sources.verify_page(self.pages, written, [fixed]))['status'], 'verified')
+        await ask('after_restore', fixed)
+        sequence.append('backup_replayed')
+        await self.engine.delete_document(fixed.document_id, self.bank, request_context=self.request)
+        await ask('after_loss', None)
+        self.assertFalse(self.pages.current(written)['verified'])
+        sequence.append('source_unavailable')
+        self.evidence.append(dict(scenario='M017', stage='renumber-before-release', providers='scripted',
+                                  answerProvider='program', modelCalls=0, order=sequence, readings=readings,
+                                  first=first, warning=warning, correction=readings[0]['answer'], amendment=sent,
+                                  oldFact=self.old.fact_id, newOldFact=seen['fact_id'], writtenFact=saved['ref'],
+                                  correctedSource=fixed.source, writerExit=73, secondWorkerIdle=True,
+                                  pageReadback=saved['content'].strip(), previousCacheBlocked=True))
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(CorrectionCycle(name) for name in loader.getTestCaseNames(CorrectionCycle)
+                              if name in vars(CorrectionCycle))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--pg-bin', required=True, type=Path)
+    options = parser.parse_args()
+    keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'COMSPEC', 'TEMP', 'TMP', 'LANG', 'LC_ALL'}
+    environment = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    environment.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei', HINDSIGHT_API_RERANKER_PROVIDER='rrf',
+                       HINDSIGHT_API_MIGRATION_CONCURRENCY='1', HINDSIGHT_API_MIGRATION_ISOLATION='false',
+                       HINDSIGHT_API_ENABLE_AUTO_CONSOLIDATION='false', HINDSIGHT_API_LLM_MAX_RETRIES='0',
+                       HINDSIGHT_API_ENABLE_TEMPORAL_RETRIEVAL='false', HINDSIGHT_API_ENABLE_GRAPH_RETRIEVAL='false',
+                       HINDSIGHT_API_CONSOLIDATION_MAX_ATTEMPTS='1',
+                       PYTHON_DOTENV_DISABLED='1', HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+    with patch.dict(os.environ, environment, clear=True), _cluster(options.pg_bin.resolve()) as database:
+        CorrectionCycle.database = database
+        os.environ.update({key: str(database[0].parent) for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA')})
+
+        def offline(event, args):
+            if event == 'socket.connect' and args[1][:2] != ('127.0.0.1', database[1]['port']):
+                if sys._getframe(1).f_code is getattr(socket.socketpair, '__code__', None):
+                    return
+                raise PermissionError('Only the isolated PostgreSQL port is allowed')
+            if event == 'socket.getaddrinfo' and args[0] not in (None, '127.0.0.1'):
+                raise PermissionError('DNS disabled for this test')
+
+        sys.addaudithook(offline)
+        logging.basicConfig(level=logging.ERROR)
+        program = unittest.main(argv=[sys.argv[0]], verbosity=2, exit=False)
+        if not program.result.wasSuccessful() or program.result.skipped:
+            sys.exit(1)
+    for record in CorrectionCycle.evidence:
+        print('# guard-evidence ' + json.dumps(record, ensure_ascii=False))
