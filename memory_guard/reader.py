@@ -1,11 +1,12 @@
 """Build bounded evidence projections. Never emit cached page text."""
 import asyncio
+import inspect
 import json
 import re
 import sqlite3
 import time
 import unicodedata
-from contextlib import closing
+from contextlib import AsyncExitStack, aclosing, closing
 from dataclasses import asdict
 
 from .ledger import Claim, encode, fingerprint
@@ -522,13 +523,18 @@ def search(ledger, query='', *, branch='', limit=5, kinds=None, timeout=False, _
                     revision=rev, cache_key=fingerprint([asdict(ledger.scope), branch, query, rev, at, known, results]))
 
 
-def _state(ledger):
+def _state(ledger, *, deadlines=None):
     # Time boundaries may change eligibility without any write.
     with ledger.connect() as db:
         now = ledger.clock()
         row = db.execute('''SELECT max(rev),max(CASE WHEN effective<=? THEN effective END),
           max(CASE WHEN json_extract(payload,'$.until')<=? THEN json_extract(payload,'$.until') END)
           FROM events''', (now, now)).fetchone()
+        if deadlines is not None:
+            future = db.execute('''SELECT min(CASE WHEN effective>? THEN effective END),
+              min(CASE WHEN json_extract(payload,'$.until')>? THEN json_extract(payload,'$.until') END)
+              FROM events''', (now, now)).fetchone()
+            deadlines.append((ledger.clock, now, min((t for t in future if t is not None), default=None)))
         stamps = [tuple(r) for r in db.execute('SELECT source FROM source_holds ORDER BY source')]
         # Two copies can share the head, last event and clock, yet differ on
         # the fact being read. Recheck the whole ordered history, including
@@ -553,9 +559,15 @@ def _state(ledger):
     if tasks.is_file():
         try:
             with closing(sqlite3.connect(tasks.as_uri() + '?mode=ro', uri=True, timeout=.2)) as db:
-                stamps.extend(db.execute('SELECT task,expires FROM task_leases WHERE expires>? ORDER BY task',
-                                         (time.time(),)).fetchall())
+                wall = time.time()
+                leases = db.execute('SELECT task,expires FROM task_leases WHERE expires>? ORDER BY task',
+                                    (wall,)).fetchall()
+                stamps.extend(leases)
+                if deadlines is not None:
+                    deadlines.append((time.time, wall, min((t for _, t in leases), default=None)))
         except sqlite3.Error:
+            if deadlines is not None:
+                raise
             stamps.append('checkpoints_unavailable')
     return int(fingerprint([asdict(ledger.scope), list(row), stamps])[:13], 16)
 
@@ -852,6 +864,76 @@ async def _chunks(chunks):
             yield chunk
 
 
+_CHANGED = '先前内容已变更，请以重新核验的记录为准。'
+_UNCHECKED = '外部依据无法重新核验，先前内容请暂缓采纳。'
+
+
+def _sync_call(callback, *args):
+    result = callback(*args)
+    if inspect.iscoroutine(result):
+        result.close()
+    if result is not None:
+        raise TypeError('host callback must run synchronously and return None')
+
+
+async def _handoff(ledger, revision, resolver, binding, generation, expected, write_now, chunk, recheck):
+    """Reserve writers only at the last step. Never retry an ambiguous write."""
+    scope, bank, engine, request = binding
+    async with AsyncExitStack() as locks:
+        try:
+            if expected is not None:
+                if generation.bank != bank:
+                    return _UNCHECKED
+                async with asyncio.timeout(resolver.timeout):
+                    await locks.enter_async_context(generation.hold(expected))
+        except Exception:
+            return _UNCHECKED
+        try:
+            # Mirror task -> privacy -> project writer order. No new stores,
+            # no waiting for busy writers, no await with SQLite reservations.
+            paths = [ledger.directory / 'tasks.sqlite3', ledger.directory.parent / 'privacy.sqlite3', ledger.path]
+            absent = []
+            for path in paths:
+                if path != ledger.path and not path.exists():
+                    absent.append(path)
+                    continue
+                db = locks.enter_context(closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0)))
+                db.execute('BEGIN IMMEDIATE')
+            if recheck is not None:
+                _sync_call(recheck)
+            deadlines = []
+            if (ledger.scope != scope or resolver.scope != scope or resolver.bank != bank
+                    or resolver.engine is not engine or resolver.request is not request
+                    or resolver.bank_generation is not generation or _state(ledger, deadlines=deadlines) != revision
+                    or any(path.exists() for path in absent)):
+                return _CHANGED
+            for clock, start, end in deadlines:
+                now = clock()
+                if not (start <= now and (end is None or now < end)):
+                    return _CHANGED
+        except Exception:
+            return '当前记录或使用范围待核验，先前内容请暂缓采纳。'
+        _sync_call(write_now, chunk)
+        return None
+
+
+async def send_verified(ledger, snapshot, chunks, resolver, specs, write_now, *, recheck=None):
+    """Write to a trusted synchronous transport. Return False after a stop notice.
+
+    The host must not enqueue a later application-level write, wait for network
+    drain here, or retry a failed send. External evidence requires a bank hold.
+    An optional synchronous recheck must raise if a host binding has changed.
+    """
+    if (not callable(write_now) or inspect.iscoroutinefunction(write_now)
+            or inspect.iscoroutinefunction(write_now.__call__)):
+        raise TypeError('a synchronous transport is required')
+    async with aclosing(_verified(ledger, snapshot, chunks, resolver, specs, write_now, recheck)) as output:
+        async for notice in output:
+            _sync_call(write_now, notice)
+            return False
+    return True
+
+
 async def stream_verified(ledger, snapshot, chunks, resolver, specs):
     """Verify after receiving each chunk, including chunks from async producers.
 
@@ -859,13 +941,27 @@ async def stream_verified(ledger, snapshot, chunks, resolver, specs):
     individual reads can detect a change to an already checked source during
     the last await. The host still owns handoff to the output transport.
     """
+    async with aclosing(_verified(ledger, snapshot, chunks, resolver, specs, None)) as output:
+        async for part in output:
+            yield part
+
+
+async def _verified(ledger, snapshot, chunks, resolver, specs, write_now, recheck=None):
     if resolver.scope != ledger.scope:
         raise ValueError('wrong project')
     scope, bank = ledger.scope, resolver.bank
     generation = getattr(resolver, 'bank_generation', None)
+    binding = (scope, bank, resolver.engine, resolver.request) if write_now is not None else None
     manifest = {s.source: s for s in specs if s.scope == scope and s.bank_id == bank}
     revision = snapshot['revision']
     keys = tuple(dict.fromkeys(snapshot.get('live_sources', ())))
+    if write_now is not None:
+        injected = snapshot.get('injected')
+        if (not isinstance(injected, (list, tuple)) or 'live_sources' not in snapshot
+                or any(not isinstance(ref, str) or (ref.startswith('hs-') and ref not in keys) for ref in injected)
+                or not set(keys).issubset(injected)):
+            yield _UNCHECKED
+            return
 
     async def version():
         async with asyncio.timeout(resolver.timeout):
@@ -873,39 +969,46 @@ async def stream_verified(ledger, snapshot, chunks, resolver, specs):
 
     async def current():
         if not keys:
-            return True
-        if len(keys) > 1 and generation is None:
-            return False
+            return True, None
+        if (len(keys) > 1 or write_now is not None) and generation is None:
+            return False, None
         try:
+            after = None
             if generation is not None:
                 before = await version()
                 if type(before) is not int or before < 0:
-                    return False
+                    return False, None
             for key in keys:
                 if (resolver.scope != scope or resolver.bank != bank or key not in manifest
                         or ledger.excluded_source(key) or (await resolver.resolve(manifest[key]))['status'] != 'verified'):
-                    return False
+                    return False, None
             if generation is not None:
                 after = await version()
                 if type(after) is not int or after != before:
-                    return False
-            return resolver.scope == scope and resolver.bank == bank
+                    return False, None
+            return (resolver.scope == scope and resolver.bank == bank), after
         except Exception:
-            return False
+            return False, None
 
     source = _chunks(chunks)
     try:
         async for chunk in source:
             if _state(ledger) != revision or ledger.scope != scope:
-                yield '先前内容已变更，请以重新核验的记录为准。'
+                yield _CHANGED
                 return
-            valid = await current()
+            valid, checked = await current()
             if _state(ledger) != revision or ledger.scope != scope:
-                yield '先前内容已变更，请以重新核验的记录为准。'
+                yield _CHANGED
                 return
             if not valid:
-                yield '外部依据无法重新核验，先前内容请暂缓采纳。'
+                yield _UNCHECKED
                 return
-            yield chunk
+            if write_now is None:
+                yield chunk
+            else:
+                notice = await _handoff(ledger, revision, resolver, binding, generation, checked, write_now, chunk, recheck)
+                if notice:
+                    yield notice
+                    return
     finally:
         await source.aclose()

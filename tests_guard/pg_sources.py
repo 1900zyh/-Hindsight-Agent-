@@ -5,6 +5,7 @@ Only the temporary cluster is accessible. The engine pool is read-only.
 """
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 import json
 import os
@@ -41,43 +42,93 @@ CREATE TABLE entities (id uuid PRIMARY KEY, canonical_name text);
 
 class SourceRoundtrip(unittest.IsolatedAsyncioTestCase):
     database = None
+    evidence = []
 
-    async def check_stream_generation(self, fixture, backend, resolver, ledger, spec):
-        """Simulate a writer committing after the last external read but before emission."""
-        from memory_guard.reader import read_verified, stream_verified
+    async def check_stream_generation(self, fixture, resolver, spec):
+        """Commit between source checks, then between the last check and dispatch."""
+        import asyncpg
+        from memory_guard.bank_generation import bind_generation, install_test_generation
+        from memory_guard.ledger import Ledger
+        from memory_guard.reader import read_verified, send_verified, stream_verified
 
-        await fixture.execute('CREATE TABLE test_generation(bank text PRIMARY KEY, revision bigint)')
-        await fixture.execute('INSERT INTO test_generation VALUES ($1, 0)', resolver.bank)
-        snapshot = await read_verified(ledger, resolver, [spec], 'synthetic 当前版本号是多少？')
-        self.assertEqual(snapshot['live_sources'], [spec.source])
-        observed = []
+        data, settings = self.database
+        other = replace(spec, document_id='second', fact_id=str(uuid4()))
+        await fixture.execute('''INSERT INTO documents(bank_id,id,original_text,retain_params)
+            SELECT bank_id,$3,original_text,retain_params FROM documents WHERE bank_id=$1 AND id=$2''',
+                              resolver.bank, spec.document_id, other.document_id)
+        await fixture.execute('''INSERT INTO memory_units(bank_id,id,updated_at,text,document_id)
+            VALUES($1,$2,'2025-01-01',$3,$4)''', resolver.bank, other.fact_id, other.line, other.document_id)
+        # Keep both originals in a separate ledger so the page test still has only its own evidence.
+        ledger = Ledger(self.enterContext(tempfile.TemporaryDirectory()), spec.scope, create=True)
+        specs = [spec, other]
+        for item in specs:
+            result = await resolver.resolve(item)
+            self.assertEqual(result['status'], 'verified')
+            ledger.record(event_id=item.document_id, **result['record'])
+        snapshot = await read_verified(ledger, resolver, specs, 'synthetic 当前版本号是多少？')
+        self.assertCountEqual(snapshot['live_sources'], [spec.source, other.source])
+        installation = await install_test_generation(fixture, data)
+        pool = await asyncpg.create_pool(**settings, min_size=1, max_size=2)
+        self.addAsyncCleanup(pool.close)
+        generation = await bind_generation(pool, installation, resolver.bank)
+        observed, handoffs = [], []
 
-        async def generation():
+        async def update(text):
+            await fixture.execute('UPDATE documents SET original_text=$1 WHERE bank_id=$2 AND id=$3',
+                                  text, resolver.bank, other.document_id)
+
+        async def during_check():
             if len(observed) == 3:
-                async with fixture.transaction():
-                    await fixture.execute("UPDATE documents SET original_text='' WHERE bank_id=$1", resolver.bank)
-                    await fixture.execute('UPDATE test_generation SET revision=revision+1 WHERE bank=$1', resolver.bank)
-            async with backend.acquire() as conn:
-                value = await conn.fetchval('SELECT revision FROM test_generation WHERE bank=$1', resolver.bank)
+                await update('')
+            value = await generation()
             observed.append(value)
             return value
+
+        class BeforeLock:
+            bank = generation.bank
+
+            async def __call__(self):
+                return await generation()
+
+            @asynccontextmanager
+            async def hold(self, expected):
+                handoffs.append(expected)
+                if len(handoffs) == 2:
+                    await update('')
+                async with generation.hold(expected):
+                    yield
 
         async def answer():
             yield '版本'
             yield '7'
             self.fail('stream continued past loss of evidence')
 
-        resolver.bank_generation = generation
         try:
-            sent = [part async for part in stream_verified(ledger, snapshot, answer(), resolver, [spec])]
+            resolver.bank_generation = generation
+            delivered = []
+            self.assertTrue(await send_verified(ledger, snapshot, ['版本', '7'], resolver, specs, delivered.append))
+            self.assertEqual(delivered, ['版本', '7'])
+            resolver.bank_generation = during_check
+            sent = [part async for part in stream_verified(ledger, snapshot, answer(), resolver, specs)]
             self.assertEqual(observed, [0, 0, 0, 1])
             self.assertEqual(sent[0], '版本')
             self.assertEqual(len(sent), 2)
             self.assertIn('无法重新核验', sent[1])
             self.assertNotIn('7', sent[1])
+            await update(other.line)
+            resolver.bank_generation = BeforeLock()
+            blocked = []
+            self.assertFalse(await send_verified(ledger, snapshot, answer(), resolver, specs, blocked.append))
+            self.assertEqual(handoffs, [2, 2])
+            self.assertEqual(await generation(), 3)
+            self.assertEqual(blocked, sent)
+            self.evidence.append(dict(scenario='M084', liveSources=len(snapshot['live_sources']),
+                                      normalDispatch=True, checked=observed, holds=handoffs,
+                                      changedBeforeLockBlocked=True))
         finally:
             resolver.bank_generation = None
-            await fixture.execute('UPDATE documents SET original_text=$1 WHERE bank_id=$2', spec.line, resolver.bank)
+            await fixture.execute('DELETE FROM memory_units WHERE bank_id=$1 AND id=$2', resolver.bank, other.fact_id)
+            await fixture.execute('DELETE FROM documents WHERE bank_id=$1 AND id=$2', resolver.bank, other.document_id)
 
     async def test_M081_M082_sources_and_renumbering(self):
         if self.database is None:
@@ -142,7 +193,7 @@ class SourceRoundtrip(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((await verify())['context'], spec.line)
         self.assertTrue(pages.current(written)['verified'])
-        await self.check_stream_generation(fixture, backend, resolver, ledger, spec)
+        await self.check_stream_generation(fixture, resolver, spec)
         await fixture.execute('''INSERT INTO invalidated_memory_units
             SELECT *,now(),'synthetic retraction' FROM memory_units WHERE id=$1''', fact)
         await fixture.execute('DELETE FROM memory_units WHERE id=$1', fact)
@@ -186,4 +237,8 @@ if __name__ == '__main__':
                 raise PermissionError('DNS disabled for this test')
 
         sys.addaudithook(offline)
-        unittest.main(argv=[sys.argv[0]], verbosity=2)
+        program = unittest.main(argv=[sys.argv[0]], verbosity=2, exit=False)
+        if not program.result.wasSuccessful() or program.result.skipped:
+            sys.exit(1)
+    for record in SourceRoundtrip.evidence:
+        print('# guard-evidence ' + json.dumps(record))

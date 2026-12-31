@@ -88,6 +88,41 @@ class ReadinessTests(unittest.TestCase):
             self.assertTrue(result['ratios'][kind]['point_met'])
             self.assertFalse(result['ratios'][kind]['lower_met'])
 
+    def test_checkpoint_hits_cannot_hide_ranked_search_misses(self):
+        rows = [dict(id=c['id'], answer=c['expected'], status='answered' if c['expected'] else 'unknown',
+                     retrieved=(['other'] * 5 if i < 4 else []) + c['evidence'], injected=c['evidence'], latency_ms=10)
+                for i, c in enumerate(self.key['cases'])]
+        self.run = dict(score(self.key, rows), iid=True, replay=False)
+        self.blind_review = replace(self.blind_review, score_digest=fingerprint(self.run))
+        result = self.assess()
+        self.assertTrue(result['sampling']['reviewed'])
+        self.assertTrue(result['pilot']['ready'])
+        self.assertTrue(result['ratios']['top5']['lower_met'])
+        self.assertEqual(result['ratios']['top5']['rate'], 204 / 208)
+        search = result['ratios']['search_top5']
+        self.assertEqual(search, dict(ratio(145, 149), target=.95, point_met=True, lower_met=False))
+        self.assertEqual(result['rollout'], dict(ready=False, reasons=['search_top5_lower_bound']))
+
+    def test_search_denominator_uses_frozen_kinds_even_when_results_are_absent(self):
+        key, _ = holdout(5, 2)
+        key['cases'][1]['kind'] = 'history'
+        key['cases'][2]['kind'] = 'fact'
+        self.key = freeze(key['cases'])
+        rows = [dict(id=c['id'], answer=c['expected'], status='answered' if c['expected'] else 'unknown',
+                     retrieved=c['evidence'], injected=c['evidence'], latency_ms=10) for c in self.key['cases']]
+        rows[0].update(status='timeout', answer=None, retrieved=[], injected=[])
+        rows[3].update(status='refused', answer=None, retrieved=[], injected=[])
+        del rows[4]
+        self.run = dict(score(self.key, rows), iid=True, replay=False)
+        result = self.assess()
+        self.assertEqual(result['ratios']['search_top5']['rate'], 2 / 5)
+        self.assertEqual(result['ratios']['top5']['rate'], 4 / 7)
+        self.key, self.run = holdout(0, 59)
+        result = self.assess()
+        self.assertEqual(result['ratios']['search_top5'],
+                         dict(ratio(0, 0), target=.95, point_met=False, lower_met=False))
+        self.assertIn('search_top5_lower_bound', result['rollout']['reasons'])
+
     def test_authorization_and_missing_receipts(self):
         for flag in (None, False, 1, 'true'):
             self.assertFalse(self.assess(flag)['pilot']['ready'])

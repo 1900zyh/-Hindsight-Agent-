@@ -8,6 +8,7 @@ may consume the provisional snapshot, after a matching revision check.
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
 from time import monotonic
 
@@ -18,7 +19,7 @@ from .ledger import Scope, encode, fingerprint
 from .delivery import deliver
 from .experience import read_experience
 from .hindsight import SourceSpec
-from .reader import _short, _state, read_verified, stream_verified
+from .reader import _short, _state, _sync_call, read_verified, send_verified, stream_verified
 from .retrieval import RecallGate
 from .task_resume import read_task
 from .verified_history import _DecisionRanks, recall_decision
@@ -221,6 +222,63 @@ class VerifiedHostReader:
                 or self._sources.request is not self._request):
             raise PermissionError('host scope changed')
 
+    def _check_pending(self, pending):
+        if 'task' in pending:
+            question, stamp = pending['task']
+            current = self._calendar_or_task(question)
+            if current is None or current.get('task_binding') != stamp:
+                raise RuntimeError('task environment changed before delivery')
+        if 'diagnosis' in pending:
+            question, stamp = pending['diagnosis']
+            current = read_experience(self._ledger, self._branch, self._experience_lookup, question)
+            if current is None or current['binding'] != stamp:
+                raise RuntimeError('diagnostic environment changed before delivery')
+        if 'correction' in pending:
+            question, stamp = pending['correction']
+            current = self._correction(question)
+            if current is None or current['correction_binding'] != stamp:
+                raise RuntimeError('correction receipt changed before delivery')
+
+    async def send_answer(self, client, project, query, write_now, branch='', *, compact_version=False):
+        """Answer a bound, read-only memory question directly at the host.
+
+        Re-read after generation or tool use. A draft or earlier answer is
+        never an authority. No model output or prior gateway snapshot is an
+        input to this operation. Do not fall back to the draft on failure.
+        """
+        if self._busy or self._pending is not None:
+            raise RuntimeError('unfinished channel operation')
+        if not isinstance(query, str) or not query.strip() or type(compact_version) is not bool:
+            raise ValueError('expected a memory question')
+        try:
+            result = await self.request(client, project, 'context', query, branch)
+        except (sqlite3.Error, TimeoutError) as error:
+            # Only the read failed. Never retry (or mask) a transport error.
+            self._check(client, project, branch)
+            reason = '超时' if isinstance(error, TimeoutError) else '失败'
+            _sync_call(write_now, f'本端项目记忆查询{reason}，当前状态待核验。请勿沿用旧结论。')
+            return False
+        self._busy = True
+        pending, self._pending = self._pending, None
+        try:
+            def recheck():
+                self._check_pending(pending)
+                if 'decision' in pending:
+                    self._check_decision(pending['decision'])
+                self._check(client, project, branch)
+
+            text = result['answer']
+            if compact_version and result['method'] == 'record' and 'decision' not in pending:
+                compact = deliver(result['context'], query, compact_version=True)
+                if compact.method == 'record':
+                    text = compact.text
+            if not text or result['method'] in ('model', 'context'):
+                text = '缺少可直接核验的答案，当前结论待核验。'
+            return await send_verified(self._ledger, pending, [text], self._sources, self._specs,
+                                       write_now, recheck=recheck)
+        finally:
+            self._busy = False
+
     async def request(self, client, project, operation, query='', branch=''):
         """Consume each snapshot once. Overlapping requests require distinct channels."""
         if self._busy:
@@ -232,21 +290,7 @@ class VerifiedHostReader:
             if operation == 'revision':
                 if pending is None or query:
                     raise PermissionError('missing matching context')
-                if 'task' in pending:
-                    question, stamp = pending['task']
-                    current = self._calendar_or_task(question)
-                    if current is None or current.get('task_binding') != stamp:
-                        raise RuntimeError('task environment changed before delivery')
-                if 'diagnosis' in pending:
-                    question, stamp = pending['diagnosis']
-                    current = read_experience(self._ledger, branch, self._experience_lookup, question)
-                    if current is None or current['binding'] != stamp:
-                        raise RuntimeError('diagnostic environment changed before delivery')
-                if 'correction' in pending:
-                    question, stamp = pending['correction']
-                    current = self._correction(question)
-                    if current is None or current['correction_binding'] != stamp:
-                        raise RuntimeError('correction receipt changed before delivery')
+                self._check_pending(pending)
                 await self._confirm(pending)
                 return dict(revision=pending['revision'], context='')
             if pending is not None or operation != 'context' or not isinstance(query, str) or len(query) > 4000:
@@ -278,7 +322,8 @@ class VerifiedHostReader:
             self._check(client, project, branch)
             if _state(self._ledger) != snapshot['revision']:
                 raise RuntimeError('stale host read')
-            self._pending = dict(revision=snapshot['revision'], live_sources=tuple(snapshot.get('live_sources', ())))
+            self._pending = dict(revision=snapshot['revision'], injected=tuple(snapshot.get('injected', ())),
+                                 live_sources=tuple(snapshot.get('live_sources', ())))
             if 'decision' in snapshot:
                 self._pending['decision'] = snapshot['decision']
             if 'binding' in snapshot:

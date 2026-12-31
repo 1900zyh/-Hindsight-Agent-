@@ -1,6 +1,8 @@
 """Synthetic delivery races at the stream's actual emission boundary."""
 import asyncio
+from contextlib import asynccontextmanager, closing
 import json
+import sqlite3
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -9,7 +11,7 @@ from uuid import uuid4
 
 from memory_guard.hindsight import HindsightSources, SourceSpec
 from memory_guard.ledger import Claim, Ledger, Scope
-from memory_guard.reader import _state, read_verified, stream_verified
+from memory_guard.reader import _state, read_verified, send_verified, stream_verified
 
 
 class StreamDelivery(unittest.IsolatedAsyncioTestCase):
@@ -46,6 +48,132 @@ class StreamDelivery(unittest.IsolatedAsyncioTestCase):
 
     def stream(self, snapshot, chunks):
         return stream_verified(self.ledger, snapshot, chunks, self.sources, self.specs)
+
+    async def send(self, snapshot, write, chunks=('6',)):
+        return await send_verified(self.ledger, snapshot, chunks, self.sources, self.specs, write)
+
+    def bind_writer(self, before=None):
+        class Generation:
+            bank = self.sources.bank
+            held = False
+
+            async def __call__(self):
+                return 0
+
+            @asynccontextmanager
+            async def hold(self, expected):
+                if before:
+                    await before()
+                self.held = True
+                try:
+                    yield
+                finally:
+                    self.held = False
+
+        self.sources.bank_generation = Generation()
+        return self.sources.bank_generation
+
+    async def test_M084_write_is_inside_both_reservations(self):
+        self.fact()
+        self.fact('renderer', '8')
+        generation = self.bind_writer()
+        sent = []
+
+        def write(part):
+            self.assertTrue(generation.held)
+            with closing(sqlite3.connect(self.ledger.path, timeout=0)) as db:
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    db.execute('BEGIN IMMEDIATE')
+            sent.append(part)
+
+        self.assertTrue(await self.send(await self.snapshot(), write, ('版本', '6')))
+        self.assertEqual(sent, ['版本', '6'])
+        self.assertFalse(generation.held)
+        with self.ledger.connect(write=True):
+            pass
+
+    async def test_M017_M084_late_correction_closes_producer_and_writes_only_notice(self):
+        fact = self.fact()
+        sent, closed = [], []
+
+        async def correct():
+            self.ledger.record(fact.claim, event_id='late', source='correction', kind='user',
+                               action='correct', value='7', expected=1)
+
+        async def chunks():
+            try:
+                yield '6'
+                self.fail('must stop at the first invalid chunk')
+            finally:
+                closed.append(True)
+
+        guard = self.bind_writer(correct)
+        self.assertFalse(await self.send(await self.snapshot(), sent.append, chunks()))
+        self.assertFalse(guard.held)
+        self.assertEqual(closed, [True])
+        notice, = sent
+        self.assertIn('已变更', notice)
+        self.assertNotIn('6', notice)
+
+    async def test_M084_missing_manifest_or_wrong_bank_never_dispatches(self):
+        self.fact()
+        view = await self.snapshot()
+        missing = dict(view)
+        del missing['live_sources']
+        for snapshot in (view, missing, dict(view, injected=[]), dict(view, live_sources=[]), view):
+            sent = []
+            self.assertFalse(await self.send(snapshot, sent.append))
+            self.assertIn('无法重新核验', sent[0])
+            guard = self.bind_writer()
+            if 'live_sources' in snapshot and not snapshot['live_sources']:
+                guard.bank = 'other'
+
+    async def test_M084_timeout_before_handoff_is_not_a_send(self):
+        self.fact()
+
+        async def stalled():
+            await asyncio.Future()
+
+        self.bind_writer(stalled)
+        self.sources.timeout = .1
+        sent = []
+        async with asyncio.timeout(2):
+            self.assertFalse(await self.send(await self.snapshot(), sent.append))
+        self.assertIn('无法重新核验', sent[0])
+
+    async def test_M084_no_retry_on_transport_error_or_async_write(self):
+        self.fact()
+        guard = self.bind_writer()
+        sent = []
+
+        def fail(part):
+            sent.append(part)
+            raise OSError('lost acknowledgement')
+
+        with self.assertRaisesRegex(OSError, 'acknowledgement'):
+            await self.send(await self.snapshot(), fail, ('6', '7'))
+        self.assertFalse(guard.held)
+        self.assertEqual(sent, ['6'])
+        with self.assertRaises(TypeError):
+            await self.send(await self.snapshot(), asyncio.sleep)
+
+    async def test_M084_expiry_during_locked_scan_blocks_local_output(self):
+        self.ledger.record(Claim('driver', 'version'), event_id='local', source='local',
+                           kind='user', value='6', until=101)
+        snapshot = await self.snapshot()
+        sent = []
+        self.assertTrue(await self.send(snapshot, sent.append))
+        self.assertEqual(sent, ['6'])
+
+        def advance(ledger, **kwargs):
+            result = _state(ledger, **kwargs)
+            if 'deadlines' in kwargs:
+                self.now = 101
+            return result
+
+        with patch('memory_guard.reader._state', side_effect=advance):
+            self.assertFalse(await self.send(snapshot, sent.append))
+        self.assertIn('已变更', sent[-1])
 
     async def pending(self, output):
         job = asyncio.create_task(anext(output))

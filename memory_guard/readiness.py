@@ -293,6 +293,15 @@ def _check_model_receipts(run, manifest):
             raise ValueError('inconsistent safety coverage')
 
 
+def _target_ratio(name, hits, total, target, reasons):
+    metric = ratio(hits, total)
+    metric.update(target=target, point_met=bool(total and metric['rate'] >= target),
+                  lower_met=bool(total and metric['lower95'] >= target))
+    if not metric['lower_met']:
+        reasons.append(name + '_lower_bound')
+    return metric
+
+
 def _blind(run, manifest, reasons):
     if not _original_blind(run):
         reasons.append('blind_run_required')
@@ -328,6 +337,7 @@ def _blind(run, manifest, reasons):
     values = {}
     if manifest:
         groups = {'current': [], 'task': [], 'unknown': []}
+        search = []
         probes = []
         failures = dict(not_retrieved=0, not_injected=0, stale_adopted=0, other=0)
         planned = 0
@@ -355,6 +365,8 @@ def _blind(run, manifest, reasons):
                 failures[stage] += 1
             if kind in groups:
                 groups[kind].append(observed)
+            if kind in ('current', 'history', 'fact'):
+                search.append(observed)
             if expected['boundary']:
                 planned += 1
                 if observed['status'] != 'missing':
@@ -370,15 +382,16 @@ def _blind(run, manifest, reasons):
         values['boundary_completed'] = ratio(completed, planned)
         if completed < planned:
             reasons.append('boundary_incomplete')
+        # Retain the original all-answerable top5 below. Task handoffs can
+        # supply checkpoint references without any ranked search. Use the
+        # frozen question kind so failed searches stay in the denominator.
+        values['search_top5'] = _target_ratio('search_top5', sum(c['top5'] for c in search), len(search),
+                                              _TARGETS['top5'], reasons)
         for name in ('current', 'task'):
             group = groups[name]
-            metric = ratio(sum(c['correct'] and c['injected'] for c in group), len(group))
-            target = _TARGETS[name]
-            metric.update(target=target, point_met=bool(group and metric['rate'] >= target),
-                          lower_met=bool(group and metric['lower95'] >= target))
-            if not metric['lower_met']:
-                reasons.append(name + '_grounded_lower_bound')
-            values[name + '_grounded'] = metric
+            grounded = sum(c['correct'] and c['injected'] for c in group)
+            values[name + '_grounded'] = _target_ratio(name + '_grounded', grounded, len(group),
+                                                       _TARGETS[name], reasons)
     for name in (*_TARGETS, 'injected', 'grounded', 'accuracy', 'answerable_coverage', 'coverage', 'unknown', 'boundary',
                  'timeout', 'empty', 'missing', 'error', 'refused'):
         pair = _pair(run['metrics'][name])
@@ -390,14 +403,10 @@ def _blind(run, manifest, reasons):
                                   for c in cases))):
             raise ValueError('inconsistent counts')
         # Recompute the bounds. A point estimate or perfect regression score is insufficient.
-        result = ratio(*pair)
         if name in _TARGETS:
-            target = _TARGETS[name]
-            result.update(target=target, point_met=bool(pair[1] and result['rate'] >= target),
-                          lower_met=bool(pair[1] and result['lower95'] >= target))
-            if not result['lower_met']:
-                reasons.append(name + '_lower_bound')
-        values[name] = result
+            values[name] = _target_ratio(name, *pair, _TARGETS[name], reasons)
+        else:
+            values[name] = ratio(*pair)
     if not values['boundary']['denominator'] or not values['unknown']['denominator'] or values['missing']['numerator']:
         reasons.append('blind_coverage_incomplete')
     return values

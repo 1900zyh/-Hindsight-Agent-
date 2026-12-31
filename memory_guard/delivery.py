@@ -456,7 +456,7 @@ def _release_summary(query, facts, environments):
     return '。'.join(parts) + '。'
 
 
-def _fact_answer(query, facts):
+def _fact_answer(query, facts, *, compact_version=False):
     if environments := _environment_summary(query):
         return _release_summary(query, facts, environments)
     if _deployment_query(query) and not all('口径' in row and '查询时刻' in row for row in facts):
@@ -642,6 +642,9 @@ def _fact_answer(query, facts):
             if row.get('转述会话'):
                 text += '转述会话为 ' + '、'.join(row['转述会话']) + '。'
             return text
+        if (compact_version and _attribute(row) in VERSION_FIELDS and re.search(r'版本|\bversion\b', query, re.I)
+                and not re.search(r'修订|依据|来源|凭据|证据|理由|为何|为什么|\b(?:revision|source|evidence|why)\b', query, re.I)):
+            return value
         if _short(query) and _attribute(row) in VERSION_FIELDS | BUILD_FIELDS | {'code'} and (
                 re.search('构建号|版本|build|version', query, re.I) and not re.search('修订|依据|来源', query)):
             return value
@@ -792,7 +795,7 @@ def _diagnosis(leads):
     return direction + '请核对故障现象、组件版本和运行环境。当前适用性待核验，不能据此执行。'
 
 
-def deliver(context, query, draft=''):
+def deliver(context, query, draft='', *, compact_version=False):
     """Use only a fresh, host-produced context. Never accept a client's checks or answer key."""
     records = list(_records(context))
     if any('排障参考' in row for row in records):
@@ -872,7 +875,7 @@ def deliver(context, query, draft=''):
     if facts:
         if _short(query) and all(f['状态'] == '待核验' for f in facts):
             return Delivery('待核验', 'missing')
-        text = _fact_answer(query, facts)
+        text = _fact_answer(query, facts, compact_version=compact_version)
         if text:
             return Delivery(text, 'record')
     if _requested_field(query) in ('authorization_source', 'authorization_status', 'authorizer'):
