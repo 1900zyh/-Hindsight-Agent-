@@ -31,10 +31,35 @@ def _text(value):
     return unicodedata.normalize('NFKC', value).strip().rstrip('。').strip()
 
 
-def freeze_field():
-    examples = cases()
-    manifest = freeze([{k: item[k] for k in ('id', 'project', 'source', 'semantic', 'kind', 'expected', 'evidence')}
-                       for item in examples], split='diagnostic', version='direct-bridge-1')
+def _key(value):
+    return ''.join(_text(value).casefold().split())
+
+
+def freeze_field(examples=None, *, exclude=()):
+    """Snapshot an in-memory synthetic suite. Optional exclusions are prior manifests."""
+    if examples is None:
+        examples = cases()
+    if not isinstance(examples, list) or any(not isinstance(item, dict) for item in examples):
+        raise ValueError('expected a list of synthetic cases')
+    # Do not retain aliases to the caller's questions, answer key or setup events.
+    examples = json.loads(encode(examples))
+    fields = ('id', 'project', 'source', 'semantic', 'kind', 'expected', 'evidence')
+    for item in examples:
+        if (not all(k in item for k in fields) or not isinstance(item.get('query'), str)
+                or not item['query'].strip() or not isinstance(item.get('forbidden'), list)
+                or any(not isinstance(v, str) or not _text(v) for v in item['forbidden'])):
+            raise ValueError('invalid synthetic question or key')
+    exclude = tuple(exclude)
+    manifest = freeze([{k: item[k] for k in fields} for item in examples], split='diagnostic',
+                      version='direct-bridge-1', exclude=exclude)
+    # A repeated source alone would weaken the one-question-per-project check.
+    for field in ('id', 'project', 'source', 'semantic'):
+        seen = {_key(row[field]) for previous in exclude for row in previous['cases']}
+        for row in manifest['cases']:
+            key = _key(row[field])
+            if not key or key in seen:
+                raise ValueError('invalid or overlapping ' + field)
+            seen.add(key)
     policy = ('Single field exact match after NFKC, trim and final Chinese period. Unknown requires 待核验. '
               'Context-only fallbacks and forbidden values never earn credit. Task evidence is collected '
               'from the actual projected checkpoint. No additional generation or model scoring.')
@@ -54,17 +79,34 @@ def _projected(reply):
     return list(dict.fromkeys([*checkpoints, *ids])), checkpoints
 
 
+def _setup(home, scope, writes):
+    if not isinstance(writes, list) or any(not isinstance(event, dict) for event in writes):
+        raise ValueError('invalid setup')
+    # Ingest creates its own ledger. A first checkpoint or an empty fixture needs
+    # a fresh ledger in this trial's temporary directory before the read begins.
+    if not writes or writes[0].get('mode') == 'checkpoint':
+        if dispatch('init', home, scope)['revision'] != 0:
+            raise ValueError('unexpected initial revision')
+    for event in writes:
+        payload = dict(event)
+        mode = payload.pop('mode')
+        if mode not in ('ingest', 'checkpoint') or set(payload) & scope.keys():
+            raise ValueError('invalid setup')
+        receipt = dispatch(mode, home, dict(scope, **payload))
+        if 'revision' not in receipt or receipt.get('status') in ('conflict', 'track'):
+            raise ValueError('invalid setup receipt')
+
+
 def _trial(scope, writes, query):
     with TemporaryDirectory(prefix='guard-field-') as directory:
         home = Path(directory).resolve()
-        for event in writes:
-            payload = dict(event)
-            mode = payload.pop('mode')
-            if mode not in ('ingest', 'checkpoint') or set(payload) & scope.keys():
-                raise ValueError('invalid setup')
-            receipt = dispatch(mode, home, dict(scope, **payload))
-            if 'revision' not in receipt:
-                raise ValueError('invalid setup receipt')
+        try:
+            _setup(home, scope, writes)
+        except Exception:
+            # A bad fixture is a failed question. No bridge was run and no
+            # exception text, write payload or partially created data is returned.
+            return dict(status='error', stage='setup', error='setup_error', elapsed_ms=0.0,
+                        answer='', retrieved=[], injected=[])
         started = perf_counter()
         try:
             result = dispatch('bridge', home, dict(scope, query=query))
@@ -110,11 +152,14 @@ def evaluate(frozen, results):
     return data
 
 
-def run(output, *, replay=False):
+def run(output, *, replay=False, examples=None, exclude=()):
+    """Run once against synthetic objects. Mark repeated observations with replay=True."""
+    if type(replay) is not bool:
+        raise ValueError('expected a replay flag')
     names = [output.with_suffix(name) for name in ('.inputs.json', '.jsonl', '.scores.json')]
     if any(p.exists() for p in names):
         raise FileExistsError('preserve prior receipts')
-    frozen = freeze_field()
+    frozen = freeze_field(examples, exclude=exclude)
     frozen['replay'] = replay
     digest = fingerprint(frozen)
     with names[0].open('x', encoding='utf-8') as fh:
@@ -122,7 +167,7 @@ def run(output, *, replay=False):
     receipts = []
     with names[1].open('x', encoding='utf-8') as fh:
         for q in frozen['examples']:
-            result = _trial(dict(client=q['client'], project=q['project']), q['setup'], q['query'])
+            result = _trial(dict(client=q.get('client'), project=q['project']), q.get('setup'), q['query'])
             receipts.append(dict(result, id=q['id'], digest=digest))
             fh.write(encode(receipts[-1]) + '\n')
             fh.flush()

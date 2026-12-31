@@ -46,11 +46,35 @@ _RELEASE_WORDS = re.compile(
     r'\b(?:what|is|the|current|latest|version|build|only|return|output|production|deployed|running)\b|'
     r'[，,。？?！!：:\s]', re.I)
 
-_ATTEMPT = re.compile(r'第\s*([0-9一二三四五六七八九十百零两]+)\s*(?:轮|次)|'
-                      r'(?:重试轮次|轮次|尝试号|attempt)\s*[:=#]?\s*([0-9]+)', re.I)
-_BUILD = re.compile(r'(?<![a-z0-9_.-])(?:[a-z][a-z0-9_.-]*[0-9][a-z0-9_.-]*|[0-9]+(?:\.[0-9]+)+)'
-                   r'(?![a-z0-9_.-])', re.I)
+_ORDINAL = r'([0-9一二三四五六七八九十百零两]+)'
+_ATTEMPT = re.compile(r'第\s*' + _ORDINAL + r'\s*(?:轮|次|回|遍)|'
+                      r'(?:重试轮次|重试|轮次|尝试号|尝试|attempt)\s*[:=#]?\s*' + _ORDINAL, re.I)
+_BUILD = re.compile(r'(?<![a-z0-9_.-])(?=[a-z0-9_.-]*[0-9])[a-z0-9][a-z0-9_.-]*(?![a-z0-9_.-])', re.I)
 _BUILD_LABEL = re.compile(r'(?:构建(?:号|编号)?|build|版本号?)\s*[:=#]?\s*([a-z0-9][a-z0-9_.-]*)', re.I)
+_VERDICT = re.compile(r'(?:只|仅)(?:答|写|填|给出|返回|输出)(?:验收|测试)?(?:结果|结论)[。！!？?\s]*$')
+_MISSING_FORMAT = re.compile(r'[，,。；;\s]*(?:若|如|如果)?(?:缺少(?:充分)?(?:依据|证据)|(?:依据|证据|资料)不足)'
+                             r'时?[，,\s]*(?:只|仅)(?:填|答|输出|写|返回|给出)[“「"\s]*待核验[”」"。！!\s]*$')
+TEST_RECEIPT_MISSING = '缺少相符的测试回执，请核对组件、环境、构建和重试轮次，勿凭旧记录执行。'
+DEPLOYMENT_MISSING = '缺少相符的运行回执，请核对组件、环境、构建和部署轮次，部署状态待核验。'
+
+
+def _deployment_query(query):
+    return bool(_runtime_version(query) or re.search(r'部署|上线|投产|运行回执|在跑', query))
+
+
+def _deployment_field(query):
+    if not _deployment_query(query):
+        return False
+    request = _MISSING_FORMAT.sub('', query)
+    return bool(re.search(r'(?:只|仅)(?:填|答|输出|写|返回|给出)[^。，,？！?!]{0,18}?(?:结果|结论|状态)[。！!？?\s]*$', request)
+                and not re.search('测试结果|验收|来源|证据|理由|原因|权限|依据|下一步|修订', request))
+
+
+def _deployment_only(query):
+    """A deployment outcome cannot be sourced from a plan or a build artifact."""
+    return (_deployment_query(query) and not _test_only(query)
+            and not re.search('代码|验收|测试结果|测试和|发布结果|部署(?:路径|目录|手册|命令|备注|任务|计划)', query)
+            and bool(_runtime_version(query) or re.search('部署|上线|投产|运行回执', query)))
 
 
 def _attempt_number(number):
@@ -64,14 +88,31 @@ def _attempt_number(number):
     return number
 
 
-def _matches_receipt(query, subject, build, attempt):
-    """Explicit test qualifiers are filters. A close match is not a receipt."""
+def _test_only(query):
+    # A test for a named environment is not a request to prove deployment.
+    return _asks_test(query) and not re.search('在跑|部署|运行|上线|投产|代码|下一步', query)
+
+
+def _verdict_only(query):
+    return bool(_VERDICT.search(_MISSING_FORMAT.sub('', query)) and _test_only(query))
+
+
+def _matches_receipt(query, subject, build, attempt, environment='', *, deployment=False):
+    """Explicit qualifiers on a test or deployment must agree with one receipt."""
+    if wanted := _environment(query):
+        if deployment or environment or _test_only(query):
+            if len(wanted) != 1 or wanted != _environment(environment):
+                return False
     text = unicodedata.normalize('NFKC', query).casefold()
-    text = text.replace(unicodedata.normalize('NFKC', subject).casefold(), ' ')
+    subject = unicodedata.normalize('NFKC', subject).casefold()
+    text = re.sub(r'(?<![a-z0-9])' + re.escape(subject) + r'(?![a-z0-9])', ' ', text)
+    text = re.sub(r'首(?:次|轮|回|遍)', '第1次', text)
     attempts = {_attempt_number(a or b) for a, b in _ATTEMPT.findall(text)}
-    builds = set(_BUILD_LABEL.findall(text)) | set(_BUILD.findall(_ATTEMPT.sub(' ', text)))
-    return (not builds or builds == {build.casefold()}) and (
-        not attempts or attempts == {_attempt_number(attempt)})
+    rest = _ATTEMPT.sub(' ', text)
+    builds = {value.rstrip('.') for value in _BUILD_LABEL.findall(rest)}
+    builds.update(value.rstrip('.') for value in _BUILD.findall(_BUILD_LABEL.sub(' ', rest)))
+    return (not builds or builds == {unicodedata.normalize('NFKC', build).casefold()}) and (
+        not attempts or attempts == {_attempt_number(unicodedata.normalize('NFKC', attempt))})
 
 
 def _asks_test(query):
@@ -85,8 +126,13 @@ def _eligible(query, claim):
     subject = {s.casefold() for s in _TICKET.findall(claim.subject)}
     if mentioned and subject and mentioned.isdisjoint(subject):
         return False
+    if _deployment_only(query) and claim.attribute == 'decision':
+        return False
     if claim.attribute == 'acceptance' and not _matches_receipt(
-            query, claim.subject, claim.build, claim.attempt):
+            query, claim.subject, claim.build, claim.attempt, claim.environment):
+        return False
+    if claim.attribute == 'deployment' and _deployment_query(query) and not _matches_receipt(
+            query, claim.subject, claim.build, claim.attempt, claim.environment, deployment=True):
         return False
     if claim.attribute in VERSION_FIELDS | BUILD_FIELDS and _runtime_version(query):
         # Keep generic package numbers out of the injection as well as the
@@ -113,6 +159,10 @@ def _score(query, claim, answer):
     for word in filter(None, words):
         term = word.casefold()
         if term in q:
+            if (word in names and claim.attribute in ('deployment', 'acceptance')
+                    and re.search(r'[\u4e00-\u9fff]', term)
+                    and not _component_mentioned(q, term)):
+                continue
             if re.search(r'[a-z0-9]', term) and not re.search(
                     r'(?<![a-z0-9])' + re.escape(term) + r'(?![a-z0-9])', q):
                 continue
@@ -133,7 +183,29 @@ def _score(query, claim, answer):
     return best
 
 
+def _component_mentioned(query, name):
+    # A contained component name is not a match. Accept a phrase boundary or
+    # a known request prefix, never an arbitrary modifier of the target noun.
+    prefix = (r'(?:请|帮我|麻烦|问|看|查|查询|核对|确认|据|根据|关于|检查|的是|指|把|我|'
+              r'在|从|中|下|的|提取|当前|目前|现在|最新|正式|线上|生产|预发布|环境|组件|模块|服务名|项目|是|和|与){0,10}')
+    for match in re.finditer(re.escape(name), query):
+        lead = re.search(r'[\u4e00-\u9fff]+$', query[:match.start()])
+        if lead and not re.fullmatch(prefix, lead[0]):
+            continue
+        if re.match(r'(?:端|平台|中心|网关|系统|后台|前端|后端|详情页|适配器|代理|节点|管理器|扩展)', query[match.end():]):
+            continue
+        return True
+    return False
+
+
 def _matches_scope(query, claim):
+    if claim.attribute == 'deployment':
+        # A numeric build must never boost an unrelated attempt number.
+        return int(bool(claim.environment) and claim.environment.casefold() in query.casefold())
+    if claim.attribute == 'acceptance':
+        # Numeric labels in a build must not silently select a retry number.
+        # Explicit qualifiers have already been checked in _matches_receipt.
+        return 0
     return sum(1 for value in (claim.environment, claim.build, claim.attempt)
                if value and re.search(r'(?<![a-z0-9])' + re.escape(value.casefold()) + r'(?![a-z0-9])',
                                       query.casefold()))
@@ -200,13 +272,13 @@ def search(ledger, query='', *, branch='', limit=5, kinds=None, timeout=False, _
         # acceptance look unique. Resolve ambiguity before either truncation.
         attributes = [r['claim']['attribute'] for r in selected.values()]
         groups = []
-        if _runtime_version(query) or re.search('是否部署|上线了吗', query):
+        if _deployment_query(query):
             groups.append({'deployment'})
         elif re.search(r'版本|哪一?版|\bversion\b', query, re.I):
             groups.append({'code'} if '代码' in query else VERSION_FIELDS)
         elif re.search(r'构建号|\bbuild\b', query, re.I):
             groups.append(BUILD_FIELDS)
-        if _asks_test(query):
+        if _asks_test(query) or '测试和' in query:
             groups.append({'acceptance'})
         ambiguous = any(sum(attr in g for attr in attributes) > 1 for g in groups)
         results = list(selected.values())[:limit]
@@ -224,14 +296,25 @@ def _state(ledger):
           max(CASE WHEN json_extract(payload,'$.until')<=? THEN json_extract(payload,'$.until') END)
           FROM events''', (now, now)).fetchone()
         stamps = [tuple(r) for r in db.execute('SELECT source FROM source_holds ORDER BY source')]
-        # Replacement by a copy with the same numeric head must not revive a cache.
-        stamps.append(tuple(db.execute('SELECT request FROM events ORDER BY rev DESC LIMIT 1').fetchone() or ()))
+        # Two copies can share the head, last event and clock, yet differ on
+        # the fact being read. Recheck the whole ordered history, including
+        # assigned times, event identities and redactions that keep the same ID.
+        stamps.append(fingerprint([tuple(r) for r in db.execute(
+            'SELECT rev,id,request,effective,recorded,json_extract(payload,\'$.until\') FROM events ORDER BY rev')]))
         stamps.append([r[0] for r in db.execute('SELECT DISTINCT claim FROM bindings ORDER BY claim')])
+        from .checkpoint_time import receipts
+        health = [tuple(r) for r in receipts(db)]
+        if health:
+            stamps.append(fingerprint(health))
     for path in (ledger.directory / 'tasks.sqlite3', ledger.directory.parent / 'privacy.sqlite3'):
         for filename in (path, path.with_name(path.name + '-wal')):
             if filename.exists():
                 stat = filename.stat()
-                stamps.append([filename.name, stat.st_mtime_ns, stat.st_size])
+                # A first read-only connection may materialize an empty WAL.
+                # No frame has been written and the checkpoint is unchanged.
+                if filename != path and stat.st_size == 0:
+                    continue
+                stamps.append([filename.name, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size])
     tasks = ledger.directory / 'tasks.sqlite3'
     if tasks.is_file():
         try:
@@ -252,10 +335,40 @@ _TASK_FIELDS = {
     'goal': '目标', 'next_step': '下一步|先做什么', 'scope': '范围', 'constraints': '限制|约束',
     'evidence': '(凭据|证据|依据|来源)(编号|标识|号)', 'revision': '修订号|修订编号',
 }
+_AUTH_REF = r'(?:授权|批准|审批|许可)(?:的)?(?:凭据|证据|依据|来源)(?:编号|标识|号)?'
+_AUTH_STATUS = r'(?:授权|批准|审批|许可)状态'
+_OUTPUT_FIELD = re.compile(r'(?:只|仅)(?:填|答|输出|写|返回|给出)\s*(?:检查点的|原始)?'
+                           r'(?P<field>[^，,。！？?!\s]{1,16}?)(?:栏原文|原文)?[。！!？?\s]*$')
 
 
 def _requested_field(query):
+    query = _MISSING_FORMAT.sub('', query)
     if _short(query):
+        from .tasks import checkpoint_column
+        if column := checkpoint_column(query):
+            return column[1] or None
+        # The result field may refer to the source of a different field, as
+        # in a request for the evidence ID of an earlier progress update.
+        output = _OUTPUT_FIELD.search(query)
+        if output:
+            name = output['field']
+            if re.fullmatch(_AUTH_REF, name):
+                return 'authorization_source'
+            if re.fullmatch(_AUTH_STATUS, name):
+                return 'authorization_status'
+            if name in ('批准人', '审批人', '授权人', '许可人'):
+                return 'authorizer'
+            if name in ('理由', '原因', '变更理由', '改动理由'):
+                return 'reason'
+            for field, pattern in _TASK_FIELDS.items():
+                if re.fullmatch(pattern, name):
+                    if field == 'evidence' and re.search('授权|批准|审批|许可', query[:output.start()]):
+                        return 'authorization_source'
+                    return field
+        if re.search(_AUTH_REF, query):
+            return 'authorization_source'
+        if re.search(_AUTH_STATUS, query):
+            return 'authorization_status'
         fields = [k for k, pattern in _TASK_FIELDS.items() if re.search(pattern, query)]
         if len(fields) == 1:
             return fields[0]
@@ -263,31 +376,54 @@ def _requested_field(query):
 
 
 def _extras(ledger, query, branch):
-    if (ledger.directory / 'tasks.sqlite3').is_file() and (
-            not query or re.search('继续|接着做|进度|任务|阶段|检查点|下一步|恢复|正在做什么|现在在做什么|在忙什么|按原限制做|resume|continue', query, re.I)):
-        from .tasks import TaskStore
+    from .tasks import TaskStore, _named_question, _selector, checkpoint_column, requested_task_id
+    selector = _MISSING_FORMAT.sub('', query)
+    column = checkpoint_column(selector)
+    resume = re.search('继续|接着做|进度|阶段|检查点|下一步|恢复|正在做什么|现在在做什么|在忙什么|按原限制做|resume|continue', query, re.I)
+    if not query or resume or '任务' in query or column:
+        from .checkpoint_time import notice
         task_store = TaskStore(ledger.directory / 'tasks.sqlite3', ledger.scope.client, ledger.scope.project)
-        result = task_store.resume(query, environment={'branch': branch or ''})
+        # A progress request should have enough time left for a separate,
+        # read-only check of the project receipt before the bridge deadline.
+        wait = .3 if resume else 3
+        field = _requested_field(query)
+        if field in ('authorization_source', 'authorization_status', 'authorizer') and requested_task_id(selector) is None:
+            # Preserve every identifier in the task selector. Only a known
+            # formatting suffix may be removed from the lookup.
+            selector = re.sub(r'[，,。\s]*(?:只|仅)(?:填|答|输出|写|返回|给出)(?:' + _AUTH_REF + '|' +
+                              _AUTH_STATUS + r')[。！!？?\s]*$', '', selector)
+        result = task_store.resume(selector, environment={'branch': branch or ''}, _timeout=wait)
         fields = ('task_id', 'title', 'phase', 'goal', 'scope', 'progress', 'next_step', 'constraints', 'evidence', 'revision',
                   'risk', 'authorization_source')
+        if field and field != 'authorization_source':
+            fields = tuple(k for k in fields if k != 'authorization_source')
+        if (column and column[0]) or field in ('authorization_source', 'authorization_status', 'authorizer'):
+            # Preserve identity, attribution and safety constraints for the
+            # delivery check without exposing other work or its approvals.
+            fields = ('task_id', 'title', 'goal', 'scope', 'constraints', 'risk', 'evidence', 'revision', field)
         tasks = [result['summary']] if result.get('summary') else result['candidates']
         # A shortened task summary is fine for context but not for a verbatim
         # field. Use the full field from this same authenticated snapshot.
-        field = _requested_field(query)
         if field and result.get('summary') and result.get('task') and (
                 isinstance(result['task'].get(field), str) and field in result['summary']):
             tasks = [{**result['summary'], field: result['task'][field]}]
-        try:
-            with task_store._db() as db, ledger.connect() as facts:
-                blocked = {row['task'] for row in db.execute('SELECT task,ref FROM task_origins WHERE scope=?',
-                                                             (task_store.scope,))
-                           if facts.execute('SELECT blocked(?)', (row['ref'],)).fetchone()[0]}
-            safe = [task for task in tasks if task['task_id'] not in blocked]
-        except (sqlite3.Error, OSError):
-            result, safe = {'status': 'degraded'}, []
-        if result['status'] == 'degraded':
-            yield {'任务': '检查点暂不可用，请先核实原任务，勿重复启动。', '允许执行': False, '检查点': []}
-        if safe:
+        safe = []
+        if task_store.path.is_file():
+            try:
+                with task_store._db(timeout=wait) as db, ledger.connect() as facts:
+                    blocked = {row['task'] for row in db.execute('SELECT task,ref FROM task_origins WHERE scope=?',
+                                                                 (task_store.scope,))
+                               if facts.execute('SELECT blocked(?)', (row['ref'],)).fetchone()[0]}
+                safe = [task for task in tasks if task['task_id'] not in blocked]
+            except (sqlite3.Error, OSError):
+                result = {'status': 'degraded'}
+        if result['status'] == 'degraded' or not task_store.path.is_file():
+            named = _named_question(selector)
+            message = notice(ledger, _selector(selector), branch) if query and not (named and named['topic']) else None
+            if message or result['status'] == 'degraded':
+                yield {'任务': 'degraded', '允许执行': False, '检查点': [],
+                       '提示': message or '检查点暂不可用，已降级为只读。请先核实原任务，勿重复启动。'}
+        elif safe:
             projection = {'任务': result['status'], '允许执行': False,
                           '检查点': [{k: t[k] for k in fields if k in t} for t in safe]}
             if result.get('notice'):
@@ -335,8 +471,16 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
                   'conflict': '证据冲突', 'unverified': '待核验'}[item['status']]}
         if item['status'] == 'unverified':
             record['说明'] = '暂无可核验的同范围依据，请勿引用旧结论。'
+        if claim.attribute == 'acceptance' or (claim.attribute == 'deployment' and (claim.build or claim.attempt)):
+            # Never let a second verified record hide a conflict on the
+            # requested build or an attempt-specific withdrawal.
+            record['范围'] = {k: v for k, v in asdict(claim).items() if v}
         if item['status'] == 'verified':
             record.update(值=item['value'], 依据=item['evidence'], 修订=item['authority'])
+            if (claim.attribute in RELEASE_FIELDS or _requested_field(query)) and claim.subject.casefold() not in query.casefold():
+                aliases = [a for a in item['aliases'] if a.casefold() in query.casefold()]
+                if aliases:
+                    record['匹配别名'] = [max(aliases, key=len)]
             if item['action'] == 'correct':
                 record['更正'] = True
             if item.get('via') and re.search('独立|转述|来源|验证记录', query):
@@ -370,6 +514,10 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
         return dict(revision=revision, context=notice if len(notice.encode()) <= budget else '',
                     retrieved=data['evidence'], injected=[])
     context = '\n'.join(lines) if len(lines) > 1 else '暂无可核验的相关记录。'
+    if _verdict_only(query) and len(lines) == 1:
+        context = TEST_RECEIPT_MISSING
+    if _deployment_field(query) and len(lines) == 1:
+        context = DEPLOYMENT_MISSING
     return {'revision': revision, 'context': present(context, query, budget=budget) if len(context.encode()) <= budget else '',
             'retrieved': data['evidence'], 'injected': list(dict.fromkeys(evidence))}
 

@@ -78,8 +78,26 @@ def summarize(rows):
     return stats
 
 
+def pending_fixture():
+    """The same fixed 43 original lines and claim names for both experiments."""
+    modules = ('订单导出 数据备份 通知中心 密码重置 发票查询 主题切换 账单核对 附件预览 版本管理 '
+               '库存盘点 收货地址 日程提醒 个人主页 搜索建议 权限分配 多语言翻译 排班系统 日志归档 '
+               '工单派发 音频播放 消息撤回 设备配对 地图定位 人脸识别 菜单编辑 物流跟踪 实时字幕 '
+               '离线同步 课程管理 数据脱敏 购物车清理 文档签署 邮件发送 活动报名 积分兑换 访客登记 '
+               '指标监控 文件压缩 标签打印 通话录音 用户反馈 客户画像 会议纪要').split()
+    rows, manifests = [], []
+    for index, name in enumerate(modules, 1):
+        value = f'R{300 + index}'
+        body = (f'{name} 模块刚发布了桌面端版本，构建号为 {value}。'
+                f'交付清单的第 {index} 项记录了本次产物，发布人员已核对对应安装包与签名。')
+        rows.append((name, 'world', body, index))
+        # Preserve the exact field name from the source, not a generic release label.
+        manifests.append((name, Claim(name, '发布构建号'), value, 'fact'))
+    return modules, rows, manifests
+
+
 class RecallExperiment(unittest.IsolatedAsyncioTestCase):
-    database = model_dir = None
+    database = model_dir = bank_name = None
     evidence = []
 
     @classmethod
@@ -128,7 +146,7 @@ class RecallExperiment(unittest.IsolatedAsyncioTestCase):
         engine._config_resolver = TestBankConfig()
         engine._cross_encoder_reranker = CrossEncoderReranker(RRFPassthroughCrossEncoder())
         engine.embeddings = self.embeddings
-        self.bank = self._testMethodName
+        self.bank = self.bank_name or self._testMethodName
         self.scope = Scope('dsh', self.bank)
         await self.db.execute('INSERT INTO banks(bank_id) VALUES($1)', self.bank)
         self.sources = HindsightSources(engine, RequestContext(internal=True), self.scope, self.bank)
@@ -323,20 +341,8 @@ class RecallExperiment(unittest.IsolatedAsyncioTestCase):
         self.report()
 
     async def test_M006_world_pending_43(self):
-        modules = ('订单导出 数据备份 通知中心 密码重置 发票查询 主题切换 账单核对 附件预览 版本管理 '
-                   '库存盘点 收货地址 日程提醒 个人主页 搜索建议 权限分配 多语言翻译 排班系统 日志归档 '
-                   '工单派发 音频播放 消息撤回 设备配对 地图定位 人脸识别 菜单编辑 物流跟踪 实时字幕 '
-                   '离线同步 课程管理 数据脱敏 购物车清理 文档签署 邮件发送 活动报名 积分兑换 访客登记 '
-                   '指标监控 文件压缩 标签打印 通话录音 用户反馈 客户画像 会议纪要').split()
+        modules, rows, manifests = pending_fixture()
         self.assertEqual(len(set(modules)), 43)
-        rows, manifests = [], []
-        for index, name in enumerate(modules, 1):
-            value = f'R{300 + index}'
-            body = (f'{name} 模块刚发布了桌面端版本，构建号为 {value}。'
-                    f'交付清单的第 {index} 项记录了本次产物，发布人员已核对对应安装包与签名。')
-            rows.append((name, 'world', body, index))
-            # Preserve the exact field name from the source, not a generic release label.
-            manifests.append((name, Claim(name, '发布构建号'), value, 'fact'))
         await self.seed(rows)
         self.assertEqual(self.pending, 43)
         await self.register(manifests)
@@ -454,8 +460,8 @@ class RecallExperiment(unittest.IsolatedAsyncioTestCase):
         self.report()
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_isolated(case, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--pg-bin', required=True, type=Path)
     parser.add_argument('--model-dir', type=Path, default=Path(sys.prefix).parent / 'personal_prefs' / 'model')
     options = parser.parse_args()
@@ -465,8 +471,8 @@ if __name__ == '__main__':
                        HINDSIGHT_API_RECALL_TRACE_RERANKER_PROVIDER='true', HF_HUB_OFFLINE='1',
                        TRANSFORMERS_OFFLINE='1', PYTHON_DOTENV_DISABLED='1')
     with patch.dict(os.environ, environment, clear=True), _cluster(options.pg_bin.resolve()) as database:
-        RecallExperiment.database = database
-        RecallExperiment.model_dir = options.model_dir.resolve()
+        case.database = database
+        case.model_dir = options.model_dir.resolve()
 
         def offline(event, args):
             if event == 'socket.connect' and args[1][:2] != ('127.0.0.1', database[1]['port']):
@@ -478,7 +484,11 @@ if __name__ == '__main__':
 
         sys.addaudithook(offline)
         program = unittest.main(argv=[sys.argv[0]], verbosity=2, exit=False)
-        if not program.result.wasSuccessful():
-            sys.exit(1)
-        for record in RecallExperiment.evidence:
+        for record in case.evidence:
             print('# guard-evidence ' + json.dumps(record, ensure_ascii=False))
+        if not program.result.wasSuccessful() or program.result.skipped:
+            sys.exit(1)
+
+
+if __name__ == '__main__':
+    run_isolated(RecallExperiment, __doc__)

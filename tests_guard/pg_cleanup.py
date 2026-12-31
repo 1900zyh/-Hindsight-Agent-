@@ -58,6 +58,12 @@ class TraceExercise(pg_erasure.OnlineErasure):
                        r['operation'] in ('mental_model_write', 'refresh_mental_model')
                        and any(t.startswith(target.document_id + ' ') for t in r['input']['texts']))}
         self.assertEqual(len(self.named), 4)
+        # In the linked policy the engine removes the two retain traces itself.
+        # Pin the *remaining* review before dispatch and verify both sets later.
+        self.linked_keys = {k for k in self.named if self.linked and
+                            rows[k]['metadata'].get('document_id') == target.document_id}
+        self.assertEqual(len(self.linked_keys), 2 if self.linked else 0)
+        self.named -= self.linked_keys
         keys = self.named | self.combined
         args = self.db, target, authority, target.document_id
         with self.assertRaisesRegex(ValueError, 'provenance'):
@@ -69,6 +75,9 @@ class TraceExercise(pg_erasure.OnlineErasure):
                                offline=True, ledger=self.ledger, approved=self.approval)
 
     async def test_M099_full_trace_default(self):
+        await self.exercise_reviewed()
+
+    async def exercise_reviewed(self):
         import asyncpg
         data, settings = self.database
         self.writer = await asyncpg.connect(**settings)
@@ -81,6 +90,10 @@ class TraceExercise(pg_erasure.OnlineErasure):
         target, keep = self.target, self.keep
         self.assertTrue(baseline['stop'])
         before = await self.traces()
+        self.assertTrue(self.linked_keys.isdisjoint(before))
+        self.assertEqual(baseline['after'], {'llm_requests': len(self.review.rows)})
+        self.assertEqual(baseline['readableResidualTraces'], len(self.named))
+        self.assertEqual(baseline['traceDeleteWithDocument'], self.linked)
         await self.engine.close()
         args = self.writer, target, self.auth, target.document_id
         for reviewed, offline in ((None, True), (self.approval, False)):
@@ -89,16 +102,43 @@ class TraceExercise(pg_erasure.OnlineErasure):
         with self.assertRaises(PermissionError):
             await apply_review(self.writer, target, self.auth, keep.document_id, self.review,
                                ledger=self.ledger, approved=self.approval, offline=True)
+        # An inventory missing even one row must not trigger any trace edit.
+        omitted = replace(self.review, rows=self.review.rows[:-1])
+        with self.assertRaisesRegex(ValueError, 'unreviewed trace'):
+            await apply_review(*args, omitted, ledger=self.ledger, approved=fingerprint(asdict(omitted)), offline=True)
+        self.assertEqual(await self.traces(), before)
         # A mismatch in the final row rolls back even the earlier matching rows.
         key, _, final = self.review.rows[-1]
         stale = replace(self.review, rows=self.review.rows[:-1] + ((key, '0' * 64, final),))
         with self.assertRaisesRegex(ValueError, 'changed since review'):
             await apply_review(*args, stale, ledger=self.ledger, approved=fingerprint(asdict(stale)), offline=True)
         self.assertEqual(await self.traces(), before)
+        with self.assertRaises(PermissionError):
+            await apply_review(*args, self.review, ledger=self.ledger, approved=self.approval, offline=True)
+        self.review = await review_traces(self.db, target, self.auth, target.document_id, self.named | self.combined,
+                                          ledger=self.ledger, unassigned=self.combined)
+        self.approval = fingerprint(asdict(self.review))
         receipt = await apply_review(*args, self.review, ledger=self.ledger, approved=self.approval, offline=True)
         self.assertEqual(receipt['changed'], len(self.review.rows))
         again = await apply_review(*args, self.review, ledger=self.ledger, approved=self.approval, offline=True)
         self.assertEqual(again['changed'], 0)
+        # Simulate the return of identical bytes under the same trace IDs and
+        # same postmaster. Only this internal synthetic fixture does this.
+        for key in self.named | self.combined:
+            status = await self.writer.execute('UPDATE public.llm_requests SET input=$1::jsonb WHERE id=$2',
+                                               json.dumps(before[key]['input']), key)
+            self.assertEqual(status, 'UPDATE 1')
+        self.assertEqual(await self.traces(), before)
+        with self.assertRaises(PermissionError):
+            await apply_review(*args, self.review, ledger=self.ledger, approved=self.approval, offline=True)
+        self.assertEqual(await self.traces(), before)
+        fresh = await review_traces(self.db, target, self.auth, target.document_id, self.named | self.combined,
+                                    ledger=self.ledger, unassigned=self.combined)
+        self.assertEqual(fresh.previous, self.approval)
+        self.assertEqual(fresh.rows, self.review.rows)
+        self.assertNotEqual(fingerprint(asdict(fresh)), self.approval)
+        restored = await apply_review(*args, fresh, ledger=self.ledger, approved=fingerprint(asdict(fresh)), offline=True)
+        self.assertEqual(restored, receipt)
         local = self.files.erase(target.document_id, authorized=True)
         self.assertTrue(local['online_complete'])
         project = erase_project(self.ledger, target.document_id, authorized=True)
@@ -129,7 +169,10 @@ class TraceExercise(pg_erasure.OnlineErasure):
             else:
                 self.assertEqual(current[key], r)
         self.evidence.append(dict(scenario='M099', engine='1.4.1', providers='scripted',
-            policy='reviewed_offline_embedding_inputs', singleBank=True,
+            policy='reviewed_after_linked_delete' if self.linked else 'reviewed_offline_embedding_inputs',
+            singleBank=True, traceDeleteWithDocument=self.linked, removedByEngine=len(self.linked_keys),
+            immediateStop=baseline['stop'], readableBeforeRepair=baseline['readableResidualTraces'],
+            omittedTraceRejected=True, inPlaceRestoreReapproved=True, oldGrantRejected=True,
             baselineResiduals=baseline['after'], tablesScanned=count, after=after,
             recheckedUnrelated=len(before) - receipt['changed'], preservedMixedFragments=len(self.combined),
             receipt=receipt, changedOnRetry=again['changed'], independentScanClean=not after,

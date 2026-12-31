@@ -32,7 +32,12 @@ def dispatch(mode, home, request):
                                  **rules)
         if data is None:
             return {'status': 'excluded'}
-    ledger = Ledger(home, scope, create=mode in ('init', 'ingest'))
+    # A checkpoint may be the project's first recorded event. Only initialize
+    # a new project after the privacy gate. Never recreate a missing authority
+    # beside an existing task store or on a read/revision request.
+    first_checkpoint = (mode == 'checkpoint' and type(data.get('expected_revision')) is int
+                        and data['expected_revision'] == 0 and not scope.directory(home).exists())
+    ledger = Ledger(home, scope, create=mode in ('init', 'ingest') or first_checkpoint)
     if mode == 'init':
         return {'revision': ledger.revision}
     if mode == 'ingest':

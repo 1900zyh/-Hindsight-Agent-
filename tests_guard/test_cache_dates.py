@@ -23,6 +23,21 @@ class CacheDatesTests(unittest.TestCase):
     def bank(self, project, *, create=False):
         return Ledger(self.root, Scope('codex', project), clock=lambda: self.now, create=create)
 
+    def test_M017_M067_M087_same_last_event_does_not_equate_two_histories(self):
+        scope = Scope('codex', 'example')
+        first = Ledger(self.root / 'a', scope, create=True, clock=lambda: self.now)
+        second = Ledger(self.root / 'b', scope, create=True, clock=lambda: self.now)
+        for ledger, value in ((first, '6'), (second, '7')):
+            ledger.record(Claim('控件', '版本'), value=value, kind='world', event_id='record', source='source')
+            ledger.record(Claim('单据', '备注'), value='尾注', kind='world', event_id='last', source='annotation')
+        self.assertEqual(first.revision, second.revision)
+        previous, current = (read(db, '控件版本') for db in (first, second))
+        self.assertNotEqual(previous['revision'], current['revision'])
+        self.assertEqual(previous['revision'], read(first, '控件版本')['revision'])
+        notice, = stream(second, previous, ['6', '更多旧片段'])
+        self.assertIn('已变更', notice)
+        self.assertNotIn('6', notice)
+
     def test_M067_persisted_hits_and_forced_replay_across_project_and_revision(self):
         # Exercise the reader's public key with a separate host-side SQLite
         # cache. The staged bridge itself bypasses the upstream caches.

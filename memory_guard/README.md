@@ -56,7 +56,7 @@ with TemporaryDirectory() as tmp:
 | `ingest` | 宿主提交经过核实的 `claim`、`source`、`event_id`、`kind` 和适用的 `value`。写入前检查禁记及来源。 |
 | `resolve` | 按完整 `claim` 查询本地账本，可指定生效时刻 `at` 和获知截止时刻 `known`。用于核对记录，外部依据仍需凭原件再次核验。 |
 | `progress` | 按 `event_id` 读取 `saved`、`old_disabled`、`current_status`、`pages_verified` 和各页的 `jobs`。没有关联页时也不会报页面已同步。 |
-| `checkpoint` | 已有项目内保存 `task_id`、`changes`、`expected_revision` 和 `event_id`。首次保存任务的预期修订号为 0。 |
+| `checkpoint` | 保存 `task_id`、`changes`、`expected_revision` 和 `event_id`。首次保存任务的预期修订号为 0，可初始化尚无目录的项目。后续传该任务的修订号，项目事实修订号另计。 |
 | `bridge` | 只读。可传 `query`、宿主选定的 `branch`、`time_zone` 和 `operation`。默认返回证据与回答，`operation=revision` 仅取快照标识及空上下文。按日期查本地决定时，宿主须指定 `UTC` 或明确的 UTC 偏移。 |
 
 **修订号有不同用途。** `ingest` 返回项目事件序号，用于下一次有条件写入。任务号对应独立任务修订。只读网关的 `revision` 还反映时间边界、来源停用和任务变化，只在同一作用域内用来比较快照。不要把它传给 `expected`。
@@ -85,6 +85,7 @@ with TemporaryDirectory() as tmp:
 ### 跨会话任务和偏好
 
 - 用 `TaskStore.resume` 只读恢复。多个未完成任务返回 `choose`，先列候选。选定后核对分支、环境、构建、尝试编号和原进程。`track` 时只跟踪，`verify` 时先查运行状态和回执。检查点并发更新遇到冲突时保留两份增量，重读后再合并。任务租约和用户授权各自独立。
+- 任务库不可用时，跨进程只读入口可核对项目账本内的检查点写入时间。仅在作用域、来源和唯一时间记录都可验证时显示 UTC 时间。不要从这条提示恢复旧进度或权限。详见 [M038 降级验证](bridge/README.md#检查点不可用时)。
 - 操作提议及实时确认由宿主调用 `propose` 和 `confirm`，核实当前回复对应的会话、轮次、提议项、修订和来源。归档文本不能证明 `origin='live_user'`。仅在授权有效时调用 `execute_once`，目标系统应以 `operation_id` 去重。回执不明时先查询原操作，取得证据再 `reconcile`。经验只能提供排查建议，版本或环境改变时重新验证。
 - 偏好由 `turns.scan_turns` 回查独立的用户原话，排除临时要求、转述、已撤回和禁记来源。已核实、完整且明确跨项目的意图可直接处理，其余自动推断须有三个独立项目支持。手工设定受保护。子任务用 `PrivacyStore.handoff` 传最少技术字段。
 - `PreferenceBatch.run` 支持 `incremental`、`full` 和 `reanalyze`。增量依据宿主单调递增的变更序号，全量可复用相同判断，重新分析按所选模型和规则重判。先以 `dry_run=True` 查看范围与估计，再设 `budget` 和 `token_budget`。更改模型本身不会触发扫描。每个客户端独立调度，宿主必须约束请求用量并提供回执。
@@ -92,7 +93,7 @@ with TemporaryDirectory() as tmp:
 
 ## 跑隔离测试并读报告
 
-在仓库根目录运行。`unit_receipts` 只运行 Python 单元测试。`report` 还会在临时目录创建 PostgreSQL，使用专用回环端口，并验证六个客户端入口副本。先将示例路径替换成现有本地依赖所在目录。无需提供服务地址、正式库或外部模型密钥。
+在仓库根目录运行。`unit_receipts` 运行 Python 测试，其中 M079 需要 Hindsight API 1.4.1 和本机回环端口。`report` 还会在临时目录创建 PostgreSQL，验证六个客户端入口副本。先将示例路径替换成现有本地依赖所在目录。无需提供服务地址、正式库或外部模型密钥。
 
 ~~~powershell
 python -B -X utf8 -m tests_guard.unit_receipts
@@ -107,6 +108,8 @@ $report = Get-Content -Raw -LiteralPath $initial | ConvertFrom-Json
 $report.counts
 $report.stop
 $report.scenarios.M099
+$report.erasure.policies
+$report.controlled_erasure.policies
 ~~~
 
 - 组合测试依赖 Python 3.11 的 Hindsight API 1.4.1 环境、`asyncpg`、含 `vector` 扩展及 `initdb` 和 `pg_ctl` 的 PostgreSQL、Git、Node.js 及 `@vectorize-io/hindsight-coding-agents` 0.10.1。部分引擎测试用预设的模型与向量响应。真实召回实验需要 `onnxruntime`、`tokenizers`、`numpy` 和本地 BGE 模型。组合命令默认从 `Path(sys.prefix).parent / 'personal_prefs' / 'model'` 查找 `model_quantized.onnx` 和 `tokenizer.json`，文件须匹配 [semantic.py](../personal_prefs/semantic.py) 的摘要。单独运行 `tests_guard.pg_recall` 可用 `--model-dir` 指定位置。
@@ -115,14 +118,29 @@ $report.scenarios.M099
 
 ### 核对组合测试
 
-在报告的 `results.<组名>.diagnostics` 中核对下列证据。各组也可以单跑，例如 `python -B -X utf8 -m tests_guard.pg_history --pg-bin $pg`。这里的引擎测试均在临时库中使用预设的生成与向量响应。
+在报告的 `results.<组名>.diagnostics` 中核对下列证据。测试使用合成数据。`pg_recall` 和 `pg_pair` 使用真实的本机 BGE 编码与 pgvector 检索，其余下表中的 PostgreSQL 测试使用预设的模型与向量响应。
 
 | 组名 | 检查重点 |
 | --- | --- |
+| `pg_pair` | M006 在同一临时集群内创建两个数据库，分别配备独立项目库、引擎连接池、账本和来源。预置相同的 43 条世界事实和 0 条观察，按题交替两组执行顺序。对比只查观察与混合检索，均限制 2,000 令牌。程序核验原件后作答，不含事实提取或生成模型。 |
 | `pg_cycle` | 更正后有两种时序。`cycle` 先放行旧刷新，再重处理原件。`renumber-before-release` 等旧事实换号后才放行，另查已发文字的更正、旧片段拦截、工作线程重启和备份恢复。后一组由程序回答，单独保留各阶段原会话与新会话的结果。 |
 | `pg_history` | 同库保留旧观察及新旧事实，核对历史、当前和当时可知的差异。对照原始前五、实际注入和程序回答，检查撤回、依据丢失与交付前变更。 |
 | `pg_guarded` | 核对完整追踪下写入被拦截。关闭追踪或仅记元数据时，检查禁记轮零派发、删除后标记消失且其他文档保留。 |
-| `pg_erasure`、`pg_expiry`、`pg_cleanup` | 分别验证各追踪策略的即时残留、内置过期清理及单库离线修复。过期测试只调整合成追踪的时间戳，模拟 23 和 25 小时后手动执行维护。离线修复另查混合片段、回滚、重试和恢复清单。后两项成功时，仍须保留即时删除失败的判定。 |
+| `pg_erasure`、`pg_expiry` | 核查各追踪策略的即时残留和内置过期清理。过期测试只调整合成追踪的时间戳，模拟 23 和 25 小时后手动执行维护。过期清理成功仍须保留即时删除失败的判定。 |
+| `pg_cleanup`、`pg_linked_cleanup` | 分别在完整追踪和跟随文档删除的单库副本上复核定向清理。覆盖清单遗漏、混合片段、回滚、重试、原地恢复相同记录和再次批准。 |
+| `pg_delete` | M099 分开演练受控新写入和带旧追踪的资料。核查删除时的回执丢失、重试、独立材料保留、混合观察重建，随后从删除前的 PostgreSQL 备份恢复到新库，重新核实清理范围与结果。 |
+
+使用同一套本地依赖可单跑下列检查。`$pg` 所指的目录还需有与临时服务器匹配的 `pg_dump` 和 `pg_restore`。`pg_pair` 也支持 `--model-dir`。
+
+~~~powershell
+python -B -X utf8 -m tests_guard.pg_pair --pg-bin $pg
+python -B -X utf8 -m tests_guard.pg_delete --pg-bin $pg
+python -B -X utf8 -m unittest tests_guard.test_guarded_delete tests_guard.test_trial tests_guard.test_degraded tests_guard.test_route_adapters
+~~~
+
+`pg_pair` 的 `catalog` 标明两份库及原件。`runs` 逐题列出原始前五、实际注入的来源、回答和失败阶段。`metrics` 分开统计空结果、超时、未答和答对的次数。可答题返回“待核验”仍计错。`recall_p95_ms` 只计算有引擎计时的请求，`elapsed_p95_ms` 还包括证据整理、程序作答及交付前复核。
+
+M079 在临时目录复制双端设置管理模块与两端的 `llm.extract` 适配器。临时引擎入口负责注册请求扩展，项目提取请求使用 1.4.1 的 `LLMProvider.call` 和 `retain` 操作上下文。修改 DSH 偏好模型前后各发四次请求，实际接收方仅为本机模拟端点。检查 `results.python.diagnostics` 中的 `routes`，应只有 DSH 偏好模型变化，Codex 偏好模型和两端共用的项目提取模型保持原值。此项只验证请求分派，未执行完整文档提取或调用真实模型服务。
 
 运行 `node tests_guard/bridge_latency.mjs --output (Join-Path $results 'bridge.json')` 可单独测本机只读桥。输出文件须为新文件。每端分别检查两个项目的首次访问、24 次普通查询和 4 次预期为空的查询。`ordinary.p95_ms` 包含普通查询的全部尝试及交付前复核。计时范围限于本地账本与网关，不含正式宿主、在线检索及回答生成。
 
@@ -152,13 +170,14 @@ python -B -X utf8 -m tests_guard.report --pg-bin $pg --package $pkg --output $fi
 下例在 Python 中核对四份已解析的 JSON。`report` 是隔离报告，`scores` 和 `inputs` 来自同一次原始留出评测，`timing` 为单独的计时回执。
 
 ~~~python
-from memory_guard.erasure_status import summarize_erasure
+from memory_guard.erasure_status import controlled_erasure, summarize_erasure
 from memory_guard.readiness import assess_readiness
 
 erasure = summarize_erasure(report['results'])
 status = assess_readiness(report, scores['checked'], timing,
                           manifest=inputs['frozen']['manifest'])
 print(erasure['stop'], erasure['reasons'])
+print(controlled_erasure(report['results']))
 print(status['pilot'], status['rollout'])
 ~~~
 
@@ -170,7 +189,22 @@ print(status['pilot'], status['rollout'])
 
 复测请改用新文件名并加 `--replay`。练习题和答案已随代码公开，后续运行均用于回归。检查点证据位于任务摘要，项目事实使用读取结果的证据编号。表中前五条针对本地读取，不计入语义检索或真实宿主的性能统计。
 
-## 停止、回退与恢复
+使用 `python -B -X utf8 -m tests_guard.coverage_audit <回放.json 或直读.jsonl>` 复核覆盖率。`answerable.frozen_coverage` 按原始状态计数，`answerable.coverage` 再扣除附带说明的待核验、降级和仅有上下文的返回。错误答案仍算作答，拒答、准备失败和超时仍计入可答题分母。`unknown.strict_match` 与 `unknown.answer_attempts` 分开衡量严格未知匹配和无依据时作答的风险。请逐题查看 `review_ids`。
+
+## 单库试用与停止条件
+
+[SingleBankTrial](trial.py) 供可信宿主在独立副本上使用。新实例从 `baseline` 开始，调度关闭。宿主先过滤本轮内容，按客户端、项目和库指定唯一控制器、独立的非机密配置文件、异步基线读取函数和实时授权查询函数。控制器不安装钩子，也不接管其他进程的调度。以下顺序可在 [隔离测试](../tests_guard/test_trial.py) 中查看。
+
+| 阶段 | 操作和可核对的结果 |
+| --- | --- |
+| `baseline`、`shadow` | 先用 `await trial.read(query)` 取得原结果，再调用 `trial.shadow()`。下一次读取并行计算原结果和本地校验结果，仍返回宿主的原结果。`trial.comparisons` 只保留摘要和耗时。 |
+| 确认和备份 | 有实际注入依据的对照后，用 `trial.proposal(report, through=...)` 限定本次允许到达的阶段。宿主取得针对该计划的授权，提供可实时复查的 `Grant`。`start` 核对源码、回归和删除证据，检查配置副本、账本快照和宿主导出的单库数据及其 `Export` 回执。仅能写入权威目录外的新备份目录。 |
+| `read`、`refresh`、`recall` | 启动后先核验读取。取得有效依据后，用 `advance()` 进入获准的下一阶段。`refresh(prepare=..., commit=...)` 只处理指定页面，须验证写入与回读，依赖在线原件的页面另行核验。再次推进后才可用预先绑定的引擎和来源清单混合召回。 |
+| `stopped` | 通过 `trial.status` 查看原因和调度状态。普通停机后仅尝试按当前本地限制读取。串库、泄露、越权或撤回后复活时，宿主分别调用 `stop('cross_bank')`、`stop('leak')`、`stop('unauthorized')` 或 `stop('revived')`，后续读取仅提示受限。已停机后确认的安全事件仍会阻止本地读取。 |
+
+`through` 可选 `read`、`refresh` 或 `recall`，授权只覆盖该计划限定的连续阶段。撤权、校验异常或宿主确认效果退化时应停止试用。受控删除复验成功不能解除默认策略的残留警告。报告仍有停止条件时，保留对照结果，不启动试用。
+
+### 回退与恢复
 
 1. 在副本中计算对照结果，正式输出保持原路。若发现串库、泄露、越权、撤回后复活或未清理的受控数据，停止扩大试用，保留脱敏回执和限制。单库试用须先另行确认，备份配置与数据，逐项核验读取、定向刷新和召回。
 2. 回退时先停止宿主安排新任务，等在途写入结束，复核已提交回执，再关闭隔离入口。只有能继续执行禁记、撤回和来源检查的读取路径才可恢复。旧读取路径无法保证这些限制时，暂停受影响的读取或操作。
@@ -180,8 +214,27 @@ print(status['pilot'], status['rollout'])
 
 彻底删除需要明确授权。应先阻止旧内容继续流转，分别记录停用、清理和核查状态。不要依据一次空召回承诺已彻底删除。
 
+### 复查一个已归属的原件
+
+1. 在停止其他写入的专用单库副本上，由宿主调用 [guarded_delete.review_delete](guarded_delete.py)。提供当前 `SourceSpec`、原轮次、叶页编号和全部关联观察编号。必须能证明该叶页只派生自这一轮，并在账本中核实原件与轮次的对应关系。引擎须关闭追踪或只记元数据。复制旧库后仍要独立检查此前的完整追踪。
+2. 同步保留且操作清单和文档历史都为空时，传 `operation_id=None`。若原件经过重处理，传入已完成的父任务编号，核实唯一的子任务、文档、输入及其历史。省略任务编号不能跳过这些检查。附件、混合归属页面、未结束作业或证据不全时，暂停处理并核实范围。
+3. 由宿主取得对本次计划摘要的批准。`offline=True` 只声明宿主已确认副本停写，不构成授权。`apply_delete` 重新核对范围，先阻止继续使用原轮次和派生内容，再逐项删除并回读。收到 `review` 时保持限制，核实已完成的步骤。在同一副本、相同来源实例和审批仍有效时，重试同一计划可避免重复提交。`verified` 仅证明所选引擎记录已复核。
+4. 宿主须在执行前保护好 `asdict(plan)` 的完整记录。若处理进程中断，在同一停写副本重新打开账本和隐私库，通过 `DeletePlan.from_receipt` 重建上次计划，调用 `review_remaining` 复核。只有已确认的连续步骤和最多一个已发出但缺回执的步骤可计入进度。取得新计划的独立批准后，只处理剩余对象。记录缺失、来源关系或待处理对象变化时停下复核。
+5. 另查下列存储层和恢复清单。恢复删除前的备份时，在未开放读取的新库中重放当前限制，重新核实原件与授权。已完成删除的计划不可再次用于恢复的内容。保存独立的最新限制及审批进度，避免两者随旧备份一起回退。`trial.recover` 仅恢复本地账本与限制，宿主另行验证引擎数据的恢复。
+
+### 逐层确认
+
+- `LocalCopies` 第 2 版会核对隐私库身份和另存的派生关系。第 1 版目录缺少这两项证据，须由宿主核实后重建。任务库缺失、被替换或与事件清单不符时，保留未清理状态。升级前已遗失且没有任何索引或检查点回执的记录无法追溯。
 - `PrivacyStore.erase` 先排除关联轮次，再按各存储端回执报告进展。`LocalCopies` 只覆盖所管理的六层文件、关联偏好及一个离线备份，保留期从策略读取。备份恢复前重放删除标记，过期清理由宿主调用 `expire()`。`erase_project` 处理已停写项目中有归属的本地账本和检查点，混合来源及未确认任务需另查。
 - 另查 Hindsight 原文、分块、事实、观察、页面历史、任务载荷、模型追踪和其他副本。完整追踪及随文档删除策略下都应单查无库归属的追踪。追踪过期维护与即时清除分开验收。新增追踪仅保存元数据也不能清除既有正文。
 - `trace_cleanup.review_traces` 仅适用于专用单库离线副本。宿主须独立确定原件、归属轮次和具体追踪编号，无库标识的行另需来源证据。先在只读连接核对预期变更，取得对该次核查摘要的明确批准，并提交对应禁用标记。确认全部相关写入已停后，才可由宿主在该副本上调用 `apply_review`。它仅替换经核对的向量请求中完全匹配的规范原文片段。遇到来源不明、记录变化、混合库或不支持的输入时保留待核实状态。处理后再由独立连接核查，确认保留了其他来源及用量信息。
 - 没有归属记录的转述、宿主对话、外部推理、其他进程、磁盘快照和物理介质都需另行说明覆盖范围与保留期限。上述接口只处理各自管理的逻辑记录。
 - 用 `erasure_status.summarize_erasure` 分开查看各策略残留、离线修复、过期清理和未覆盖范围。本地逐层结果另用 `erasure_status.local_progress(local, project, backup, restored=checked)` 核对。前三项分别传入 `LocalCopies.erase`、`erase_project` 和 `restore_manifest` 的同范围回执。只有独立检查恢复副本后才能传 `checked=True`。仍在保留期内的离线备份需单列。
+
+### 读懂 M099 的两组结果
+
+追踪清理在第一次更新前先于独立隐私库登记审批已使用。执行失败或旧数据恢复后，先重新核查并取得新的授权。成功后使用相同回执重试仅可确认当前状态。停写时还需由宿主撤销所有未使用的旧授权，单独保留最新隐私库。查询仅能发现完全一致的规范原文。转述、改写和拆分后的片段仍需按来源追查。
+
+`erasure.policies` 对照引擎默认的完整追踪、随文档删除和入库前仅保留元数据三种策略。`controlled_erasure` 单独核查受控流程。`guarded_new` 在首次写入前即只记元数据。`legacy_reviewed` 使用已有完整追踪的副本，停写后以元数据模式重新打开，核对并定向清理有归属证据的旧向量请求。两组分别检查 `initial` 和 `restored` 的 `afterAPI` 与 `after`，区分引擎删除后的残留和额外核查后的结果。
+
+两组都用 `pg_dump` 生成删除前的备份，核对摘要后用 `pg_restore` 还原到新数据库，再次清理并复查所有应用表。PostgreSQL 备份只在本次临时演练中存在。14 天是此次本地六层文件备份的测试保留策略。正式环境需按各存储端的实际策略核实。`controlled_erasure.verified` 只针对这两组隔离演练，不会授权试点。

@@ -19,6 +19,19 @@ $env:MEMORY_GUARD_TEST_PACKAGE = 'C:\packages\coding-agents'
 node --test --test-reporter=tap tests_guard/test_bridge.mjs
 ~~~
 
+## 检查点不可用时
+
+M038 检查任务库暂时不可用但项目账本和来源限制仍可核对的情况。测试先在两端写入合成检查点，再暂时移开各自的测试任务库。重新提问时，Codex 钩子、DSH 待发消息、MCP 和 DSH 原生工具都要提示只读降级，检查点列表为空，`允许执行` 为 `false`。`hindsight_reflect` 的 `verified_answer` 此时是降级提示。测试随后恢复文件，检查任务可重新读取且不会自动执行。
+
+提示中的 UTC 时间来自最近一次已核验的**检查点写入**。它不能证明原进程仍在运行，也不能确认后续进度。仅当任务库与项目账本在写入时都使用 SQLite 的 `DELETE` 回滚日志模式，才会在同一事务中保存这份时间记录。时间记录只含去标识的任务、分支和来源信息、时间及校验摘要。它不保存任务正文或授权。若缺少记录、来源已禁用、匹配多项任务或账本身份无法确认，不显示具体时间。任务服务恢复后仍须先核对原运行状态、回执和当前权限。
+
+在仓库根目录设置好前述 `MEMORY_GUARD_TEST_PACKAGE` 后，可仅复测这一项。确认 Node 输出中该项实际执行，未标为跳过。组合报告的 `results.node.diagnostics` 中，查看 `scenario` 为 `M038` 的 `times`、`filesUnchanged`、`checkpointBodiesExposed` 和 `recovered`。整个项目库缺失或网关超时的行为另见下文。
+
+~~~powershell
+python -B -X utf8 -m unittest tests_guard.test_degraded
+node --test --test-reporter=tap --test-name-pattern=M038 tests_guard/test_bridge.mjs
+~~~
+
 ## 在新目录单独运行
 
 以下示例在独立 PowerShell 7 窗口运行。先将包路径替换为已安装的 0.10.1 根目录，目标目录须在源码树和原包目录外且尚未创建。脚本核对版本和六个入口的文件摘要。示例使用临时目录、独立配置与合成记录。
@@ -59,6 +72,8 @@ if ($LASTEXITCODE -ne 0) { throw '未确认目录身份' }
 | mcp-server.js | 由 HINDSIGHT_MCP_HARNESS 指定 codex 或 dsh。项目目录来自 HINDSIGHT_MCP_PROJECT_CWD 或进程工作目录。仅开放 list_pages、search_pages、read_page、recall 和 reflect 五个 hindsight_ 只读工具。 |
 
 ## 返回内容与宿主职责
+
+这些入口只读取本地证据。单库试用的阶段控制、删除计划和备份恢复均由[可信宿主](../README.md#单库试用与停止条件)单独管理。启用副本读取不会开启上述功能。
 
 - 页面工具使用单一虚拟页 `memory-guard-current`。`hindsight_reflect` 的 `answer` 保留证据上下文，`revision` 是快照标识。程序可以直接判定时，另有 `verified_answer` 字段，可能包含“待核验”、降级或等待选择的提示。缺少该字段时只取得上下文。钩子仍只向宿主注入上下文，宿主负责形成最终回答并在发出前复核，任何工具结果都不授予操作权限。
 - 副本通过 `python -m memory_guard bridge` 读取本地账本，普通问题调用 `respond`，不访问在线服务、历史页面摘要或生成模型。来源标识以 `hs-` 开头的外部依据需要宿主通过 `read_verified` 或 `RecallGate` 实时回查。外部决定的历史查询由宿主调用 `verified_history.recall_decision`，并明确指定查询时刻。

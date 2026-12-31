@@ -194,6 +194,68 @@ class ErasureTests(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.verify_clean(self.copies.restore(self.target))
 
+    def test_M099_old_authority_before_derivation_cannot_certify_erasure_or_publish_a_snapshot(self):
+        folder = self.root / 'late'
+        copies = LocalCopies.create(folder, self.privacy, PROJECT, backup_days=14)
+        copies.put('original', 'late-root', DROP)
+        copies.put('original', 'late-keep', KEEP)
+        self.privacy.close()
+        old = self.root / 'older.sqlite3'
+        old.write_bytes(self.authority.read_bytes())
+        self.reopen()
+        copies = LocalCopies(folder, self.privacy, PROJECT)
+        # The intermediate source need not itself have a file in this store.
+        self.privacy.guard(turn_key(PROJECT, 'middle'), DROP, sources=[turn_key(PROJECT, 'late-root')])
+        copies.put('facts', 'late-child', DROP, sources=['middle'])
+        copies.put('pages', 'late-page', DROP, sources=['late-child'])
+        copies.backup()
+        self.assertNotIn(DROP, copies.lineage.read_text(encoding='utf-8'))
+        self.assertNotIn('late-root', copies.lineage.read_text(encoding='utf-8'))
+
+        def reject(privacy):
+            stale = LocalCopies(folder, privacy, PROJECT)
+            for operation in (lambda: stale.erase('late-root', authorized=True), stale.restore_manifest,
+                              lambda: stale.restore(self.target), lambda: stale.get('pages', 'late-page')):
+                with self.assertRaises(ValueError):
+                    operation()
+            self.assertEqual(list(stale.required.iterdir()), [])
+            self.assertFalse(self.target.exists())
+            self.assertTrue(privacy.allowed(turn_key(PROJECT, 'late-root')))
+
+        with PrivacyStore(old, 'codex') as stale:
+            reject(stale)
+        self.privacy.close()
+        current = self.authority.read_bytes()
+        inode = self.authority.stat().st_ino
+        self.authority.write_bytes(old.read_bytes())
+        self.assertEqual(self.authority.stat().st_ino, inode)
+        with PrivacyStore(self.authority, 'codex') as stale:
+            reject(stale)
+        self.authority.write_bytes(current)
+        self.reopen()
+        copies = LocalCopies(folder, self.privacy, PROJECT)
+        for _ in range(2):
+            report = copies.erase('late-root', authorized=True)
+            self.assertTrue(report['online_complete'])
+            self.assertEqual(report['affected'], 4)
+        for store in (copies, copies.restore(self.target)):
+            self.assertEqual([json.loads(p.read_bytes()) for p in store.online.iterdir()], [KEEP])
+            self.assertIsNone(store.get('pages', 'late-page'))
+
+    def test_M099_unmodified_duplicate_authority_cannot_issue_a_new_exclusion(self):
+        self.privacy.close()
+        duplicate = self.root / 'duplicate.sqlite3'
+        duplicate.write_bytes(self.authority.read_bytes())
+        with PrivacyStore(duplicate, 'codex') as other:
+            stale = LocalCopies(self.directory, other, PROJECT)
+            with self.assertRaisesRegex(ValueError, 'authority'):
+                stale.erase('a-original', authorized=True)
+            self.assertTrue(other.allowed(turn_key(PROJECT, 'a-original')))
+        self.reopen()
+        self.assertEqual(list(self.copies.required.iterdir()), [])
+        self.assertTrue(self.copies.erase('a-original', authorized=True)['online_complete'])
+        self.verify_clean(self.copies)
+
     def test_M099_reject_other_authorities_wrong_project_and_damaged_manifest(self):
         for client in ('codex', 'dsh'):
             with PrivacyStore(self.root / (client + '.sqlite3'), client) as other:

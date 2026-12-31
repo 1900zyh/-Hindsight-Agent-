@@ -115,8 +115,14 @@ def _regression(report, reasons):
     return dict(passed=passed, failed=failed, missing=missing)
 
 
+def _original_blind(run):
+    # Older scores can carry the original split even when their collection
+    # history is unknown. Keep their counts without inferring a first run.
+    return run.get('split') == 'blind' and run.get('replay') is False
+
+
 def _blind(run, manifest, reasons):
-    if run.get('split') != 'blind' or run.get('replay'):
+    if not _original_blind(run):
         reasons.append('blind_run_required')
     if run.get('iid') is not True:
         reasons.append('independence_unverified')
@@ -242,7 +248,8 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
 
     report is tests_guard.report output. Supply one original checked score_run
     stream and its frozen manifest. The trusted host must independently verify
-    blind selection and attest iid=True. Never pool replays or diagnostics.
+    blind selection and attest replay=False and iid=True. Scores without
+    explicit first-run provenance remain diagnostic. Never pool replays.
     latency accepts bridge_latency's samples, with split='host-recall' reserved
     for measured host retrieval through injection, excluding answer generation.
     """
@@ -266,7 +273,7 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
             rates = _blind(holdout, manifest, rollout)
             if 'boundary_incomplete' in rollout:
                 pilot.append('safety_probe_incomplete')
-            sampling.update(blind=holdout.get('split') == 'blind' and not holdout.get('replay'),
+            sampling.update(blind=_original_blind(holdout),
                             iid=holdout.get('iid') is True, key_checked=bool(manifest))
         except invalid:
             pilot.append('invalid_safety_or_score')

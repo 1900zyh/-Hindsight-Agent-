@@ -1,13 +1,18 @@
 """Bind an isolated evaluation to saved prompts, answers and integration receipts."""
 from collections import defaultdict
+from datetime import datetime, timezone
 import json
-from math import ceil
+from math import ceil, isfinite
 from pathlib import Path
+import re
+from uuid import NAMESPACE_URL, uuid5
 
 from memory_guard.answers import ANSWER_RULES, present
 from memory_guard.delivery import deliver
 from memory_guard.evaluation import ratio
-from memory_guard.ledger import fingerprint
+from memory_guard.erasure_status import controlled_erasure, summarize_erasure
+from memory_guard.hindsight import SourceSpec
+from memory_guard.ledger import Scope, fingerprint
 from .local_eval import assess, digest
 from .local_questions import questions
 from .diagnostic_metrics import diagnostic_metrics
@@ -173,6 +178,114 @@ def _browser_history(check):
                and v.get('frames', 0) > 0 and v.get('mutations', 0) > 0 for v in visits)
 
 
+def _receipt_for(row, results, suite, test, case):
+    """Require the specific producer, not any test mentioning the same case."""
+    group = results.get(suite, {})
+    tests = group.get('tests', [])
+    if tests.count(test) != 1 or tests.index(test) + 1 not in row['tests'].get(suite, []):
+        return None
+    matches = [r for r in group.get('diagnostics', []) if isinstance(r, dict) and r.get('scenario') == case]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _paired_recall(report):
+    """Reconstruct both catalogues and the question order from the fixed M006 sources."""
+    from .pg_pair import _summary as summarize
+    from .pg_recall import AS_OF, LocalBGE, MAX_TOKENS, MODES, pending_fixture
+
+    modules, rows, manifests = pending_fixture()
+    prompts = [(f'刚发布的 {name} 模块构建号是多少？只输出构建号。', value)
+               for name, _, value, _ in manifests]
+    instant = AS_OF.isoformat()
+    if (len(modules) != 43 or len(report['runs']) != len(modules)
+            or report['frozen'] != fingerprint([rows, prompts, instant, MODES, MAX_TOKENS])
+            or report['as_of'] != instant or report['modes'] != MODES or report['max_tokens'] != MAX_TOKENS
+            or report['embeddings'] != LocalBGE.provider_name or report['reranker'] != 'rrf'
+            or report['engine'] != 'MemoryEngine.recall_async 1.4.1' or report['iid'] is not False
+            or report['genai_calls'] != 0 or report['answer_provider'] != 'program'):
+        return False
+    for mode, database in (('observations', 'baseline'), ('mixed', 'candidate')):
+        bank = 'paired-' + database
+        meta = report['catalog'][mode]
+        if (meta['database'] != database or meta['bank'] != bank or len(meta['facts']) != 43
+                or meta['pending'] != 43 or meta['observations'] != 0):
+            return False
+        results = []
+        for i, (pair, prompt, manifest) in enumerate(zip(report['runs'], prompts, manifests, strict=True)):
+            query, expected = prompt
+            label, claim, value, _ = manifest
+            order = list(MODES) if i % 2 == 0 else list(reversed(MODES))
+            if (pair['query'], pair['expected'], pair['order']) != (query, expected, order):
+                return False
+            uid = str(uuid5(NAMESPACE_URL, bank + '/' + label))
+            spec = SourceSpec(Scope('dsh', bank), bank, claim, value, f'{database}-{i+1}', 'r1', uid,
+                              fragment=rows[i][2])
+            if meta['facts'][uid] != dict(document=spec.document_id, source=spec.source, fragment=fingerprint(spec.line)):
+                return False
+            result = pair[mode]
+            ranked, top = result['ordered_ids'], result['raw_top5_ids']
+            mixed = mode == 'mixed'
+            injected = [spec.source] if mixed else []
+            if (result['target_id'] != uid or result['target_source'] != spec.source
+                    or not isinstance(ranked, list) or len(ranked) != len(set(ranked))
+                    or not set(ranked) <= meta['facts'].keys() or top != ranked[:5]
+                    or (uid not in top if mixed else bool(ranked)) or result['injected'] != injected
+                    or result['status'] != ('ok' if mixed else 'empty') or result['answer'] != (expected if mixed else '待核验')
+                    or result['failure'] != (None if mixed else 'not_retrieved')
+                    or result['hit'] is not mixed or result['correct'] is not mixed or result['adopted_source'] is not mixed
+                    or result['abstained'] is not (mode == 'observations') or result['unrelated_injections'] != 0
+                    or result['noise'] != len(top) - int(mixed) or type(result['tokens']) is not int
+                    or not 0 <= result['tokens'] <= MAX_TOKENS or bool(result['tokens']) != mixed
+                    or any(type(v) not in (int, float) or not isfinite(v) or v < 0 for v in
+                           (result['elapsed_ms'], result['recall_ms'], result['projection_ms']))):
+                return False
+            context = result['context']
+            facts = [json.loads(s) for s in context.split('\n') if s.startswith('{')]
+            if (len(context.encode()) > 1800 or re.findall(r'hs-[a-f0-9]{64}', context) != injected
+                    or len(facts) != 1 or facts[0]['对象'] != claim.label()
+                    or facts[0]['状态'] != ('已核验' if mixed else '待核验') or facts[0].get('依据', []) != injected
+                    or facts[0].get('值') != (value if mixed else None) or facts[0].get('修订') != (label if mixed else None)
+                    or deliver(context, query) != (result['answer'], result['method'])):
+                return False
+            results.append(result)
+        if fingerprint(report['metrics'][mode]) != fingerprint(summarize(results)):
+            return False
+    return True
+
+
+def _outage(receipt):
+    times = receipt['times']
+    if (set(times) != {'codex', 'dsh'} or receipt['entryPoints'] != ['codex', 'dsh', 'mcp', 'native']
+            or receipt['executionAllowed'] is not False or type(receipt['checkpointBodiesExposed']) is not int
+            or receipt['checkpointBodiesExposed'] != 0 or receipt['filesUnchanged'] != 6 or receipt['recovered'] is not True):
+        return False
+    # Both checkpoint writes may fall in the same second. Compare each client
+    # independently against its own saved timestamp, hook output and tool reply.
+    for stamp in times.values():
+        parsed = datetime.fromisoformat(stamp)
+        if parsed.tzinfo != timezone.utc or parsed.isoformat(timespec='seconds') != stamp:
+            return False
+    return (times['codex'] <= times['dsh'] and
+            receipt['observed'] == {client: dict(hook=stamp, tool=stamp) for client, stamp in times.items()})
+
+
+def _routes(receipt):
+    expected = [dict(model=m, request=q) for profile in ('dsh-first', 'dsh-next') for m, q in (
+        ('code-pref', 'codex-preference'), ('shared-retain', 'codex-project'),
+        (profile, 'dsh-preference'), ('shared-retain', 'dsh-project'))]
+    return receipt['provider'] == 'loopback' and receipt['engine'] == '1.4.1' and receipt['routes'] == expected
+
+
+_RECEIPTS = {
+    'M006': ('pg_pair', 'pg_pair.PairedRecall.test_M006_two_databases_same_43_questions',
+             _paired_recall, '独立数据库中的同题对照'),
+    'M038': ('node', 'M038 reopened clients expose only the verified checkpoint time during an outage',
+             _outage, '检查点不可用时的双端读取'),
+    'M079': ('python', 'test_route_adapters.RouteAdapters.test_M079_only_the_dsh_preference_request_changes',
+             _routes, '双端适配器的本机路由'),
+}
+
+
 def evaluate_case(case, row, results, answers, reviews):
     gaps, failures = [], []
     if row.get('gap'):
@@ -221,6 +334,16 @@ def evaluate_case(case, row, results, answers, reviews):
                   r['retained'] != 2 or bool(r['traces']) != (r['policy'] == 'guarded_metadata')
                   for r in rows if r['policy'] != 'guarded_full')):
             failures.append('受控写入未能隔离禁记内容或保留无关原件。')
+    if case in _RECEIPTS:
+        group, producer, validate, label = _RECEIPTS[case]
+        try:
+            receipt = _receipt_for(row, results, group, producer, case)
+            if receipt is None:
+                gaps.append(label + '缺少唯一对应的测试或回执。')
+            elif not validate(receipt):
+                failures.append(label + '的回执与实际测试条件不符。')
+        except (KeyError, AttributeError, TypeError, ValueError, IndexError, OverflowError):
+            gaps.append(label + '的回执不完整。')
     if case == 'M063':
         checks = results.get('recent_ui', {}).get('diagnostics') or []
         if not checks or len(checks[0].get('browserHistory', [])) != 2:
@@ -243,6 +366,10 @@ def evaluate_case(case, row, results, answers, reviews):
                   or len(x['injected']) != 1 for x in pairs[0]['answers'])):
             failures.append('同库当前与历史决定未分别命中。')
     if case == 'M099':
+        controlled = controlled_erasure(results)
+        row['controlled'] = controlled
+        if not controlled['verified']:
+            gaps.append('受控新写入或旧资料的删除及备份重放证据不完整。')
         scans = {r['policy']: r for r in results.get('pg_erasure', {}).get('diagnostics', [])}
         for policy, label in [('full_trace_default', '完整追踪'), ('full_trace_delete_linked', '跟随文档删除'),
                               ('metadata_from_ingestion', '入库前仅记元数据')]:
@@ -252,19 +379,33 @@ def evaluate_case(case, row, results, answers, reviews):
                 failures.append(label + '仍留 %d 条含标记的记录。' % sum(scans[policy]['after'].values()))
         # Keep failures visible even if the separate offline repair succeeded.
         repair = results.get('pg_cleanup', {}).get('diagnostics', [])
+        summary = summarize_erasure(results)
+        if not summary['offline']['verified'] or not summary['linked_repair']['verified']:
+            gaps.append('缺少完整追踪及随文档删除两组独立修复回执。')
         expiry = results.get('pg_expiry', {}).get('diagnostics', [])
-        if len(repair) != 1 or len(expiry) != 1:
-            gaps.append('缺少离线清理或过期对照。')
+        verified = isinstance(expiry, list) and len(expiry) == 1 and summary['expiry']['verified']
+        if not verified:
+            gaps.append('过期对照缺少唯一完整的即时删除和到期复查回执。')
+        # A later sweep is independent of the immediate deletion requirement.
+        if summary['expiry']['immediate_failed'] is True:
+            failures.append('过期对照在即时删除后仍有残留。')
+        elif isinstance(expiry, list) and any(isinstance(item, dict) and (
+                item.get('stop') is True or item.get('immediateDeletionPassed') is False) for item in expiry):
+            failures.append('过期对照报告即时删除失败或要求停止。')
+        if len(repair) != 1:
+            gaps.append('缺少唯一的离线清理回执。')
         else:
             r = repair[0]
             row['remediation'] = dict(offline=r['independentScanClean'],
-                                      expiryImmediate=expiry[0]['immediateDeletionPassed'])
+                                      expiryImmediate=expiry[0]['immediateDeletionPassed'] if verified else None)
             if (not r['independentScanClean'] or r['after'] or r['changedOnRetry'] or
                     not r['earlierEditsRolledBack'] or r['ledger'] != 'cleared' or
                     r['receipt']['changed'] != sum(r['baselineResiduals'].values()) or
                     not r['excludedFromRestore'] or not all(r['excludedFromRestore'].values())):
                 failures.append('单库副本修复或恢复复核不完整。')
-            else:
-                row['repair_note'] = ('经授权逐条清理单库离线副本，复查 %d 张表未检出标记。' % r['tablesScanned'])
+            elif summary['offline']['verified'] and summary['linked_repair']['verified']:
+                row['remediation']['linked'] = True
+                row['repair_note'] = ('两种策略均在合成授权下另行清理，分别复查 %d、%d 张表，未检出标记。'
+                                      % (summary['offline']['tables_scanned'], summary['linked_repair']['tables_scanned']))
     row['gap'] = ''.join(failures + gaps)
     row['result'] = '未通过' if failures else '受阻' if gaps else '通过'

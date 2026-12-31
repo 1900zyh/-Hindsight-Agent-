@@ -667,6 +667,64 @@ test('M007 M008 M039 copied hooks and tools resume one task, switch topics and s
   report(t, 'M039', { readings })
 })
 
+test('M038 reopened clients expose only the verified checkpoint time during an outage', { skip: !upstream }, async t => {
+  const { home, cli, event, hook, step, checkpoint, specs, exec, mcp } = await isolated(t)
+  const call = await mcp(), query = '继续任务 UI-158，进度如何？'
+  const clients = ['codex', 'dsh'], times = {}, observed = {}, tasks = [], files = new Map()
+  function verifiedTime(text) {
+    const matches = text.match(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00/g)
+    assert.equal(matches?.length, 1)
+    return matches[0]
+  }
+  for (const client of clients) {
+    cli('init', { client, project: 'alpha' })
+    const saved = checkpoint(client, 'UI-158', { goal: 'DETAIL', progress: client + '-PROGRESS',
+      evidence: ['PROOF'], next_step: 'NEXT', allowed_actions: ['ACTION'] })
+    assert.equal(saved.status, 'saved')
+    times[client] = new Date(Math.floor(saved.task.recorded_at) * 1000).toISOString().replace('.000Z', '+00:00')
+    tasks.push(dbFile(home, client, 'tasks.sqlite3'))
+    for (const path of [dbFile(home, client, 'ledger.sqlite3'), join(home, client, 'privacy.sqlite3')]) {
+      files.set(path, readFileSync(path))
+    }
+  }
+  const codex = () => hook('codex-hook', { ...event, prompt: query })
+  const dsh = async () => injected(await step(query))
+  assert.match(codex(), /codex-PROGRESS/)
+  assert.match(await dsh(), /dsh-PROGRESS/)
+  for (const path of tasks) {
+    renameSync(path, path + '.offline')
+    files.set(path + '.offline', readFileSync(path + '.offline'))
+  }
+  try {
+    for (const [client, context, tool] of [
+      ['codex', codex(), await mcpResult(call, 'reflect', { query })],
+      ['dsh', await dsh(), JSON.parse(await specs.hindsight_reflect.execute({ query }, exec))],
+    ]) {
+      const [notice] = rows(context)
+      assert.equal(notice.任务, 'degraded')
+      assert.equal(notice.允许执行, false)
+      assert.deepEqual(notice.检查点, [])
+      assert.equal(tool.answer, context)
+      assert.equal(tool.verified_answer, notice.提示)
+      assert.ok(notice.提示.includes(times[client]))
+      observed[client] = { hook: verifiedTime(notice.提示), tool: verifiedTime(tool.verified_answer) }
+      assert.deepEqual(observed[client], { hook: times[client], tool: times[client] })
+      assert.match(notice.提示, /降级为只读.*待核验.*不会自动执行/)
+      assert.doesNotMatch(context, /UI-158|PROGRESS|DETAIL|NEXT|PROOF|ACTION/)
+    }
+    for (const [path, bytes] of files) assert.deepEqual(readFileSync(path), bytes)
+  } finally {
+    for (const path of tasks) renameSync(path + '.offline', path)
+  }
+  for (const context of [codex(), await dsh()]) {
+    const [record] = rows(context)
+    assert.equal(record.任务, 'ready')
+    assert.equal(record.允许执行, false)
+  }
+  report(t, 'M038', { times, observed, entryPoints: ['codex', 'dsh', 'mcp', 'native'],
+    filesUnchanged: files.size, checkpointBodiesExposed: 0, executionAllowed: false, recovered: true })
+})
+
 test('M067 same copied DSH tools and agent alternate same-name projects and refresh on return', { skip: !upstream }, async t => {
   const { a, b, ingest, agent, step, specs, exec, event, hook, mcp } = await isolated(t)
   const vars = { query: '版本' }

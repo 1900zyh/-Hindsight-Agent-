@@ -30,7 +30,7 @@ def holdout(current=149, tasks=59, *, miss=None):
         traces.append(dict(id=str(i), answer=expected if status == 'answered' else None,
                            status=status, retrieved=sources, injected=sources, latency_ms=20))
     key = freeze(cases)
-    return key, dict(score(key, traces), iid=True)
+    return key, dict(score(key, traces), iid=True, replay=False)
 
 
 class ReadinessTests(unittest.TestCase):
@@ -90,6 +90,21 @@ class ReadinessTests(unittest.TestCase):
         self.key['cases'][0]['project'] = 'a different project'
         self.assertFalse(self.assess()['rollout']['ready'])
 
+    def test_legacy_and_ambiguous_replay_flags_keep_scores_without_proving_first_run(self):
+        del self.run['replay']
+        for flags in ({}, {'replay': None}, {'replay': 0}, {'replay': ''}, {'replay': True}):
+            with self.subTest(flags=flags):
+                self.run.update(flags)
+                before = deepcopy(self.run)
+                result = self.assess()
+                self.assertEqual(self.run, before)
+                self.assertFalse(result['sampling']['blind'])
+                self.assertIn('blind_run_required', result['rollout']['reasons'])
+                self.assertFalse(result['rollout']['ready'])
+                self.assertEqual(result['ratios']['current']['numerator'], 149)
+        self.run['replay'] = False
+        self.assertTrue(self.assess()['sampling']['blind'])
+
     def test_timeout_refusal_and_missing_remain_in_denominator(self):
         for state in ('timeout', 'refused', 'missing'):
             self.key, self.run = holdout(miss=state)
@@ -142,7 +157,7 @@ class ReadinessTests(unittest.TestCase):
         rows = [dict(id=c['id'], answer=c['expected'], status='answered' if c['expected'] else 'unknown',
                      retrieved=c['evidence'], injected=c['evidence'], latency_ms=10) for c in self.key['cases']]
         rows[1].update(answer=None, status='timeout', retrieved=[], injected=[])
-        self.run = dict(score(self.key, rows), iid=True)
+        self.run = dict(score(self.key, rows), iid=True, replay=False)
         result = self.assess()
         self.assertTrue(result['ratios']['current']['lower_met'])
         self.assertEqual(result['ratios']['boundary_completed'], ratio(0, 1))

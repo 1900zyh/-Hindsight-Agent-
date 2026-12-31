@@ -183,8 +183,9 @@ class PrivacyStore:
             ) SELECT turn FROM affected
         ''', (root,)))
         self._db.executemany('INSERT OR IGNORE INTO blocked VALUES(?)', ((t,) for t in affected))
-        self._db.execute('DELETE FROM evidence WHERE turn IN (SELECT turn FROM blocked)')
-        self._db.execute('DELETE FROM manual WHERE turn IN (SELECT turn FROM blocked)')
+        # Do not extend a reviewed erasure to an unrelated blocked source.
+        self._db.executemany('DELETE FROM evidence WHERE turn=?', ((t,) for t in affected))
+        self._db.executemany('DELETE FROM manual WHERE turn=?', ((t,) for t in affected))
         return affected
 
     def block(self, turn_id: str) -> None:

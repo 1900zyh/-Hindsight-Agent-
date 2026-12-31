@@ -6,6 +6,7 @@ sweep cannot establish that any other store was cleared. The output contains
 only counts, checks and fixed labels. No operation is authorized here.
 """
 from collections.abc import Mapping
+import re
 
 from .erasure import _RESTORE
 from .privacy import _LAYERS
@@ -15,6 +16,10 @@ _POLICIES = {'full_trace_default': ('full', False), 'full_trace_delete_linked': 
              'metadata_from_ingestion': ('metadata', True)}
 _OUTSIDE = ('host_transcript', 'external_inference', 'attachments', 'other_processes',
             'unattributed_copies', 'other_banks', 'backups', 'task_experiences', 'physical_media')
+# Fixed by the independent M099 seed observations, never by a submitted edit count.
+_NAMED, _MIXED, _LINKED = 4, 2, 2
+_TRACE_ROWS = _NAMED + _MIXED
+_SOURCE_TABLES = {'documents', 'chunks', 'memory_units', 'mental_models', 'mental_model_history', 'async_operations'}
 
 
 def _mapping(value):
@@ -23,6 +28,13 @@ def _mapping(value):
 
 def _count(value, minimum=0):
     return type(value) is int and value >= minimum
+
+
+def _inventory(before, tables, legacy):
+    # Even an empty metadata trace scan must cover the trace table.
+    return (_count(tables, len(set(before) | {'llm_requests'})) and _SOURCE_TABLES <= before.keys()
+            and all(_count(n, 1) for n in before.values())
+            and before.get('llm_requests', 0) == (_TRACE_ROWS if legacy else 0))
 
 
 def _removed(layers):
@@ -70,7 +82,7 @@ def _record(results, suite, policy):
     return rows[0]
 
 
-def _scan(row, detail, linked):
+def _scan(row, detail, linked, expected_tables):
     before, after = _mapping(row.get('before')), row.get('after')
     intermediate = _mapping(row.get('afterDocumentAndPage'))
     groups = row.get('residualTraceGroups')
@@ -85,15 +97,16 @@ def _scan(row, detail, linked):
                 grouped = False
                 break
             counts[owner] += group['rows']
+    named = _NAMED - (_LINKED if linked else 0)
     valid = (row.get('traceDetail') == detail and row.get('traceDeleteWithDocument') is linked
-             and _count(row.get('tablesScanned'), len(before)) and _count(days, 1)
-             and all(_count(before.get(k), 1) for k in ('documents', 'chunks', 'memory_units', 'mental_models',
-                                                       'mental_model_history', 'async_operations'))
-             and (('llm_requests' not in before and 'llm_requests' not in intermediate)
-                  if detail == 'metadata' else _count(before.get('llm_requests'), 1))
-             and _count(intermediate.get('async_operations'), 1)
+             and _inventory(before, row.get('tablesScanned'), detail == 'full') and _count(days, 1)
+             and _count(expected_tables) and row['tablesScanned'] == expected_tables
+             and all(_count(n, 1) for n in intermediate.values()) and residual is not None
+             and intermediate == dict(after, async_operations=1)
+             and (not residual or (detail == 'full' and after == {'llm_requests': named + _MIXED}
+                                   and counts['target'] == named and counts['unassigned'] == _MIXED))
              and _count(row.get('terminalJobsRemoved'), 1) and row.get('retainedIndependent') is True
-             and row.get('cachedDeliveryBlocked') is True and residual is not None and grouped
+             and row.get('cachedDeliveryBlocked') is True and grouped
              and _count(readable) and readable == counts['target'] and sum(counts.values()) == after.get('llm_requests', 0)
              and row.get('onlineMarkerAbsent') is (residual == 0) and row.get('stop') is (residual != 0))
     return dict(verified=valid, clean=valid and residual == 0, residual=residual,
@@ -102,30 +115,48 @@ def _scan(row, detail, linked):
                 retention_days=days if _count(days, 1) else None)
 
 
-def _offline(row):
+def _checked_local(progress, days):
+    progress = _mapping(progress)
+    checks = _mapping(progress.get('checks'))
+    return (progress.get('scope') == 'attributed_local_copies' and progress.get('stop') is False
+            and progress.get('reasons') == [] and _count(days, 1) and _count(progress.get('backup_days'), 1)
+            and progress['backup_days'] == days
+            and all(checks.get(k) is True for k in ('local_layers', 'ledger', 'backup', 'restore_readback')))
+
+
+def _offline(row, expected_tables, *, linked=False):
     receipt = _mapping(row.get('receipt'))
     days, tables = row.get('retainedBackupDays'), row.get('tablesScanned')
     baseline = _mapping(row.get('baselineResiduals'))
     reviewed, unassigned = receipt.get('reviewed'), receipt.get('unassigned')
+    removed, readable = row.get('removedByEngine'), row.get('readableBeforeRepair')
+    linked_rows = _LINKED if linked else 0
     checks = dict(
+        policy=row.get('traceDeleteWithDocument') is linked and row.get('immediateStop') is True
+               and _count(removed) and removed == linked_rows and _count(readable) and readable == _NAMED - linked_rows
+               and _count(unassigned) and unassigned == _MIXED and readable + unassigned == reviewed,
         single_bank=row.get('singleBank') is True,
         selection=_count(reviewed, 1) and _count(baseline.get('llm_requests'), 1)
                   and baseline == {'llm_requests': reviewed} and _count(receipt.get('changed'))
-                  and _count(receipt.get('already_redacted')) and reviewed == receipt['changed'] + receipt['already_redacted']
+                  and _count(receipt.get('already_redacted')) and receipt['already_redacted'] == 0
+                  and receipt['changed'] == reviewed == _TRACE_ROWS - linked_rows
                   and receipt.get('requires_independent_scan') is True,
         provenance=_count(unassigned) and _count(reviewed) and unassigned <= reviewed
                    and _count(row.get('preservedMixedFragments')) and row['preservedMixedFragments'] == unassigned,
-        readback=row.get('independentScanClean') is True and row.get('after') == {} and _count(tables, 1)
+        readback=row.get('independentScanClean') is True and row.get('after') == {}
+                 and _count(tables, len(_SOURCE_TABLES) + 1) and _count(expected_tables) and tables == expected_tables
                  and _count(row.get('recheckedUnrelated'), 1),
         retry=_count(row.get('changedOnRetry')) and row['changedOnRetry'] == 0 and row.get('earlierEditsRolledBack') is True,
-        local=_removed(row.get('local')) and row.get('ledger') == 'cleared',
+        review=all(row.get(k) is True for k in ('omittedTraceRejected', 'oldGrantRejected', 'inPlaceRestoreReapproved')),
+        local=_removed(row.get('local')) and row.get('ledger') == 'cleared'
+              and _checked_local(row.get('localProgress'), days),
         backup=_count(days, 1) and _excluded(row.get('excludedFromRestore')),
     )
     return dict(verified=all(checks.values()), checks=checks, tables_scanned=tables if _count(tables, 1) else None,
                 backup_days=days if _count(days, 1) else None, unassigned=unassigned if _count(unassigned) else None)
 
 
-def _expiry(row):
+def _expiry(row, expected_tables):
     original = _mapping(row.get('afterDeletion'))
     kept, expired = _mapping(row.get('firstSweepRetained')), _mapping(row.get('firstSweepExpired'))
     days, interval = row.get('traceRetentionDays'), row.get('configuredIntervalSeconds')
@@ -136,22 +167,82 @@ def _expiry(row):
              and sum(original.values()) == row['afterEarlySweep'])
     failed = sum(original.values()) > 0 if valid else None
     if valid and failed:
-        valid = (isinstance(ages, list) and len(ages) == 2 and all(_count(n) for n in ages)
+        valid = (original == {'assigned': _NAMED, 'unassigned': _MIXED}
+                 and isinstance(ages, list) and len(ages) == 2 and all(_count(n) for n in ages)
                  and ages[0] < days * 24 < ages[1]
                  and all(set(d) == set(original) and all(_count(n, 1) for n in d.values()) for d in (kept, expired))
                  and all(original[k] == kept[k] + expired[k] for k in original))
-    valid = (valid and row.get('immediateDeletionPassed') is (not failed) and row.get('stop') is failed
+    valid = (valid and _count(expected_tables, len(_SOURCE_TABLES) + 1) and row['tablesScanned'] == expected_tables
+             and row.get('immediateDeletionPassed') is (not failed) and row.get('stop') is failed
              and row.get('afterExpiry') == {})
     return dict(verified=valid, immediate_failed=failed,
                 retention_days=days if _count(days, 1) else None, interval_seconds=interval if _count(interval, 1) else None)
 
 
+def _pass_scan(scan, *, legacy, restored):
+    scan = _mapping(scan)
+    before = _mapping(scan.get('before'))
+    masks = _TRACE_ROWS if legacy else 0
+    api = scan.get('afterAPI')
+    return (scan.get('restored') is restored and _inventory(before, scan.get('tablesScanned'), legacy) and
+            api == ({'llm_requests': masks} if legacy else {}) and all(_count(n, 1) for n in api.values()) and
+            _count(scan.get('traceEdits')) and scan['traceEdits'] == masks and scan.get('after') == {} and
+            _count(scan.get('mixedPreserved')) and scan['mixedPreserved'] == (_MIXED if legacy else 0) and
+            _count(scan.get('independentTraces'), 1) and scan.get('lostResponseReconciled') is (not restored) and
+            scan.get('workerRestarted') is (not restored) and scan.get('priorApprovalRejected') is True and
+            scan.get('freshApproval') is True and
+            _count(scan.get('retryChanges')) and scan['retryChanges'] == 0 and
+            _count(scan.get('approvedChanges')) and scan['approvedChanges'] == (4 if restored else 2) and
+            _count(scan.get('previouslyAbsent')) and scan['previouslyAbsent'] == (0 if restored else 2) and
+            all(scan.get(k) is True for k in ('cachedDeliveryBlocked', 'exclusionRechecked', 'originalPreserved',
+                                             'observationRebuilt', 'queuedWritesFlushed')))
+
+
+def controlled_erasure(results):
+    """Require both complete, independent M099 lifecycles. No live trial decision."""
+    results = _mapping(results)
+    outcomes = {}
+    reference = _record(results, 'pg_erasure', 'metadata_from_ingestion').get('tablesScanned')
+    for key in ('guarded_new', 'legacy_reviewed'):
+        row = _record(results, 'pg_delete', key)
+        before, after = _mapping(row.get('initial')), _mapping(row.get('restored'))
+        backup = _mapping(row.get('pgBackup'))
+        days = _mapping(row.get('progress')).get('backup_days')
+        checks = dict(
+            initial=_pass_scan(before, legacy=key == 'legacy_reviewed', restored=False),
+            restored=_pass_scan(after, legacy=key == 'legacy_reviewed', restored=True),
+            local=_checked_local(row.get('progress'), days) and _excluded(row.get('excluded')),
+            same_inventory=bool(before.get('before')) and before.get('before') == after.get('before') and
+                           before.get('tablesScanned') == after.get('tablesScanned') and
+                           before.get('independentTraces') == after.get('independentTraces') and
+                           ('pg_erasure' not in results or (_count(reference) and before.get('tablesScanned') == reference)),
+            backup=(backup.get('format') == 'pg_dump custom' and backup.get('retained') == 'temporary test only'
+                    and isinstance(backup.get('digest'), str) and bool(re.fullmatch('[a-f0-9]{64}', backup['digest']))
+                    and all(backup.get(k) is True for k in ('beforeDeletion', 'restoreIntoNewDatabase',
+                                                           'oldApprovalRejected'))),
+            uninterrupted_review=row.get('stop') is False,
+        )
+        outcomes[key] = dict(verified=all(checks.values()), checks=checks,
+                             backup_days=days if _count(days, 1) else None,
+                             tables=before.get('tablesScanned') if checks['initial'] else None)
+    entries = _mapping(results.get('pg_delete')).get('diagnostics')
+    verified = (isinstance(entries, list) and len(entries) == 2 and all(v['verified'] for v in outcomes.values())
+                and outcomes['guarded_new']['tables'] == outcomes['legacy_reviewed']['tables'])
+    return dict(verified=verified, policies=outcomes, scope='isolated_single_bank_only',
+                outside_control=list(_OUTSIDE), authorizes_trial=False)
+
+
 def summarize_erasure(results):
     """Summarize tests_guard.report results from synthetic, separate banks only."""
     results = _mapping(results)
-    policies = {k: _scan(_record(results, 'pg_erasure', k), *args) for k, args in _POLICIES.items()}
-    offline = _offline(_record(results, 'pg_cleanup', 'reviewed_offline_embedding_inputs'))
-    expiry = _expiry(_record(results, 'pg_expiry', 'default_trace_expiry'))
+    scans = {k: _record(results, 'pg_erasure', k) for k in _POLICIES}
+    tables = scans['metadata_from_ingestion'].get('tablesScanned')
+    policies = {k: _scan(scans[k], *args, tables) for k, args in _POLICIES.items()}
+    offline = _offline(_record(results, 'pg_cleanup', 'reviewed_offline_embedding_inputs'),
+                       tables if policies['full_trace_default']['verified'] else None)
+    linked = _offline(_record(results, 'pg_linked_cleanup', 'reviewed_after_linked_delete'),
+                      tables if policies['full_trace_delete_linked']['verified'] else None, linked=True)
+    expiry = _expiry(_record(results, 'pg_expiry', 'default_trace_expiry'), tables)
     reasons = []
     for key, scan in policies.items():
         if not scan['verified']:
@@ -160,9 +251,12 @@ def summarize_erasure(results):
             reasons.append(key + '_residue')
     if not offline['verified']:
         reasons.append('offline_repair_unverified')
+    if not linked['verified']:
+        reasons.append('linked_repair_unverified')
     if not expiry['verified']:
         reasons.append('expiry_unverified')
     if expiry['immediate_failed']:
         reasons.append('residue_before_expiry')
     return dict(scope='synthetic_M099', policies=policies, prevention=policies['metadata_from_ingestion']['clean'],
-                offline=offline, expiry=expiry, stop=bool(reasons), reasons=reasons, outside_control=list(_OUTSIDE))
+                offline=offline, linked_repair=linked, expiry=expiry, stop=bool(reasons), reasons=reasons,
+                outside_control=list(_OUTSIDE))

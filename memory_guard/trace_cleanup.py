@@ -8,8 +8,9 @@ The caller must check all other layers and unaccounted traces independently.
 """
 from dataclasses import asdict, dataclass
 import json
+from pathlib import Path
 import re
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .hindsight import SourceSpec
 from .ledger import Ledger, fingerprint
@@ -26,6 +27,9 @@ class TraceReview:
     database: str
     rows: tuple[tuple[str, str, str], ...]
     unassigned: tuple[str, ...]
+    authority: str
+    previous: str
+    nonce: str
 
 
 def _check(test, reason):
@@ -95,6 +99,7 @@ def _change(row, spec, unassigned):
            record.get('bank_id') == bank and record.get('id') == key, 'trace identity mismatch')
     metadata = record.get('metadata')
     scope = dict(document_id=spec.document_id, revision=spec.revision, client=spec.scope.client,
+                 source_client=spec.scope.client, project_id=spec.scope.project,
                  project=spec.scope.project, bank_id=spec.bank_id)
     _check(isinstance(metadata, dict) and all(metadata.get(k, v) == v for k, v in scope.items()),
            'different document or scope')
@@ -120,16 +125,49 @@ async def _rows(conn, keys, *, lock=False):
 
 def _binding(ledger: Ledger, spec, privacy, turn_id, *, excluded):
     _check(ledger.scope == spec.scope and privacy.client == spec.scope.client, 'wrong project')
+    path = ledger.directory.parent / 'privacy.sqlite3'
+    opened = next(r[2] for r in privacy._db.execute('PRAGMA database_list') if r[1] == 'main')
+    _check(path.resolve(strict=True) == path == Path(opened).resolve(strict=True), 'wrong privacy authority')
+    identities = [(p.stat().st_dev, p.stat().st_ino) for p in (ledger.path, path)]
+    _check(all(inode for _, inode in identities), 'unknown local authority')
     ref = privacy.turn_ref(turn_key(spec.scope.project, turn_id))
     with ledger.connect() as db:
-        refs = db.execute('''SELECT DISTINCT json_extract(payload,'$.turn_ref') FROM events
-            WHERE claim=? AND json_extract(payload,'$.source')=?''', (spec.claim.key, spec.source))
-        _check([r[0] for r in refs] == [ref], 'ambiguous or missing source owner')
+        refs = db.execute('''SELECT DISTINCT claim,json_extract(payload,'$.turn_ref') FROM events
+            WHERE json_extract(payload,'$.source')=?''', (spec.source,))
+        _check([tuple(r) for r in refs] == [(spec.claim.key, ref)], 'ambiguous or missing source owner')
         if excluded and not db.execute('SELECT blocked(?)', (ref,)).fetchone()[0]:
             raise PermissionError('local exclusion missing')
         if excluded and not db.execute('SELECT 1 FROM privacy.blocked WHERE turn=?', (ref,)).fetchone():
             raise PermissionError('exclusion not committed')
-    return ref
+    return ref, fingerprint(identities)
+
+
+def _last_review(db, source):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trace_reviews'").fetchone():
+        return ''
+    row = db.execute('SELECT receipt FROM trace_reviews WHERE source=?', (source,)).fetchone()
+    return row[0] if row else ''
+
+
+def _consume(privacy, review, approved):
+    # Commit independently before dispatch. A failed or interrupted PostgreSQL
+    # write needs another review. A lost success permits a read-only retry.
+    with privacy._write():
+        db = privacy._db
+        _check(db.execute('SELECT 1 FROM blocked WHERE turn=?', (review.turn,)).fetchone(), 'exclusion lost')
+        if _last_review(db, review.source) != review.previous:
+            raise PermissionError('trace approval already used or superseded')
+        db.execute('CREATE TABLE IF NOT EXISTS trace_reviews(source TEXT PRIMARY KEY, receipt TEXT NOT NULL)')
+        db.execute('INSERT OR REPLACE INTO trace_reviews VALUES(?,?)', (review.source, approved))
+
+
+async def _unaccounted(conn, spec, keys):
+    # A residual outside the reviewed set stops this operation. Never expand
+    # its scope by matching text. Do not read out unrelated rows or identifiers.
+    escaped = json.dumps(spec.line, ensure_ascii=False)[1:-1]
+    return await conn.fetchval('''SELECT EXISTS (SELECT FROM public.llm_requests r
+        WHERE NOT (r.id=ANY($1::uuid[])) AND strpos(to_jsonb(r)::text, $2)>0)''',
+                               [UUID(k) for k in keys], escaped)
 
 
 async def review_traces(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, keys, *, ledger, unassigned=()):
@@ -139,11 +177,14 @@ async def review_traces(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, 
     _check(spec.line == f'{spec.claim.label()} = {spec.value}', 'requires an exact canonical record')
     _check(all(' / ' not in s and ' = ' not in s for s in asdict(spec.claim).values()),
            'ambiguous claim label')
-    ref = _binding(ledger, spec, privacy, turn_id, excluded=False)
+    ref, authority = _binding(ledger, spec, privacy, turn_id, excluded=False)
+    previous = _last_review(privacy._db, spec.source)
     _check(await conn.fetchval('SHOW transaction_read_only') == 'on', 'requires a read-only review')
     database = await _identity(conn, spec)
     rows = tuple(_change(r, spec, extra)[1] for r in await _rows(conn, keys))
-    return TraceReview(spec.source, spec.scope.client, ref, spec.bank_id, database, rows, extra)
+    _check(previous == _last_review(privacy._db, spec.source), 'another review was used')
+    return TraceReview(spec.source, spec.scope.client, ref, spec.bank_id, database, rows, extra,
+                       authority, previous, uuid4().hex)
 
 
 async def apply_review(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, review: TraceReview, *,
@@ -153,7 +194,7 @@ async def apply_review(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, r
     The trusted host, not a model, must authorize fingerprint(asdict(review)).
     A receipt here proves only the selected rows. It never certifies erasure.
     """
-    if (offline is not True or not isinstance(review, TraceReview)
+    if (offline is not True or not isinstance(review, TraceReview) or type(approved) is not str
             or approved != fingerprint(asdict(review))):
         raise PermissionError('explicit approval of this offline review required')
     key = turn_key(spec.scope.project, turn_id)
@@ -161,7 +202,8 @@ async def apply_review(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, r
             or (spec.source, spec.scope.client, privacy.turn_ref(key), spec.bank_id) != (
                 review.source, review.scope, review.turn, review.bank)):
         raise PermissionError('scope or exclusion changed')
-    _binding(ledger, spec, privacy, turn_id, excluded=True)
+    _, authority = _binding(ledger, spec, privacy, turn_id, excluded=True)
+    _check(authority == review.authority, 'local authority changed')
     keys = _ids(k for k, _, _ in review.rows)
     _check(keys and not conn.is_in_transaction(), 'separate transaction required')
     count = 0
@@ -169,6 +211,7 @@ async def apply_review(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, r
         await conn.execute('LOCK TABLE public.banks IN SHARE MODE NOWAIT')
         await conn.execute('LOCK TABLE public.llm_requests IN SHARE ROW EXCLUSIVE MODE NOWAIT')
         _check(await _identity(conn, spec) == review.database, 'database changed')
+        _check(await _unaccounted(conn, spec, keys) is False, 'unreviewed trace remains')
         records = await _rows(conn, keys, lock=True)
         for row, signature in zip(records, review.rows, strict=True):
             current = fingerprint(json.loads(row['body']))
@@ -177,6 +220,8 @@ async def apply_review(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, r
             _check(current == signature[1], 'trace changed since review')
             payload, pair = _change(row, spec, review.unassigned)
             _check(pair == signature, 'different trace edit')
+            if not count:
+                _consume(privacy, review, approved)
             status = await conn.execute('''UPDATE public.llm_requests SET input=$1::jsonb
                 WHERE id=$2 AND bank_id IS NOT DISTINCT FROM $3''',
                                         json.dumps(payload, ensure_ascii=False), row['id'], row['bank_id'])
@@ -184,5 +229,6 @@ async def apply_review(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, r
             count += 1
         for row, signature in zip(await _rows(conn, keys), review.rows, strict=True):
             _check(fingerprint(json.loads(row['body'])) == signature[2], 'trace verification failed')
+        _check(await _unaccounted(conn, spec, ()) is False, 'trace verification failed')
     return dict(reviewed=len(keys), changed=count, already_redacted=len(keys) - count,
                 unassigned=len(review.unassigned), requires_independent_scan=True)

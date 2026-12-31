@@ -41,12 +41,18 @@ class Pages:
     def _keys(db, page):
         return [r[0] for r in db.execute('SELECT claim FROM bindings WHERE page=? ORDER BY claim', (page,))]
 
+    def _scheduled(self, page):
+        """Restrict maintenance side effects without relaxing read-time invalidation."""
+        return True
+
     def reconcile(self):
         # A scheduled change, expiration or removal can invalidate a previously
         # published projection even when no new event was delivered.
         with self.ledger.connect(write=True) as db:
             for row in db.execute("SELECT page,evidence FROM pages WHERE status='verified'").fetchall():
                 page = row['page']
+                if not self._scheduled(page):
+                    continue
                 if row['evidence'] != fingerprint(self._project(db, page)):
                     db.execute("UPDATE pages SET status='stale' WHERE page=?", (page,))
                     db.execute("UPDATE jobs SET state='pending',reason='evidence_changed' "
@@ -57,7 +63,7 @@ class Pages:
         self.reconcile()
         with self.ledger.connect() as db:
             return [dict(r) for r in db.execute("SELECT * FROM jobs WHERE state='pending' ORDER BY due,rev")
-                    if not due_only or r['due'] <= self.ledger.clock()]
+                    if self._scheduled(r['page']) and (not due_only or r['due'] <= self.ledger.clock())]
 
     def _project(self, db, page):
         now = self.ledger.clock()

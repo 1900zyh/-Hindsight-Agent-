@@ -6,7 +6,9 @@ authorization and schedules expire(). No arbitrary database path or SQL is
 accepted. Only this directory's six layers and linked preferences are covered.
 Other ledgers, Hindsight servers, transcripts, filesystem snapshots and media
 sanitization are outside this adapter. The privacy authority stays independent
-of the snapshot and must never be rolled back with it.
+of the snapshot and must never be rolled back with it. Legacy v1 directories
+lack an authority file binding and an independent record of source edges.
+They cannot be upgraded safely from the contents of a snapshot alone.
 """
 from __future__ import annotations
 
@@ -41,6 +43,14 @@ def _read(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
+def _authority_id(privacy):
+    path = Path(privacy._db.execute('PRAGMA database_list').fetchone()[2])
+    stat = path.stat()
+    if not stat.st_ino or not path.is_file() or path.resolve(strict=True) != path or stat.st_nlink != 1:
+        raise ValueError('expected a dedicated privacy database')
+    return fingerprint([stat.st_dev, stat.st_ino])
+
+
 class LocalCopies:
     """One immutable record per layer and turn. Use a new turn for revisions."""
 
@@ -50,28 +60,31 @@ class LocalCopies:
         self.policy = _read(self.root / 'policy.json')
         scope = Scope(privacy.client, project)
         days = self.policy['backup_days']
-        if (self.policy['format'] != 'memory-guard-local-v1'
+        if (self.policy['format'] != 'memory-guard-local-v2'
                 or self.policy['scope'] != fingerprint([scope.client, scope.project])
                 or type(days) is not int or days <= 0
                 or privacy.allowed(self.policy['authority'])):
             raise ValueError('wrong local copy policy or privacy authority')
         self.online = self.root / 'online'
         self.required = self.root / 'required'
+        self.lineage = self.root / 'lineage.json'
 
     @classmethod
     def create(cls, directory, privacy: PrivacyStore, project: str, *, backup_days: int, clock=time.time):
         scope = Scope(privacy.client, project)
         if type(backup_days) is not int or backup_days <= 0:
             raise ValueError('expected positive whole days')
+        database = _authority_id(privacy)
         root = Path(directory)
         root.mkdir(mode=0o700)
         (root / 'online').mkdir()
         (root / 'required').mkdir()
+        _write_new(root / 'lineage.json', [])
         # An opaque control key outside the project turn_key namespace ties a
         # reopened directory to its authority, even for two same-client stores.
         authority = 'local-copies/' + uuid4().hex
         privacy.block(authority)
-        _write_new(root / 'policy.json', dict(format='memory-guard-local-v1', authority=authority,
+        _write_new(root / 'policy.json', dict(format='memory-guard-local-v2', authority=authority, database=database,
                    scope=fingerprint([scope.client, scope.project]), backup_days=backup_days))
         return cls(root, privacy, project, clock=clock)
 
@@ -90,16 +103,42 @@ class LocalCopies:
             if marker.is_symlink() or not marker.is_file():
                 raise ValueError('invalid exclusion marker') from None
 
+    def _check_lineage(self):
+        # A copy can share the sentinel, and an in-place rollback can even
+        # preserve the file ID. Require every published edge independently.
+        self._directory(self.required)
+        if self.policy['database'] != _authority_id(self.privacy) or self.privacy.allowed(self.policy['authority']):
+            raise ValueError('local privacy authority changed')
+        edges = _read(self.lineage)
+        if not isinstance(edges, list) or any(
+                not isinstance(edge, list) or len(edge) != 2 or not self.privacy._db.execute(
+                    'SELECT 1 FROM lineage WHERE parent=? AND child=?', edge).fetchone() for edge in edges):
+            raise ValueError('privacy authority lacks published lineage')
+        return {tuple(edge) for edge in edges}
+
+    def _remember(self, edges, ref):
+        # Include ancestors registered outside this directory. Commit the
+        # opaque witness before publishing even the first derived file.
+        parents = set(map(tuple, self.privacy._db.execute('''
+            WITH RECURSIVE sources(ref) AS (
+                SELECT ? UNION SELECT parent FROM lineage JOIN sources ON child=ref
+            ) SELECT parent,child FROM lineage JOIN sources ON child=ref''', (ref,))))
+        if not parents.issubset(edges):
+            with tempfile.TemporaryDirectory(dir=self.root) as work:
+                staged = Path(work) / 'lineage.json'
+                _write_new(staged, sorted(edges | parents))
+                staged.replace(self.lineage)
+
     @contextmanager
     def _current(self):
         # An old copy of the right privacy DB still carries the authority key,
         # but lacks later exclusions recorded independently of the backup.
         with self.privacy._write():
-            self._directory(self.required)
+            edges = self._check_lineage()
             for marker in self.required.iterdir():
                 if not re.fullmatch('[0-9a-f]{64}', marker.name) or self._visible(marker.name):
                     raise ValueError('privacy authority predates a required exclusion')
-            yield
+            yield edges
 
     def _path(self, layer, ref):
         if layer not in _LAYERS or not re.fullmatch('[0-9a-f]{64}', ref):
@@ -115,14 +154,18 @@ class LocalCopies:
         parents = tuple(turn_key(self.project, s) for s in sources)
         if layer != 'original' and not parents:
             raise ValueError('missing derivation sources')
+        # Reject stale stores before guard can change the authority.
+        with self._current():
+            self._directory(self.online)
         clean = self.privacy.guard(key, text, sources=parents)
         if clean is None:
             return False
         # Serialize publication against the exclusion commit across processes.
-        with self._current():
+        with self._current() as edges:
             self._directory(self.online)
             if not self.privacy.allowed(key, sources=parents):
                 return False
+            self._remember(edges, self.privacy.turn_ref(key))
             _write_new(path, clean)
             return True
 
@@ -151,7 +194,7 @@ class LocalCopies:
         # Persist the expected root before erase commits. A crash in the gap
         # blocks publication until the same authorized operation is retried.
         with self.privacy._write():
-            self._directory(self.required)
+            self._check_lineage()
             self._require_exclusion(self.privacy.turn_ref(key))
 
         def purge(layer, refs):
@@ -222,7 +265,7 @@ class LocalCopies:
         target = requested.parent.resolve(strict=True) / requested.name
         if os.path.lexists(target) or target.is_relative_to(self.root):
             raise ValueError('expected a new directory outside the live store')
-        with self._current(), tempfile.TemporaryDirectory(dir=target.parent) as work:
+        with self._current() as edges, tempfile.TemporaryDirectory(dir=target.parent) as work:
             manifest, records = self._snapshot()
             if instant(self.clock()) >= manifest['expires']:
                 raise ValueError('snapshot expired')
@@ -233,6 +276,7 @@ class LocalCopies:
             for marker in self.required.iterdir():
                 (stage / 'required' / marker.name).touch()
             _write_new(stage / 'policy.json', self.policy)
+            _write_new(stage / 'lineage.json', sorted(edges))
             for layer, rows in records.items():
                 for ref, text in rows.items():
                     name = self._path(layer, ref).name
@@ -245,7 +289,7 @@ class LocalCopies:
 
     def expire(self):
         """Remove this dedicated snapshot only when the host runs due retention work."""
-        with self.privacy._write():
+        with self._current():
             self._directory(self.root)
             manifest, _ = self._snapshot()
             if instant(self.clock()) < manifest['expires']:

@@ -12,6 +12,18 @@ from unittest.mock import patch
 from .pg_refresh import _cluster
 
 
+def restrict_network(port):
+    def offline(event, args):
+        if event == 'socket.connect' and args[1][:2] != ('127.0.0.1', port):
+            if sys._getframe(1).f_code is getattr(socket.socketpair, '__code__', None):
+                return
+            raise PermissionError('Only the isolated PostgreSQL port is allowed')
+        if event == 'socket.getaddrinfo' and args[0] not in (None, '127.0.0.1'):
+            raise PermissionError('DNS disabled for this test')
+
+    sys.addaudithook(offline)
+
+
 def run_isolated(case, description, *, metadata=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--pg-bin', required=True, type=Path)
@@ -28,17 +40,10 @@ def run_isolated(case, description, *, metadata=False):
         environment['HINDSIGHT_API_LLM_TRACE_DETAIL'] = 'metadata'
     with patch.dict(os.environ, environment, clear=True), _cluster(options.pg_bin.resolve()) as database:
         case.database = database
+        case.pg_bin = options.pg_bin.resolve()
         os.environ.update({key: str(database[0].parent) for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA')})
 
-        def offline(event, args):
-            if event == 'socket.connect' and args[1][:2] != ('127.0.0.1', database[1]['port']):
-                if sys._getframe(1).f_code is getattr(socket.socketpair, '__code__', None):
-                    return
-                raise PermissionError('Only the isolated PostgreSQL port is allowed')
-            if event == 'socket.getaddrinfo' and args[0] not in (None, '127.0.0.1'):
-                raise PermissionError('DNS disabled for this test')
-
-        sys.addaudithook(offline)
+        restrict_network(database[1]['port'])
         logging.basicConfig(level=logging.ERROR)
         program = unittest.main(argv=[sys.argv[0]], verbosity=2, exit=False)
         if not program.result.wasSuccessful() or program.result.skipped:

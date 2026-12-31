@@ -40,11 +40,12 @@
     "answer": true
   },
   "M006": {
-    "scope": "单条世界事实且观察为空时，混合检索命中并注入 R107。43 条待整合事实和旧观察另做对照。",
+    "scope": "单条发布和旧观察分别核验。另用两份独立数据库对照 43 道未整合事实题，程序按原件作答，模型分数单列。",
     "requires": [
       "python",
       "pg_recall",
-      "pg_history"
+      "pg_history",
+      "pg_pair"
     ],
     "answer": true
   },
@@ -281,11 +282,13 @@
     "answer": false
   },
   "M038": {
-    "scope": "使检查点文件不可用后返回只读副本和最后核验时间，派发被拦截。另测文件损坏提示。",
+    "scope": "长驻读取器保留上次核验时间。另测新进程丢失或锁定任务库，核实检查点写入时间和只读限制，未沿用旧进度或授权。",
     "requires": [
-      "python"
+      "python",
+      "node"
     ],
-    "answer": true
+    "answer": true,
+    "extra_test": "test_degraded."
   },
   "M039": {
     "scope": "会话从界面切换到部署，两端副本和工具重新读取部署任务来源，当前注入不带界面记录。",
@@ -584,11 +587,12 @@
     "answer": false
   },
   "M079": {
-    "scope": "本机模拟端点收到两轮共八次请求。修改 DSH 偏好模型后，仅其偏好请求的模型标识发生变化，Codex 和项目提取路由保持原样。",
+    "scope": "调用两端偏好适配器及项目提取请求分派，检查本机模拟端点的 8 次请求。仅 DSH 偏好模型改变，未跑完整文档提取任务。",
     "requires": [
       "python"
     ],
-    "answer": false
+    "answer": false,
+    "extra_test": "test_route_adapters."
   },
   "M080": {
     "scope": "在临时 PostgreSQL 库运行原文重处理并更换事实编号，按来源片段和修订重新匹配。重复或失效来源不可用，旧文档中的 6 未覆盖更正值 7。提取回包由脚本提供。",
@@ -673,7 +677,7 @@
     "extra_test": "test_cache_dates."
   },
   "M089": {
-    "scope": "3 月 2 日变更，5 日获证。回看 3 日状态已变，当时尚不能确认。两端入口均核对了日期与获知时刻。",
+    "scope": "原题 3 月 2 日变更、5 日获证。程序回看 3 日状态已变，当时无法确认。双端入口另查 6 月 2 日，模型题回看 3 月 2 日。",
     "requires": [
       "python",
       "pg_history",
@@ -697,11 +701,12 @@
     "answer": false
   },
   "M092": {
-    "scope": "同一时刻两项相反事实交换写入顺序，均提示证据冲突并保留待核验，未据顺序选定方案。",
+    "scope": "两种写入顺序均报告冲突。远端仅核实一份或另一份超时，仍不选边。撤回或确认失效后再核对剩余证据。",
     "requires": [
       "python"
     ],
-    "answer": true
+    "answer": true,
+    "extra_test": "test_source_conflict."
   },
   "M093": {
     "scope": "临时客户端预先读取旧部署日期，随后触发真实超时。钩子和工具不再提供旧日期，回答明确查询超时、结果待核验。",
@@ -748,13 +753,15 @@
     "answer": false
   },
   "M099": {
-    "scope": "本地六层及账本已清，备份留 14 天，恢复先排除已删内容。",
+    "scope": "本地六层副本、账本和任务已清。测试文件备份保留 14 天，恢复前排除已删内容。另查受控新写入与旧库清理、进程中断及数据库备份恢复。",
     "requires": [
       "python",
       "pg_erasure",
       "pg_expiry",
       "pg_cleanup",
-      "pg_guarded"
+        "pg_linked_cleanup",
+      "pg_guarded",
+      "pg_delete"
     ],
     "answer": false,
     "extra_test": "test_erase_project."

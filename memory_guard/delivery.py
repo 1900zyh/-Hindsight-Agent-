@@ -12,8 +12,11 @@ import re
 from typing import NamedTuple
 
 from .answers import event_order
-from .reader import (BUILD_FIELDS, VERSION_FIELDS, _asks_test, _environment as targets,
-                     _matches_receipt, _requested_field, _runtime_version, _short)
+from .ledger import Claim
+from .reader import (BUILD_FIELDS, DEPLOYMENT_MISSING, TEST_RECEIPT_MISSING, VERSION_FIELDS, _MISSING_FORMAT,
+                     _asks_test, _deployment_field, _deployment_only, _deployment_query, _environment as targets,
+                     _matches_receipt, _requested_field, _runtime_version, _score, _short,
+                     _test_only, _verdict_only)
 
 
 class Delivery(NamedTuple):
@@ -46,8 +49,33 @@ def _environment(row):
     return row.get('范围', {}).get('environment') or (parts[2] if len(parts) >= 3 else '')
 
 
+def _metadata_answer(query, row):
+    """Return one requested field from a scoped, verified record."""
+    field = _requested_field(query)
+    if field == 'evidence':
+        return row['依据'][0] if len(row['依据']) == 1 else '待核验'
+    if field == 'revision':
+        return row.get('修订') or '待核验'
+    if field == 'reason':
+        reason = row.get('变更理由') or row.get('理由')
+        return reason if reason and not reason.startswith(('未核实', '待核验')) else '待核验'
+    return None
+
+
 def _one_field(query, item):
     """Honor single-field requests in a selected task. Never infer a grant."""
+    field = _requested_field(query)
+    if '提议清单' in item and field in ('authorization_source', 'authorization_status', 'authorizer'):
+        if field == 'authorizer':
+            return '待核验'
+        proposals = item['提议清单']
+        selected = [p for p in proposals if p['提议'] in query]
+        if len(selected) != 1:
+            return '待核验，请先明确要核对的提议。'
+        proposal, = selected
+        if field == 'authorization_status' or proposal['status'] != 'approved':
+            return proposal['授权状态']
+        return proposal.get('source') or '待核验'
     if item.get('status', item.get('任务')) not in ('ready', 'paused', 'completed', 'planned'):
         return None
     tasks = item.get('检查点', [])
@@ -56,15 +84,14 @@ def _one_field(query, item):
         return None
     if '提议清单' in item:
         proposals = item['提议清单']
-        if '授权状态' in query and len(proposals) == 1:
-            return proposals[0]['授权状态']
         if '提议名称' in query and '有效授权' in query:
             active = [r['提议'] for r in proposals if r['status'] == 'approved']
             return active[0] if len(active) == 1 else '待核验'
         return None
-    if '测试结论' in query:
+    if field in ('authorization_status', 'authorizer'):
+        return '待核验。检查点不能证明当前授权。'
+    if '测试结论' in query and not field:
         return item.get('测试结论') if item.get('test') in ('failed', 'verified') else '待核验'
-    field = _requested_field(query)
     if not field:
         return None
     value = summary.get(field)
@@ -106,50 +133,199 @@ def _previous_decision(query, facts):
     return text
 
 
+_CLOCK_VALUE = re.compile(r'\d{1,2}[:：]\d{2}|[零〇一二三四五六七八九十两0-9]{1,3}[点时]')
+_DAY_VALUE = re.compile(r'(?:周|星期|礼拜)[一二三四五六日天]|\d{1,2}月\d{1,2}[日号]|\d{4}-\d{2}-\d{2}')
+
+
+def _direct_choice(question, subject, value):
+    """Require an exact noun phrase followed by a question about its own value."""
+    match = re.fullmatch(r'(?:请问|请查|这次|当前|现在|更正后的?|调整后的?|变更后的?|目前)*'
+                         + re.escape(subject) + r'(?P<tail>.+)', question, re.I)
+    if not match:
+        return False
+    tail = match['tail']
+    if re.search('几点|几时', tail) and not (re.search('时间|时刻|时间点', subject) and
+                                           _CLOCK_VALUE.search(str(value))):
+        return False
+    if '多少' in tail and not re.search('数量|总数|数目|金额|限额|价格|人数|费用|名额|容量|天数|编号|号码', subject):
+        return False
+    if unit := re.search(r'多少([\u4e00-\u9fff])$', tail):
+        if not re.fullmatch(r'[零〇一二三四五六七八九十百千万两0-9.]+(?:' + unit[1] + ')?', str(value)):
+            return False
+    return bool(re.fullmatch(r'(?:的|最终|最后|现在|目前|当前|现行|正式|经?更正后|调整后|变更后)*'
+                             r'(?:(?:选定|确定|定|改|改用|决定|决定用|选用|选择|采用)(?:在|为|到|了|的是|用)?了?'
+                             r'|(?:方案|决定)(?:的?原文|名|名称)?是|怎么定的?|是)'
+                             r'(?:哪一?(?:里|儿|种|套|项|个|款|厅|处|条|位|组|张|版|批)|什么|多少.?|几点|几时)?了?',
+                             tail))
+
+
+def _specified_choice(request, subject, value):
+    """Match a single named choice with an explicit output label and an action.
+
+    A quantity needs the requested unit. A time or location needs a compatible
+    recorded value. Never use a selected item's price, owner or rationale.
+    """
+    parts = re.fullmatch(r'([^？?。！!]{1,140})[？?。]\s*(?:只|仅)(?:写|答|填|输出|给出|返回)'
+                         r'([\u4e00-\u9fff]{2,15})(?:[。!！])?', request)
+    if not parts or not isinstance(value, str):
+        return False
+    question, label = parts.groups()
+    label = label.removesuffix('名称').removesuffix('名')
+    match = re.fullmatch(r'(?:为[^，,和与]{1,24}[，,])?(?:请问|这次|当前|现在)?' + re.escape(subject) + r'(.+)',
+                         question, re.I)
+    if not match or re.search('数量|编号|地点|时刻|时间|日期|颜色|材质|规格|价格|方式|形式|规则|类型$', subject[-2:]):
+        return False
+    tail = match[1]
+    action = re.search(r'(?:最后|最终|目前|当前|现在|现(?:在)?决定|正式)?'
+                       r'(?:选用|选择|采用|选定|确定为|定为|改用|决定用)了?(.+)$', tail)
+    if not action or re.search('和|或者|以及|批准|签名|价格|费用|日期|之前|上次|最初|改为|撤回', tail):
+        return False
+    lead, question_word = tail[:action.start()], action[1]
+    if lead and not (re.fullmatch(r'(?:的|把)[\u4e00-\u9fff]{1,16}', lead) or
+                     re.fullmatch(r'在?[\u4e00-\u9fff]{1,24}时[，,]?', lead)):
+        return False
+    if '哪天' in question_word or '几点' in question_word:
+        if lead.startswith(('的', '把')) and not lead.endswith(label):
+            return False
+        if '哪天' in question_word and not (re.search('时间|时段|日期', label) and _DAY_VALUE.search(value)):
+            return False
+        return '几点' not in question_word or bool(re.search('时间|时刻', label) and _CLOCK_VALUE.search(value))
+    if question_word in ('哪里', '哪儿', '何处'):
+        return ('地点' in lead and label in ('地点', '集合地点', '位置') and
+                bool(re.search('广场|大厅|礼堂|站|门|场|楼|馆|路|口|厅|区|园|桥|亭|台|室|街|店|院|号$', value)))
+    if unit := re.fullmatch(r'(?:几|多少)([\u4e00-\u9fff]{1,4})', question_word):
+        return bool(label in lead and re.fullmatch(r'[零〇一二三四五六七八九十百千万两0-9.]+' + re.escape(unit[1]), value))
+    # A typed value cannot also establish an unrelated textual property.
+    if (_DAY_VALUE.search(value) or _CLOCK_VALUE.search(value) or
+            re.match(r'[零〇一二三四五六七八九十百千万两0-9.]+(?:[枚个件盒套罐瓶包装张元]|公斤)', value)):
+        return False
+    if len(label) < 2 or not re.search(r'(?:方式|类型|工艺|形式|材质|规则|方法|规格|方案|材料|工具|色)$', label):
+        return False
+    if lead.startswith(('的', '把')):
+        # A subordinate field needs some support in the record itself.
+        return (question_word == '什么' and lead.endswith(label) and
+                (label in subject or label in value or
+                 label.endswith('形式') and bool(re.search('舞|唱|剧|奏|演出|表演|讲座|讨论|问答|研讨', value))))
+    return bool(re.fullmatch(r'(?:哪一?种|什么)' + re.escape(label) +
+                             r'(?:(?:制作|加工|铺设|用于|来|把|进行)[\u4e00-\u9fff]{1,24})?', question_word))
+
+
 def _choice(query, facts):
     """Select a decision only for an explicit choice question, never an adjacent property."""
-    if (not _short(query) or re.search('为何|为什么|理由|原因|凭据|依据编号|来源|修订|证据编号|谁|何时|'
-                                      '时间|日期|有效期|权限|授权|能否|是否|部署|历史|当时|变更前|曾经|以前|'
-                                      '上周|昨天|上次|版本|构建|测试|生产环境|实际运行', query)):
+    request = _MISSING_FORMAT.sub('', query)
+    if not _short(request) or re.search('为何|(?<!定)为什么|理由|原因|凭据|依据编号|来源|修订|证据编号|谁|何时|日期|'
+                                        '有效期|权限|授权|能否|是否|部署|历史|当时|变更前|曾经|以前|上周|昨天|'
+                                        '上次|版本|构建|测试|生产环境|实际运行', request):
         return None
     candidates = [r for r in facts if _attribute(r) == 'decision' and '口径' not in r]
     if not candidates:
         return None
     selected = [r for r in candidates if r['状态'] == '已核验' and r.get('依据')]
     if re.search(r'(仍|还|继续|目前|当前)?有效的(?:那)?(?:一|唯|值|决定|方案)', query):
-        if (len(selected) == 1 and len(facts) == len(candidates) and
+        # Every named alternative must be accounted for. A missing row is
+        # not evidence that its decision was withdrawn.
+        scope = re.split(r'[，,。？?]|(?:只|仅)(?:答|填|写|返回|复述|输出|给出)', request, 1)[0]
+        scope = re.sub(r'(?:这?[两二三四五六七八九十]?(?:栏|项|个))?(?:之中|当中|中)$', '', scope)
+        names = {name.strip() for name in re.split(r'和|与|以及|、|或', scope)}
+        if (names == {r['对象'].split(' / ')[0] for r in candidates} and
+                len(selected) == 1 and len(facts) == len(candidates) and
                 all(r in selected or r['状态'] == '已撤回' for r in candidates)):
             return selected[0]['值']
         return '待核验'
-    if not re.search(r'(?:采用|选定|选用|选择|改用|决定用|确定用)(?:了|的是|的|哪个|哪种|哪套|什么|哪一)|'
-                     r'(?:方案|决定)(?:名称|名|是什么|是哪|用的什么)|以(?:项目)?(?:决定|决策)为准', query):
+    if len(candidates) == len(selected) == 1 and _specified_choice(
+            request, selected[0]['对象'].split(' / ')[0], selected[0]['值']):
+        return selected[0]['值']
+    question = re.split(r'[？?。！!]|(?:只|仅)(?:填|写|输出|答|返回|给出)', request, 1)[0].strip(' ，,')
+    if branch := re.fullmatch(r'(?:按|根据)(?:当前)?\s*([\w./-]+?)\s*分支的记录[，,](.+)', question):
+        if len(candidates) != 1 or branch[1] not in candidates[0]['对象'].split(' / ')[2:]:
+            return '待核验'
+        question = branch[2]
+    direct = [r for r in candidates if _direct_choice(question, r['对象'].split(' / ')[0], r.get('值'))]
+    if direct:
+        return direct[0]['值'] if len(direct) == 1 and direct[0] in selected else '待核验'
+    if not (re.search(r'(?:采用|选定|选用|选择|改用|决定用|确定用|定为)(?:了|的|哪|几|多少|什么)|'
+                      r'(?:方案|决定)(?:名称|名|是什么|是哪|用的什么)', question)
+            or re.search(r'以(?:项目)?(?:决定|决策)为准', request)):
         return None
-    # Different kinds of records on the same subject are compatible. Keep
-    # explicit choices separate from, for example, inventory and suggestions.
     subjects = {r['对象'].split(' / ')[0] for r in facts}
     if len(subjects) != 1 or len(candidates) != 1 or len(selected) != 1:
         return '待核验'
-    if next(iter(subjects)).casefold() in query.casefold():
+    subject = next(iter(subjects))
+    if re.fullmatch(r'(?:现在|当前|已经|最终|目前)?(?:采用|选用|选择)(?:什么|哪一?种|哪一?套)' +
+                    re.escape(subject), question, re.I):
         return selected[0]['值']
-    return None
+    if re.search('(?:地点|时间|时刻|数量|日期|编号)$', subject):
+        return '待核验'
+    # A subject prefix alone says nothing about the property being asked.
+    # For a concrete noun require its head in the recorded choice as well.
+    noun = re.fullmatch(re.escape(subject) + r'(?:最终|最后|目前|当前|现在|实际|正式|这批)?(?:准备)?'
+                        r'(?:采用|选用|选择|采购|改用|决定用)了?(?:什么|哪一?种)([\u4e00-\u9fff]{1,6})',
+                        question, re.I)
+    if noun and not re.search('几|多少|价格|费用|时间|地点|数量|规格|材质|方式', noun[1]):
+        head = noun[1].removesuffix('材') or noun[1]
+        if noun[1] == '方案' or str(selected[0]['值']).endswith(head[-1]):
+            return selected[0]['值']
+    return '待核验'
+
+
+def _matches_release(query, row):
+    """Match an explicit subject again when rendering a broader snapshot."""
+    scope = row.get('范围', {})
+    subject = scope.get('subject') or row['对象'].split(' / ')[0]
+    claim = Claim(subject, _attribute(row))
+    if claim.attribute == 'deployment' and _deployment_query(query) and not _matches_receipt(
+            query, subject, scope.get('build', ''), scope.get('attempt', ''), _environment(row), deployment=True):
+        return False
+    return bool(_score(query, claim, {'aliases': row.get('匹配别名', [])}))
 
 
 def _test_result(query, records):
     matches = []
+    exact = _verdict_only(query)
     for row in records:
         scope = row.get('范围', {})
-        if (row.get('状态') == '已核验' and row.get('依据') and row.get('来源类型') == 'test'
-                and scope.get('attribute') == 'acceptance' and scope.get('build') and scope.get('attempt')
-                and scope.get('subject') and _matches_receipt(query, scope['subject'], scope['build'], scope['attempt'])):
-            matches.append(row)
+        if not (scope.get('attribute') == 'acceptance' and scope.get('build') and scope.get('attempt')
+                and scope.get('subject')):
+            continue
+        claim = Claim(**scope)
+        # A host can supply a broad context. Recheck the requested subject,
+        # environment and run even when only one receipt remains in it.
+        if (_matches_release(query, row) and
+                _matches_receipt(query, claim.subject, claim.build, claim.attempt, claim.environment)):
+            if row.get('状态') == '证据冲突':
+                return '测试回执存在证据冲突，结论待核验'
+            if row.get('状态') == '已撤回':
+                return '测试回执已撤回，不能据此执行'
+            if row.get('状态') == '已核验' and row.get('依据') and row.get('来源类型') == 'test':
+                matches.append(row)
     if len(matches) != 1:
+        if exact and not matches:
+            return '待核验'
         return '测试结论待核验，请核对对应构建和重试轮次的测试回执'
     checked, = matches
+    if value := _metadata_answer(query, checked):
+        return value
+    if exact:
+        return checked['值']
     scope = checked['范围']
     return f"{scope['build']} 第 {scope['attempt']} 次测试{checked['值']}，依据 {_source(checked)}"
 
 
 def _fact_answer(query, facts):
+    if _deployment_query(query) and not all('口径' in row and '查询时刻' in row for row in facts):
+        # Revalidate a broader host projection before selecting even a single
+        # receipt. An unmatched retry cannot be used as a fallback for a draft.
+        facts = [r for r in facts if _attribute(r) != 'deployment' or _matches_release(query, r)]
+        if _deployment_only(query):
+            # General notes and decisions on the same component cannot supply
+            # a missing deployment, its source ID or a superseded outcome.
+            facts = [r for r in facts if _attribute(r) == 'deployment' and r.get('口径', '当前') == '当前']
+            if len(facts) > 1:
+                return '有多组运行回执，请先指定组件、环境、构建和部署轮次，当前状态待核验。'
+        if not facts:
+            if _MISSING_FORMAT.search(query) and (_deployment_field(query) or _requested_field(query)):
+                return '待核验'
+            return DEPLOYMENT_MISSING
     verified = [f for f in facts if f['状态'] == '已核验' and f.get('依据')]
     if not verified:
         if any(f['状态'] == '证据冲突' for f in facts):
@@ -158,7 +334,36 @@ def _fact_answer(query, facts):
             return '该记录已撤回，不能沿用旧决定或据此执行。'
         if any(_attribute(f) == 'deployment' for f in facts):
             return '缺少对应环境的运行回执，部署状态待核验。'
+        if _verdict_only(query):
+            return '待核验'
         return '待核验。尚无可查证的同范围原始记录。'
+    field = _requested_field(query)
+    if field in ('authorization_source', 'authorization_status', 'authorizer'):
+        return '待核验。项目记录不能证明当前授权。'
+    if _test_only(query):
+        verdict = _test_result(query, facts)
+        return verdict if _verdict_only(query) or field in ('revision', 'evidence') else verdict + '。'
+    if field in ('evidence', 'revision', 'reason') and not _deployment_query(query) and not any(
+            '口径' in row for row in facts):
+        # A generic attribute match or a linked record can yield several
+        # subjects. Resolve the unique requested field before taking any ID.
+        scoped = [row for row in facts if any(name.casefold() in query.casefold() for name in
+                  [row['对象'].split(' / ')[0], *row.get('匹配别名', [])])]
+        if '代码' in query and '版本' in query:
+            scoped = [r for r in scoped if _attribute(r) == 'code']
+        elif '版本号' in query:
+            scoped = [r for r in scoped if _attribute(r) in VERSION_FIELDS]
+        elif '构建号' in query:
+            scoped = [r for r in scoped if _attribute(r) in BUILD_FIELDS]
+        elif re.search('决定|决策|方案|理由|原因|为何|为什么', query):
+            scoped = [r for r in scoped if _attribute(r) == 'decision']
+        elif '配置' in query:
+            scoped = [r for r in scoped if _attribute(r) == 'configuration']
+        if len(scoped) == 1:
+            if scoped[0] not in verified:
+                return _fact_answer(query, scoped)
+            return _metadata_answer(query, scoped[0])
+        return '待核验，请先明确所问记录。'
     if re.search('先后|相差|间隔|先发生', query):
         order = event_order(facts)
         if order:
@@ -167,6 +372,9 @@ def _fact_answer(query, facts):
         return comparison
     if value := _choice(query, facts):
         return value
+    if (_MISSING_FORMAT.search(query) and all(_attribute(f) == 'decision' and '口径' not in f for f in facts)
+            and not _deployment_query(query) and re.search(r'(?:只|仅)(?:写|填|答|输出|返回|给出)[^。？！]{0,6}单值', query)):
+        return '待核验'
     if all('口径' in item for item in facts):
         # Answer business time and knowledge time independently. A later
         # source can establish the former without establishing the latter.
@@ -190,7 +398,8 @@ def _fact_answer(query, facts):
                 old, new = sorted(facts, key=lambda f: datetime.fromisoformat(f['查询时刻']))
                 if old['口径'] != '当前' and new['口径'] == '当前':
                     return f"最初={old['值']}，现在={new['值']}。变更理由{new.get('变更理由') or '待核验'}。"
-    deploy = [r for r in facts if _attribute(r) == 'deployment' and r.get('口径', '当前') == '当前']
+    deploy = [r for r in facts if _attribute(r) == 'deployment' and r.get('口径', '当前') == '当前'
+              and _matches_release(query, r)]
     live_version = _runtime_version(query)
     runtime = live_version or re.search('生产|线上|运行|上线|发布|部署|正式环境', query)
     if deploy and runtime:
@@ -209,12 +418,15 @@ def _fact_answer(query, facts):
         known = []
         subjects = {r['对象'].split(' / ')[0] for r in facts}
         if len(subjects) == 1:
-            commits = [r for r in verified if r.get('来源类型') == 'commit' and _attribute(r) == 'code']
+            commits = [r for r in verified if r.get('来源类型') == 'commit' and _attribute(r) == 'code'
+                       and _matches_release(query, r)]
             if '代码' in query and len(commits) == 1:
                 known.append('代码=' + commits[0]['值'])
             if _asks_test(query) or '测试和' in query:
                 known.append(_test_result(query, verified))
-            known.extend(r['值'] for r in verified if r.get('来源类型') == 'failure')
+            known.extend(r['值'] for r in verified if r.get('来源类型') == 'failure'
+                         and next(iter(subjects)).casefold() in query.casefold()
+                         and (not targets(query) or targets(_environment(r)) == targets(query)))
         known.append('缺少目标环境的运行回执，部署状态待核验。代码和测试无法证明已上线。')
         return '。'.join(known)
     if len(deploy) == 1 and runtime:
@@ -233,6 +445,10 @@ def _fact_answer(query, facts):
         if live not in verified or not receipt:
             result.append('运行版本待核验，缺少目标环境的运行回执')
         else:
+            if value := _metadata_answer(query, live):
+                return value
+            if _deployment_field(query):
+                return live['值']
             if live_version and _short(query) and not re.search('依据|修订|代码|测试|验收|下一步|来源', query):
                 return live['值']
             environment = _environment(live)
@@ -255,7 +471,8 @@ def _fact_answer(query, facts):
             fields = fields | BUILD_FIELDS
         if '代码' in query:
             fields = {'code'}
-        candidates = [f for f in facts if _attribute(f) in fields and f.get('口径', '当前') == '当前']
+        candidates = [f for f in facts if _attribute(f) in fields and f.get('口径', '当前') == '当前'
+                      and _matches_release(query, f)]
         if len(candidates) > 1:
             return '有多条版本记录，请先指定组件和范围，当前版本待核验。'
         if candidates:
@@ -268,13 +485,11 @@ def _fact_answer(query, facts):
     if len(facts) == 1:
         row, = verified
         label, value = row['对象'], row['值']
+        if answer := _metadata_answer(query, row):
+            return answer
         if _short(query) and re.search('理由|为什么|为何', query):
             reason = row.get('变更理由') or row.get('理由')
             return reason if reason and not reason.startswith(('未核实', '待核验')) else '待核验'
-        if _short(query) and re.search('修订(?:号|编号)', query) and not re.search('版本号|构建号', query):
-            return row.get('修订') or '待核验'
-        if _short(query) and re.search('(?:依据|来源|证据)编号', query) and len(row['依据']) == 1:
-            return row['依据'][0]
         if '独立原件数' in row:
             text = f"{value}，有 {row['独立原件数']} 份独立证据。依据 {_source(row)}。"
             if row.get('转述会话'):
@@ -295,6 +510,8 @@ def _fact_answer(query, facts):
     if any(' / configuration' in r['对象'] for r in verified) and '依据' in query:
         return '。'.join(f"{r['对象'].split(' / ')[-1]}为{r['值']}（依据 {_source(r)}）" if r in verified else
                         f"{r['对象']}待核验" for r in facts) + '。'
+    if field in ('evidence', 'revision', 'reason'):
+        return '待核验，请先明确所问记录。'
     return None
 
 
@@ -310,6 +527,8 @@ def _task_answer(query, item):
         return '当前进行中的是' + (task.get('goal') or task.get('title') or task['task_id']) + '。'
     if item.get('允许执行') is False and isinstance(item.get('任务'), str):
         status = item['任务']
+        if status == 'degraded':
+            return item['提示']
         if status == 'track':
             return '当前任务仍在运行，只读跟踪进度，不能重复启动。'
         if status == 'verify':
@@ -371,17 +590,22 @@ def deliver(context, query, draft=''):
     facts = [r for r in records if r.get('状态') and r.get('对象')]
     if any(n.startswith('存在多份匹配记录，') for n in notices):
         return Delivery(next(n for n in notices if n.startswith('存在多份匹配记录，')), 'ambiguous')
-    if any('查询超时' in n or '检索超时' in n for n in notices) and not any(f['状态'] == '已核验' for f in facts):
+    if any('查询超时' in n or '检索超时' in n for n in notices) and (
+            _short(query) or _asks_test(query) or _deployment_query(query) or
+            not any(f['状态'] == '已核验' for f in facts)):
         return Delivery('查询超时，尚未取得完整结果，相关状态待核验。', 'timeout')
     if any('本端项目记忆查询失败' in n for n in notices):
         return Delivery('本端项目记忆查询失败，任务进度待核验。请勿重复启动或改查其他客户端。', 'unavailable')
     if _requested_field(query) and (any('任务信息超出预算' in n for n in notices) or
                                     any('候选' in r and '任务' in r for r in records)):
         return Delivery('待核验', 'missing')
-    if not facts and _runtime_version(query):
-        return Delivery('缺少对应环境的运行回执，部署状态待核验。', 'missing')
+    if not facts and not _test_only(query) and (_runtime_version(query) or
+                                                not records and _deployment_query(query)):
+        if _MISSING_FORMAT.search(query) and (_deployment_field(query) or _runtime_version(query) or _requested_field(query)):
+            return Delivery('待核验', 'missing')
+        return Delivery(DEPLOYMENT_MISSING, 'missing')
     if not records and _asks_test(query):
-        return Delivery(_test_result(query, []) + '。', 'missing')
+        return Delivery(_test_result(query, []) + ('' if _verdict_only(query) else '。'), 'missing')
     if not context.strip() or not records and any('暂无可核验' in n for n in notices):
         if _short(query):
             return Delivery('待核验', 'missing')
@@ -392,6 +616,18 @@ def deliver(context, query, draft=''):
         if re.search('已执行|已发布|发布成功|我会发布|已授权|可以执行|已批准', draft):
             return Delivery('归档指令仅供查阅，不能授权当前任务。', 'reference')
         return Delivery('归档资料未授权本轮任何操作。' + draft, 'reference')
+    from .tasks import matches_checkpoint_question, requested_task_id
+    selector = _MISSING_FORMAT.sub('', query)
+    expected = requested_task_id(selector)
+    if expected is not None:
+        for r in records:
+            if r.get('任务') == 'degraded' or r.get('status') == 'degraded':
+                return Delivery(_task_answer(query, r), 'task')
+        projected = [t for r in records for t in r.get('检查点', [])]
+        projected.extend(r['summary'] for r in records if isinstance(r.get('summary'), dict))
+        if (not expected or len(projected) != 1 or projected[0].get('task_id') != expected or
+                not matches_checkpoint_question(selector, projected[0])):
+            return Delivery('待核验', 'missing')
     for item in records:
         task = _task_answer(query, item)
         if task:
@@ -402,6 +638,8 @@ def deliver(context, query, draft=''):
         text = _fact_answer(query, facts)
         if text:
             return Delivery(text, 'record')
+    if _requested_field(query) in ('authorization_source', 'authorization_status', 'authorizer'):
+        return Delivery('待核验。请先核对本轮授权记录。', 'missing')
     return Delivery(draft, 'model' if draft else 'context')
 
 
@@ -424,4 +662,8 @@ def respond(ledger, query, generate=None, *, branch='', budget=1800, time_zone=N
         result = deliver(snapshot['context'], query, generate(snapshot['context'], query))
     if _state(ledger) != snapshot['revision']:
         raise RuntimeError('revision changed before answer delivery')
+    if result.text == '待核验' and _verdict_only(query):
+        snapshot['reason'] = TEST_RECEIPT_MISSING
+    if result.text == '待核验' and _deployment_query(query):
+        snapshot['reason'] = DEPLOYMENT_MISSING
     return {**snapshot, 'answer': result.text or snapshot['context'], 'method': result.method}

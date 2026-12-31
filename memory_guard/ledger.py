@@ -292,26 +292,37 @@ class Ledger:
             return missing
         if current[0]['action'] == 'withdraw':
             return {**missing, 'status': 'withdrawn', 'event': current[0]['id']}
-        # Retain independent support for the same conclusion, never fall back
-        # to an older, different conclusion after invalidation or expiry.
+        def active(r):
+            return (not r['excluded'] and r['source'] not in removed
+                    and (r['until'] is None or at < r['until']))
+
+        def can_cite(r):
+            return (checked is None or not r['source'].startswith('hs-')
+                    or checked.get(r['source']) == (claim.key, r['value'], r['kind']))
+
+        # A short result list or a temporary lookup failure cannot settle a
+        # known disagreement. Only verified pointers may enter the read trace.
+        live = [r for r in current if active(r)]
+        values = {r['value'] for r in live}
+        if len(values) > 1:
+            refs = sorted({r['source'] for r in live if can_cite(r)})
+            return {**missing, 'status': 'conflict', 'evidence': refs}
+        # Merge older independent support only for the surviving value. Never
+        # select a superseded value by the order of an expired or removed tie.
+        if not values:
+            values = {r['value'] for r in current}
+            if len(values) != 1:
+                return missing
         for older in reversed(past):
             if older['effective'] >= latest:
                 continue
-            if older['value'] != current[0]['value'] or older['action'] == 'withdraw':
+            if older['value'] not in values or older['action'] == 'withdraw':
                 break
-            current.insert(0, older)
-        def available(r):
-            if r['excluded'] or r['source'] in removed or (r['until'] is not None and at >= r['until']):
-                return False
-            if checked is not None and r['source'].startswith('hs-'):
-                return checked.get(r['source']) == (claim.key, r['value'], r['kind'])
-            return True
-
-        valid = [r for r in current if available(r)]
+            if active(older):
+                live.insert(0, older)
+        valid = [r for r in live if can_cite(r)]
         if not valid:
             return missing
-        if len({r['value'] for r in valid}) != 1:
-            return {**missing, 'status': 'conflict', 'evidence': sorted({r['source'] for r in valid})}
         row = valid[-1]
         # Preserve the correction receipt when a second source corroborates it.
         control = next((r for r in reversed(valid) if r['action'] in ('change', 'correct')), row)

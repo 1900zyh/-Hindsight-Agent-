@@ -142,6 +142,68 @@ class ProjectErasureTests(unittest.TestCase):
         self.assertIn(DROP.encode(), self.path.read_bytes())
         self.assertEqual(self.tasks.resume()['status'], 'missing')
 
+    def test_M099_missing_or_replaced_store_keeps_all_attributed_tasks_pending_until_retry(self):
+        for status in ('active', 'completed', 'paused'):
+            task = 'job-' + status
+            self.checkpoint(task, task + '-start', 'derived', 0, goal=DROP)
+            if status != 'active':
+                self.checkpoint(task, task + '-end', 'parent', 1, status=status)
+        offline = self.path.rename(self.path.with_suffix('.offline'))
+        original = offline.read_bytes()
+        self.assertIn(DROP.encode(), original)
+        self.exclude()
+
+        def pending():
+            report = erase_project(self.ledger, 'parent', authorized=True)
+            self.assertEqual((report['status'], report['tasks'], report['pending_tasks']), ('partial', 0, 3))
+            self.assertNotIn(DROP, str(report))
+            self.assertNotIn('job-', str(report))
+            self.assertEqual(offline.read_bytes(), original)
+
+        pending()
+        self.assertFalse(self.path.exists())
+        self.path.write_bytes(original)
+        pending()  # Even a byte-for-byte replacement leaves the original intact.
+        self.assertEqual(self.path.read_bytes(), original)
+        self.path.rename(self.path.with_suffix('.duplicate'))
+        self.checkpoint('job-active', 'different-start', 'independent', 0, goal=KEEP)
+        substitute = self.path.read_bytes()
+        pending()
+        self.assertEqual(self.path.read_bytes(), substitute)
+        self.path.rename(self.path.with_suffix('.substitute'))
+        offline.rename(self.path)
+        for _ in range(2):
+            report = erase_project(self.ledger, 'parent', authorized=True)
+            self.assertEqual((report['status'], report['tasks'], report['pending_tasks']), ('cleared', 3, 0))
+            self.assertNotIn(DROP.encode(), self.path.read_bytes())
+
+    def test_M099_same_file_missing_an_event_origin_cannot_count_its_sibling_as_proof(self):
+        self.checkpoint('one', 'first', 'derived', 0, goal=DROP)
+        self.checkpoint('one', 'second', 'derived', 1, progress=DROP)
+        self.exclude()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            row = db.execute("SELECT * FROM task_origins WHERE event='first'").fetchone()
+            db.execute("DELETE FROM task_origins WHERE event='first'")
+        report = erase_project(self.ledger, 'parent', authorized=True)
+        self.assertEqual((report['status'], report['pending_tasks']), ('partial', 1))
+        self.assertIn(DROP.encode(), self.path.read_bytes())
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('INSERT INTO task_origins VALUES (?,?,?,?)', row)
+        self.assertEqual(erase_project(self.ledger, 'parent', authorized=True)['status'], 'cleared')
+        self.assertNotIn(DROP.encode(), self.path.read_bytes())
+
+    def test_M099_legacy_active_time_receipt_still_requires_the_missing_task(self):
+        self.checkpoint('old', 'before', 'derived', 0, goal=DROP)
+        with self.ledger.connect(write=True) as db:
+            db.execute('DROP TABLE checkpoint_sources')
+        offline = self.path.rename(self.path.with_suffix('.offline'))
+        self.exclude()
+        report = erase_project(self.ledger, 'parent', authorized=True)
+        self.assertEqual((report['status'], report['pending_tasks']), ('partial', 1))
+        offline.rename(self.path)
+        self.assertEqual(erase_project(self.ledger, 'parent', authorized=True)['status'], 'cleared')
+        self.assertNotIn(DROP.encode(), self.path.read_bytes())
+
     def test_M099_failure_does_not_publish_partial_mutations_or_expose_excluded_data(self):
         self.checkpoint('one', 'start', 'derived', 0, goal=DROP)
         self.exclude()

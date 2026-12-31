@@ -65,7 +65,8 @@ class FragmentTests(unittest.TestCase):
         spec = source()
         for options in (dict(bank_id='other'), dict(scope='generation'), dict(input={'texts': [spec.line], 'extra': 1}),
                         dict(metadata={'revision': 'r2'}), dict(metadata={'document_id': 'other'}),
-                        dict(metadata={'client': 'dsh'}), dict(metadata={'project': 'different'})):
+                        dict(metadata={'client': 'dsh'}), dict(metadata={'project': 'different'}),
+                        dict(metadata={'project_id': 'different'}), dict(metadata={'source_client': 'dsh'})):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 _change(entry(spec.line, **options), spec, ())
         unassigned = entry(spec.line, bank_id=None)
@@ -131,6 +132,16 @@ class TraceReviewTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(offline=isolated), self.assertRaises(PermissionError):
                 await apply_review(*self.args, item, ledger=self.ledger, offline=isolated, approved=agreed)
         self.conn.transaction.assert_not_called()
+        self.conn.execute.assert_not_called()
+
+    async def test_M099_review_cannot_cross_authorities_or_reuse_a_different_claim(self):
+        with PrivacyStore(self.ledger.directory / 'other.sqlite3', 'codex') as other:
+            with self.assertRaisesRegex(ValueError, 'wrong privacy authority'):
+                await review_traces(self.conn, self.spec, other, 'original', [self.row['id']], ledger=self.ledger)
+        self.ledger.record(Claim('other', 'version'), event_id='mixed', source=self.spec.source,
+                           kind=self.spec.kind, value=self.spec.value, turn_ref=self.store.turn_ref(self.turn))
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            await self.review()
         self.conn.execute.assert_not_called()
 
     async def test_M099_approved_review_cannot_cross_projects_or_reuse_a_clone(self):

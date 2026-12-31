@@ -13,6 +13,7 @@ import json
 import os
 import time
 
+from .checkpoint_time import pending_erasure
 from .ledger import Ledger, encode, fingerprint
 from .pages import Pages
 from .privacy import PrivacyStore
@@ -122,8 +123,12 @@ def erase_project(ledger: Ledger, turn_id: str, *, authorized: bool = False) -> 
             raise RuntimeError('could not enable SQLite payload clearing')
         if db.execute('SELECT 1 FROM main.worker WHERE slot=1 AND expires>?', (ledger.clock(),)).fetchone():
             raise RuntimeError('stop the active refresh before erasing')
+        task_scope = TaskStore(work, scope.client, scope.project).scope if has_tasks else None
+        pending = pending_erasure(db, ledger, task_scope)
         count = _events(db, ledger)
-        done, mixed, pending = _tasks(db, TaskStore(work, scope.client, scope.project).scope) if has_tasks else (0, 0, 0)
+        done = mixed = 0
+        if has_tasks and not pending:
+            done, mixed, pending = _tasks(db, task_scope)
     return dict(events=count, tasks=done, mixed_tasks=mixed, pending_tasks=pending,
                 status='partial' if mixed or pending else 'cleared' if count or done else 'unverified',
                 outside_control=['technical_ids', 'unattributed_data', 'task_experiences', 'process_memory',

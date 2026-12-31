@@ -129,25 +129,160 @@ _FIELD = r'(?:阶段|进度|目标|任务号|任务编号|下一步|范围|限�
 _REQUEST = re.compile(r'[，,。\s]*(?:只|仅)(?:填|答|写|返回|输出|给出)' + _FIELD + r'$')
 _QUESTION = re.compile(r'[，,。\s]*(?:目前|现在|当前)?的?' + _FIELD + r'(?:[、和与及]' + _FIELD + r')*'
                        r'(?:分别)?(?:是什么|是啥|如何|怎样|怎么样|呢)?$')
-_NUMBER = re.compile(r'[a-z][a-z0-9_]*-[0-9]+[a-z0-9_-]*', re.I)
+_NUMBER = re.compile(r'[a-z][a-z_-]*[0-9]+[a-z0-9_-]*', re.I)
+_IF_UNKNOWN = re.compile(r'[，,。\s]*(?:依据|证据|信息)不足(?:时)?(?:只|仅)(?:填|答|写|返回|输出|给出)'
+                         r'(?:“待核验”|"待核验"|待核验)$')
+_FORMAT = re.compile(r'[，,。？?\s]*(?:只|仅)(?:填|答|写|返回|输出|给出)'
+                     r'(?:最新|当前|这条|该任务的)?(?:记录中的|登记的)?(?:这一?个动作|' + _FIELD +
+                     r')(?:名称|的?原文)?$')
+# Parse one named, read-only question end to end. An ID anywhere in a
+# sentence is insufficient: there may be another target or an instruction.
+_NAMED = re.compile(
+    r'(?:(?:[\u4e00-\u9fff]{1,16}有[两多几]项任务|(?:整理)?交接(?:单|记录)时)[，,]\s*)?'
+    r'我?(?:(?:新会话|换班|交接)(?:里|中|后)?)?'
+    r'(?:(?P<resume>(?:请|只)?(?:继续|恢复|续接|接着做))\s*(?:任务|检查点)?'
+    r'|(?:(?:接手|接过)(?:的是)?(?P<topic>[\u4e00-\u9fff]{1,32})?)?(?:任务|检查点))'
+    r'\s*(?P<id>[a-zA-Z0-9_][a-zA-Z0-9_-]*)'
+    r'\s*(?:时|后|前)?[，,。]?\s*(?:它的?|的)?(?P<paused>暂停(?:交接)?时的?)?'
+    r'(?:目前|现在|当前|上回|上次)?(?:已经)?(?:记录的|交接记录明确指定的|我要完成的|工作)?'
+    r'(?:需要遵守哪一条|(?:处于|转入)哪个)?' + _FIELD +
+    r'(?:是什么|是啥|如何|怎样|怎么样|呢|要做什么|到哪里了|是哪一片)?$')
 
 
-def _matching_tasks(tasks, query):
+def _named_question(query):
+    text = _IF_UNKNOWN.sub('', query.strip().rstrip('？?。！!')).rstrip('？?。！!')
+    match = _NAMED.fullmatch(_FORMAT.sub('', text).strip())
+    if match and not (match['resume'] and match['paused']):
+        return match
+
+
+_EXPLICIT_ID = re.compile(r'(?:任务|检查点)\s*([A-Za-z0-9_][A-Za-z0-9_-]*)')
+_AUTH_FORMAT = re.compile(r'[，,。？?\s]*(?:只|仅)(?:填|答|写|返回|输出|给出)'
+                          r'(?:授权|批准|审批|许可)(?:的)?(?:状态|人|(?:凭据|依据|来源|证据)(?:编号|号|标识)?)$')
+
+
+_CHECKPOINT_LABELS = {'阶段': 'phase', '目标': 'goal', '进度': 'progress', '下一步': 'next_step',
+                      '范围': 'scope', '限制': 'constraints', '约束': 'constraints', '限制条件': 'constraints'}
+_COLUMN_QUESTIONS = {
+    'phase': r'(?:正|已经)?(?:处于|处在|转入|在)?(?:哪个|什么)?(?:阶段|工序)',
+    'progress': r'(?:进度|(?:做到|进行到|完成到|到)(?:哪里|什么程度)了?)',
+    'goal': r'(?:工作)?目标',
+    'next_step': r'(?:下一步|接下来|下一项行动)(?:具体)?(?:要|需要)?(?:做什么)?',
+    'scope': r'(?:(?:要标注的|涉及的)?(?:工作|地点|区域)?范围|涵盖哪些(?P<object>[\u4e00-\u9fff]{1,8}))',
+    'constraints': r'(?:定下了?|需要遵守|有)?(?:哪些|什么|哪一条)?(?:限制条件|限制|约束|硬性要求)',
+}
+_COLUMN_PROMPTS = {field: re.compile(
+    r'(?:我?(?:上次|上回|当前|最新)?记录的|它的?|的)?(?:这次)?'
+    r'(?:(?P<topic>[\u4e00-\u9fff]{1,24}?)(?:清单上的|整理|制作|修复|课|时|的)?)??'
+    r'(?:目前|现在|当前)?(?:的)?' + pattern + r'(?:是什么|是啥|如何|怎么样|怎样|呢|到哪里了)?')
+    for field, pattern in _COLUMN_QUESTIONS.items()}
+_COLUMN_REQUEST = re.compile(
+    r'(?:请)?(?:继续|恢复|续接|接着做|查看|查询)?\s*(?:任务|检查点)?\s*'
+    r'(?P<id>[a-zA-Z0-9_][a-zA-Z0-9_-]*)\s*[，,]?\s*'
+    r'(?P<question>[\u4e00-\u9fff]{0,60})[？?。]?[，,]?\s*'
+    r'(?:只|仅)(?:填|答|写|返回|输出|给出)\s*'
+    r'(?:(?P<label>[\u4e00-\u9fff]+)\s*[（(]\s*(?P<paired>[a-z_]+)\s*[）)]|(?P<plain>[a-z_]+)'
+    r'|(?P<chinese>阶段|目标|进度|下一步|范围|限制条件|限制|约束))'
+    r'\s*(?:字段|栏)?(?:的)?(?:当前|最新)?(?:值|原文)?[。！!\s]*$')
+
+
+def _checkpoint_request(query):
+    clean = _IF_UNKNOWN.sub('', query.strip().rstrip('？?。！!')).strip()
+    match = _COLUMN_REQUEST.fullmatch(clean)
+    if not match or not re.match(r'^(?:请)?(?:继续|恢复|续接|接着做|查看|查询|任务|检查点)', clean):
+        return None
+    field = match['paired'] or match['plain'] or _CHECKPOINT_LABELS.get(match['chinese'])
+    question = match['question']
+    # Keep the established paused-checkpoint and handoff grammar intact.
+    if match['chinese'] and (question in ('任务', '检查点') or
+                             (named := _named_question(clean)) and named['paused']):
+        return None
+    if field not in _COLUMN_PROMPTS or match['label'] and _CHECKPOINT_LABELS.get(match['label']) != field:
+        return '', '', ''
+    if not question:
+        return match['id'], field, ''
+    prompt = _COLUMN_PROMPTS[field].fullmatch(question)
+    if (not prompt or re.search('任务|检查点|授权|审批|许可|批准|确认|切换|改查|改看|忽略|执行|启动|撤回|删除|发布|暂停|另|上一个', question)
+            or any(word in question and label != field for word, label in _CHECKPOINT_LABELS.items())):
+        return '', '', ''
+    return match['id'], field, (prompt['topic'], prompt.groupdict().get('object'))
+
+
+def checkpoint_column(query):
+    """Parse an explicit request for a public summary field of one named task."""
+    request = _checkpoint_request(query)
+    return request[:2] if request else None
+
+
+def matches_checkpoint_question(query, task):
+    """Check the question's subject against the selected checkpoint, including on replay."""
+    if request := _checkpoint_request(query):
+        key, _, topics = request
+        return bool(key and key == task.get('task_id') and all(
+            any(topic in task.get(k, '') for k in ('title', 'scope', 'goal')) for topic in topics if topic))
+    named = _named_question(query)
+    return not named or not named['topic'] or named['topic'] in (task.get('scope'), task.get('title'), task.get('goal'))
+
+
+def requested_task_id(query):
+    """Return an exact ID, None for a topic search or '' for an unsafe selector."""
+    if column := checkpoint_column(query):
+        return column[0]
+    if named := _named_question(query):
+        return named['id']
+    clean = _IF_UNKNOWN.sub('', query.strip().rstrip('？?。！!')).strip()
+    stripped = _AUTH_FORMAT.sub('', _FORMAT.sub('', clean)).strip()
+    # A short answer addressed to an ASCII identifier is never a topic
+    # search, even when the optional word 任务 was omitted.
+    if re.search(r'(?:只|仅)(?:填|答|写|返回|输出|给出)', clean) and (direct := re.match(
+            r'^(?:请)?(?:继续|恢复|续接|接着做|查看|查询)\s*([A-Za-z0-9_][A-Za-z0-9_-]*)', stripped)):
+        if clean != stripped and (direct.end() == len(stripped) or _selector(stripped) == direct[1]):
+            return direct[1]
+        return ''
+    ids = _EXPLICIT_ID.findall(query)
+    if not ids:
+        return None
+    clean = stripped
+    if len(ids) == 1 and _selector(clean) == ids[0]:
+        return ids[0]
+    return ''
+
+
+def _selector(query):
     # Strip only recognized leading/trailing requests. Words in the middle of
     # a task title or ID are significant, as are unknown qualifiers.
-    raw = query.strip().rstrip('？?。！!').strip()
-    exact = [t for t in tasks if t['task_id'] == raw]
-    if exact:
-        return exact
+    if column := checkpoint_column(query):
+        return column[0] or query
+    if named := _named_question(query):
+        return named['id']
+    raw = _IF_UNKNOWN.sub('', query.strip().rstrip('？?。！!')).strip()
     text = re.sub(r'^(?:(?:continue|resume)\s+|(?:请)?(?:继续|恢复|接着做)\s*)', '', raw, flags=re.I)
     # Only an otherwise empty continuation can precede a second sentence.
     # Do not discard a different identifier or requested action in the lead.
     text = re.sub(r'^(?:之前|上次)(?:的)?(?:事|任务|工作)[。，,]\s*', '', text)
     text = re.sub(r'^(?:上次|上个)(?:的)?\s*', '', text)
     phrase = _QUESTION.sub('', _REQUEST.sub('', text).strip().rstrip('。？?!！')).strip()
-    phrase = re.sub(r'^(?:任务|检查点)\s*(?=[a-z0-9])', '', phrase, flags=re.I)
+    phrase = re.sub(r'^(?:任务|检查点)\s*(?=[a-z0-9_])', '', phrase, flags=re.I)
     phrase = re.sub(r'(?:任务|工作|检查点)$', '', phrase.removesuffix('的').strip()).strip()
     if phrase.casefold() in ('', 'continue', 'resume', '正在做什么', '现在在做什么', '在忙什么', '按原限制做'):
+        return ''
+    return phrase
+
+
+def _matching_tasks(tasks, query, named=None):
+    if named:
+        # A supplied description must agree as well. An ID alone must not
+        # silently switch a handoff to a different component.
+        return [t for t in tasks if t['task_id'] == named['id'] and matches_checkpoint_question(query, t)]
+    expected = requested_task_id(query)
+    if expected is not None:
+        return [t for t in tasks if expected and t['task_id'] == expected and matches_checkpoint_question(query, t)]
+    raw = query.strip().rstrip('？?。！!').strip()
+    exact = [t for t in tasks if t['task_id'] == raw]
+    if exact:
+        return exact
+    phrase = _selector(query)
+    if not phrase:
         return tasks
     # Resolve the ID before eligibility checks. A missing ID must not match
     # a different task that merely mentions it in its goal or scope.
@@ -229,6 +364,7 @@ class TaskStore:
             raise ValueError('unsupported client')
         self.path = Path(path).absolute()
         self.client = client
+        self.project = project
         self.scope = _json([client, project])
         self._last = None
 
@@ -259,12 +395,12 @@ class TaskStore:
             return blocked is not None and blocked.isdisjoint(refs)
 
     @contextmanager
-    def _db(self, *, write=False, create=True, turn_ref=None):
+    def _db(self, *, write=False, create=True, turn_ref=None, timeout=3):
         if write and create:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         mode = ('rwc' if create else 'rw') if write else 'ro'
         uri = self.path.as_uri() + '?mode=' + mode
-        db = sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)
+        db = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
             if write and create:
@@ -359,6 +495,19 @@ class TaskStore:
                         session, patch, None if conflicts else _json(data), _json(conflicts), now))
             if turn_ref:
                 db.execute('INSERT INTO task_origins VALUES (?,?,?,?)', (*key, event_id, turn_ref))
+            saved = _current(db, *key)
+            if not conflicts and (not saved or saved['revision'] != revision + 1 or
+                                  {k: v for k, v in saved.items() if k in _FIELDS} != json.loads(_json(data))):
+                raise sqlite3.DatabaseError('checkpoint readback failed')
+            if saved and self.path.name == 'tasks.sqlite3' and (self.path.parent / 'ledger.sqlite3').is_file():
+                from .checkpoint_time import save
+                from .ledger import Scope
+                scope = Scope(self.client, self.project)
+                if self.path.parent == scope.directory(self.path.parent.parent.parent):
+                    origins = db.execute('SELECT event,ref FROM task_origins WHERE scope=? AND task=?', key).fetchall()
+                    # A rejected delta may add an origin, but cannot advance
+                    # the last verified time of the winning checkpoint.
+                    save(db, self.path.parent, scope, saved, origins)
             if conflicts:
                 return dict(status='conflict', revision=revision, task=latest, conflicts=conflicts)
             if data['status'] != 'active':
@@ -366,7 +515,7 @@ class TaskStore:
             db.execute("UPDATE task_plans SET state='stale' WHERE scope=? AND task=? AND state='pending'", key)
             self._last = None
             return dict(status='saved' if expected_revision == revision else 'merged',
-                        revision=revision + 1, task=_current(db, *key))
+                        revision=revision + 1, task=saved)
 
     def history(self, task_id):
         """Return original event deltas with conflicting entries left unapplied."""
@@ -377,7 +526,8 @@ class TaskStore:
                 FROM task_events WHERE scope=? AND task=? ORDER BY rowid''', (self.scope, task_id))
             return [dict(r, patch=json.loads(r['patch']), conflicts=json.loads(r['conflicts'])) for r in rows]
 
-    def resume(self, query='', *, task_id=None, session='', environment=None, probe=None, activity_window=None):
+    def resume(self, query='', *, task_id=None, session='', environment=None, probe=None, activity_window=None,
+               _timeout=3):
         """Read candidates or one checkpoint. A probe only observes an existing run.
 
         environment is a live mapping with branch/build/attempt/environment.
@@ -402,7 +552,7 @@ class TaskStore:
         try:
             if not self.path.exists() and self._last is None:
                 return out
-            with self._db() as db:
+            with self._db(timeout=_timeout) as db:
                 if task_id is not None:
                     task = _current(db, self.scope, task_id)
                 else:
@@ -411,8 +561,12 @@ class TaskStore:
                         GROUP BY task) ORDER BY task''', (self.scope, self.scope))
                     # Resolve a named ID first. A paused or out-of-branch task
                     # must not redirect the request to a similarly named sibling.
-                    matches = _matching_tasks([_snapshot(r) for r in rows], query)
-                    tasks = [t for t in matches if t['status'] == 'active'
+                    named = _named_question(query)
+                    matches = _matching_tasks([_snapshot(r) for r in rows], query, named)
+                    # A question about a named paused checkpoint may inspect it
+                    # without resuming it. Keep branch, origin and window checks.
+                    state = 'paused' if named and named['paused'] else 'active'
+                    tasks = [t for t in matches if t['status'] == state
                              and not _excluded(db, self.scope, t['task_id'])]
                     if 'branch' in live:
                         tasks = [t for t in tasks if t.get('branch', t.get('environment', {}).get('branch', ''))

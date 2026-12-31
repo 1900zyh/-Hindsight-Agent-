@@ -1,0 +1,537 @@
+"""Host simulation only. No installation, external provider or active project."""
+from dataclasses import asdict, replace
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
+
+from memory_guard.erasure_status import controlled_erasure, summarize_erasure
+from memory_guard.hindsight import SourceSpec
+from memory_guard.ledger import Claim, Ledger, Scope, encode, fingerprint
+from memory_guard.pages import Pages
+from memory_guard.privacy import PrivacyStore
+from memory_guard.trial import Export, Grant, SingleBankTrial, _file_set
+from memory_guard.turns import turn_key
+from tests_guard.test_readiness import regression
+from tests_guard.test_erasure_status import controlled_receipts, receipts
+
+
+def synthetic_review():
+    """Hypothetical clean engine fixture for testing the controller only."""
+    report = regression()
+    common = dict(scenario='M099', engine='1.4.1', tablesScanned=20)
+    tests = report['results']
+    # These are synthetic inputs, never a modified production or test report.
+    controls = []
+    for name, details, linked in [('full_trace_default', 'full', False), ('full_trace_delete_linked', 'full', True),
+                                  ('metadata_from_ingestion', 'metadata', True)]:
+        before = dict(documents=1, chunks=1, memory_units=1, mental_models=1, mental_model_history=1, async_operations=1)
+        if details == 'full':
+            before['llm_requests'] = 6
+        controls.append(dict(common, policy=name, traceDetail=details, traceDeleteWithDocument=linked,
+                             traceRetentionDays=1, terminalJobsRemoved=1, retainedIndependent=True,
+                             afterDocumentAndPage={'async_operations': 1}, cachedDeliveryBlocked=True, before=before,
+                             after={}, onlineMarkerAbsent=True, stop=False, readableResidualTraces=0,
+                             residualTraceGroups=[]))
+    tests['pg_erasure'] = dict(diagnostics=controls)
+    tests['pg_cleanup'] = receipts()['pg_cleanup']
+    tests['pg_linked_cleanup'] = receipts()['pg_linked_cleanup']
+    tests.update(controlled_receipts())
+    tests['pg_expiry'] = dict(diagnostics=[dict(common, policy='default_trace_expiry', traceRetentionDays=1,
+        afterDeletion=dict(assigned=0, unassigned=0), afterEarlySweep=0, configuredIntervalSeconds=3600,
+        unrelatedTracesUnchanged=5, immediateDeletionPassed=True, stop=False, afterExpiry={})])
+    tests['pg_recall'] = dict(diagnostics=[dict(scenario='test_M006_world_pending_43', pending_world=43,
+        counts={'observation': 0}, runs=[dict(mixed=dict(hit=True, stale_injected=False)) for _ in range(43)])])
+    tests['pg_missing'] = dict(diagnostics=[dict(invalidPages=6, oldStreamBlocked=True)])
+    tests['pg_refresh'] = dict(diagnostics=[dict(scenario='M043', separateBanks=True,
+        measurements=[dict(expectedReject=bad, shadowReject=bad, candidate=dict(source='b', rejected=bad),
+                           original=dict(source='a', rejected=False)) for bad in (False, True)])])
+    return dict(report, source_checked=True, files=_file_set(), erasure=summarize_erasure(tests),
+                controlled_erasure=controlled_erasure(tests))
+
+
+class TrialTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.config = self.root / 'settings.json'
+        self.config.write_text('{"profile":"demo"}', encoding='utf8')
+        self.archive = self.root / 'backup'
+        self.db = Ledger(self.root / 'active', Scope('codex', 'synthetic'), create=True)
+        self.privacy = self.db.directory.parent / 'privacy.sqlite3'
+        with PrivacyStore(self.privacy, 'codex') as privacy:
+            self.turn = turn_key('synthetic', 'one')
+            self.ref = privacy.turn_ref(self.turn)
+        self.claim = Claim('controller', 'version')
+        self.query = 'controller 版本号？只答版本号。'
+        self.page = 'status'
+        self.db.record(self.claim, value='6', event_id='old', source='base', kind='world', turn_ref=self.ref)
+        self.db.record(Claim('other', 'version'), value='u', event_id='other', source='other', kind='world')
+        Pages(self.db).register(self.page, [self.claim])
+        self.report = synthetic_review()
+        self.grant = None
+        self.baseline = AsyncMock(return_value={'host': 'untouched'})
+        self.export = Mock(side_effect=self._export)
+        self.engine = SimpleNamespace(recall_async=AsyncMock(return_value=SimpleNamespace(results=[])))
+        self.source = SimpleNamespace(scope=self.db.scope, bank='copy', engine=self.engine, request=object())
+        self.spec = SourceSpec(self.db.scope, 'copy', Claim('document', 'version'), 'r1', 'manual', '1', str(uuid4()))
+        self.trial = self.controller()
+
+    def controller(self):
+        return SingleBankTrial(self.db, bank_id='copy', config=self.config, baseline=self.baseline,
+                               authorization=lambda: self.grant, pages=[self.page], sources=self.source,
+                               manifest=[self.spec])
+
+    def _export(self, scope, bank, path):
+        self.assertEqual((scope, bank), (self.db.scope, 'copy'))
+        data = encode(dict(scope=asdict(scope), bank=bank, original='synthetic')).encode()
+        path.write_bytes(data)
+        return Export(scope, bank, hashlib.sha256(data).hexdigest())
+
+    async def plan(self, through='recall'):
+        self.assertIs(await self.trial.read(self.query), self.baseline.return_value)
+        self.trial.shadow()
+        self.assertIs(await self.trial.read(self.query), self.baseline.return_value)
+        proposal = self.trial.proposal(self.report, through=through)
+        self.assertNotIn('untouched', encode(proposal))
+        self.assertEqual(self.baseline.await_count, 2)
+        self.assertFalse(self.archive.exists())
+        return Grant(fingerprint(proposal), 1, 'user-approved-copy')
+
+    async def begin(self, through='recall'):
+        self.grant = await self.plan(through)
+        self.trial.start(self.report, self.archive, export=self.export, through=through)
+        self.assertEqual(self.trial.status['phase'], 'read')
+        self.assertEqual((self.archive / 'config').read_bytes(), self.config.read_bytes())
+        self.export.assert_called_once()
+        with self.assertRaises(RuntimeError):
+            self.trial.advance()
+        self.assertEqual((await self.trial.read(self.query))['answer'], '6')
+        if through != 'read':
+            self.trial.advance()
+
+    @staticmethod
+    def prepare(draft, cap, key):
+        return draft, 2
+
+    def commit(self, draft, key):
+        artifact = self.root / 'current.json'
+        written = replace(draft, refreshed='today')
+        artifact.write_text(encode(asdict(written)), encoding='utf-8')
+        record = json.loads(artifact.read_bytes())
+        record['references'] = tuple(record['references'])
+        return written, type(draft)(**record)
+
+    async def test_one_grant_only_advances_verified_stages(self):
+        with self.assertRaises(RuntimeError):
+            self.trial.shadow()
+        with self.assertRaises(PermissionError):
+            self.trial.refresh(prepare=self.fail, commit=self.fail)
+        await self.begin()
+        with self.assertRaises(RuntimeError):
+            self.trial.advance()
+        self.assertEqual(self.trial.refresh(prepare=self.prepare, commit=self.commit), 'verified')
+        self.assertEqual(self.trial.refresh(prepare=self.fail, commit=self.fail), 'idle')
+        self.engine.recall_async.assert_not_called()
+        self.trial.advance()
+        self.assertEqual(self.trial.status['phase'], 'recall')
+        with patch('memory_guard.trial.trace_mode', return_value='metadata'):
+            result = await self.trial.read(self.query)
+            self.assertEqual(result['answer'], '6')
+            self.assertEqual(result['status'], 'empty')
+        self.engine.recall_async.assert_awaited_once_with('copy', self.query,
+            fact_type=['world', 'experience', 'observation'], max_tokens=2000, request_context=self.source.request)
+        self.assertEqual(self.baseline.await_count, 2)
+        self.trial.stop('regression')
+        self.assertFalse(self.trial.status['scheduler'])
+        with self.assertRaises(PermissionError):
+            self.trial.refresh(prepare=self.fail, commit=self.fail)
+        with self.assertRaises(RuntimeError):
+            self.trial.advance()
+        self.db.record(self.claim, value='7', kind='user', action='correct', expected=self.db.revision,
+                       event_id='correct', source='fix')
+        self.assertEqual((await self.trial.read(self.query))['answer'], '7')
+        self.assertEqual(self.engine.recall_async.await_count, 1)
+
+    async def test_no_activation_with_foreign_grant_or_without_explicit_consent(self):
+        approved = await self.plan('read')
+        for self.grant in (None, True, replace(approved, version=0), replace(approved, proposal='unrelated')):
+            with self.assertRaises(PermissionError):
+                self.trial.start(self.report, self.archive, export=self.export, through='read')
+        self.grant = approved
+        with self.assertRaises(PermissionError):
+            self.trial.start(self.report, self.archive, export=self.export, through='refresh')
+        self.export.assert_not_called()
+        self.trial.start(self.report, self.archive, export=self.export, through='read')
+        await self.trial.read(self.query)
+        with self.assertRaises(RuntimeError):
+            self.trial.advance()
+        self.assertFalse(self.trial.status['scheduler'])
+        self.grant = replace(approved, version=2)
+        await self.trial.read(self.query)
+        self.assertEqual(self.trial.status['reason'], 'revoked')
+
+    async def test_negative_controls_cannot_be_overridden_by_a_summary(self):
+        self.report['results'].update(receipts())
+        self.grant = await self.plan()
+        with self.assertRaises(PermissionError):
+            self.trial.start(self.report, self.archive, export=self.export)
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+        self.export.assert_not_called()
+
+    async def test_missing_or_inconsistent_controlled_erasure_stops_before_export(self):
+        for scenario in ('missing', 'residue', 'wrong_summary'):
+            with self.subTest(scenario=scenario):
+                self.report = synthetic_review()
+                self.trial = self.controller()
+                self.baseline.reset_mock()
+                if scenario == 'missing':
+                    self.report['results'].pop('pg_delete')
+                elif scenario == 'residue':
+                    case = self.report['results']['pg_delete']['diagnostics'][0]
+                    case['restored']['after'] = {'llm_requests': 2}
+                else:
+                    self.report['controlled_erasure']['verified'] = False
+                self.grant = await self.plan()
+                with self.assertRaises(PermissionError):
+                    self.trial.start(self.report, self.archive, export=self.export)
+                self.assertFalse(self.archive.exists())
+                self.export.assert_not_called()
+
+    async def test_stale_approval_and_changed_sources_do_not_start(self):
+        self.grant = await self.plan()
+        self.report['files']['memory_guard/reader.py'] = '0' * 64
+        with self.assertRaises(PermissionError):
+            self.trial.start(self.report, self.archive, export=self.export)
+        self.grant = Grant(fingerprint(self.trial.proposal(self.report)), 2, 'approved-again')
+        with self.assertRaises(PermissionError):
+            self.trial.start(self.report, self.archive, export=self.export)
+        self.export.assert_not_called()
+
+    async def test_withdrawal_during_prepare_prevents_dispatch(self):
+        await self.begin()
+        def prepare(draft, cap, key):
+            self.grant = None
+            return draft, 2
+        with self.assertRaises(PermissionError):
+            self.trial.refresh(prepare=prepare, commit=self.fail)
+        self.assertEqual(self.trial.status['reason'], 'revoked')
+        self.assertFalse(self.trial.status['scheduler'])
+
+    async def test_bad_export_is_not_published(self):
+        self.grant = await self.plan()
+        def swapped(scope, bank, path):
+            return replace(self._export(scope, bank, path), bank='different')
+        with self.assertRaises(ValueError):
+            self.trial.start(self.report, self.archive, export=swapped)
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+
+    async def test_safety_stop_interrupts_inflight_export_before_publication(self):
+        import asyncio
+        from threading import Event
+        self.grant = await self.plan()
+        started, release, stopped = Event(), Event(), Event()
+
+        def export(scope, bank, path):
+            receipt = self._export(scope, bank, path)
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            return receipt
+
+        def stop():
+            self.trial.stop('leak')
+            stopped.set()
+
+        work = asyncio.create_task(asyncio.to_thread(self.trial.start, self.report, self.archive, export=export))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            abort = asyncio.create_task(asyncio.to_thread(stop))
+            interrupted = await asyncio.to_thread(stopped.wait, 2)
+        finally:
+            release.set()
+        await abort
+        result, = await asyncio.gather(work, return_exceptions=True)
+        self.assertTrue(interrupted, 'stop blocked by export')
+        self.assertIsInstance(result, PermissionError)
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(self.trial.status['reason'], 'leak')
+        self.assertEqual((await self.trial.read(self.query))['injected'], [])
+
+    async def test_export_must_not_replace_the_verified_ledger_snapshot(self):
+        self.grant = await self.plan()
+
+        def changed_copy(scope, bank, path):
+            receipt = self._export(scope, bank, path)
+            path.with_name('ledger.sqlite3').write_bytes(b'overwritten during bank export')
+            return receipt
+
+        with self.assertRaisesRegex(ValueError, 'unverified backup'):
+            self.trial.start(self.report, self.archive, export=changed_copy)
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+        self.assertEqual(self.db.resolve(self.claim)['value'], '6')
+
+    async def test_recovery_replays_restrictions_and_rejects_backup_changes(self):
+        await self.begin()
+        with self.assertRaises(RuntimeError):
+            self.trial.recover(self.root / 'early')
+        self.db.record(Claim('other', 'version'), kind='user', action='withdraw', expected=self.db.revision,
+                       source='withdrawal', event_id='retracted')
+        with PrivacyStore(self.privacy, 'codex') as privacy:
+            privacy.block(self.turn)
+        self.trial.stop()
+        self.assertEqual((await self.trial.read(self.query))['injected'], [])
+        self.assertEqual((await self.trial.read('other 版本'))['injected'], [])
+        staged = self.trial.recover(self.root / 'staged')
+        self.assertEqual(staged.revision, self.db.revision)
+        self.assertEqual(staged.resolve(self.claim)['status'], 'unverified')
+        self.assertEqual(staged.resolve(Claim('other', 'version'))['status'], 'withdrawn')
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+        (self.archive / 'bank').write_bytes(b'altered backup')
+        with self.assertRaises(ValueError):
+            self.trial.recover(self.root / 'changed')
+        self.assertFalse((self.root / 'changed').exists())
+
+    async def test_bad_readback_stops_scheduling(self):
+        await self.begin()
+        def changed(draft, key):
+            saved, previous = self.commit(draft, key)
+            return saved, replace(previous, content='old')
+        self.assertEqual(self.trial.refresh(prepare=self.prepare, commit=changed), 'readback_mismatch')
+        self.assertFalse(self.trial.status['scheduler'])
+        self.assertEqual((await self.trial.read(self.query))['answer'], '6')
+
+    async def test_foreign_project_or_changed_configuration_never_calls_provider(self):
+        self.source.scope = Scope('dsh', 'synthetic')
+        with self.assertRaises(PermissionError):
+            self.controller()
+        self.source.scope = self.db.scope
+        await self.begin()
+        self.config.write_bytes(b'unreviewed')
+        with self.assertRaises(PermissionError):
+            self.trial.refresh(prepare=self.fail, commit=self.fail)
+        self.assertEqual((await self.trial.read(self.query))['injected'], [])
+        self.assertFalse(self.trial.status['scheduler'])
+        self.engine.recall_async.assert_not_called()
+
+    async def test_target_filter_skips_unrelated_scheduled_pages(self):
+        other = Claim('queue', 'version')
+        self.db.record(other, event_id='later', source='queue', kind='world', value='1')
+        Pages(self.db).register('different', [other])
+        await self.begin()
+        self.assertEqual(self.trial.refresh(prepare=self.prepare, commit=self.commit), 'verified')
+        self.assertEqual(self.trial.refresh(prepare=self.fail, commit=self.fail), 'idle')
+        self.assertEqual([job['page'] for job in Pages(self.db).pending()], ['different'])
+        self.assertEqual(self.trial.status['phase'], 'refresh')
+        with self.db.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM usage').fetchone()[0], 1)
+
+    async def test_targeted_scheduler_does_not_requeue_an_expired_unselected_page(self):
+        now = self.db.clock() + 1
+        self.db.clock = lambda: now
+        other = Claim('unrelated', 'version')
+        self.db.record(other, event_id='temporary', source='outside', kind='world', value='1', until=now + 5)
+        pages = Pages(self.db)
+        pages.register('different', [other])
+        saved = replace(pages.draft('different', 'other'), refreshed='before-expiry')
+        self.assertEqual(pages.verify(saved, saved), 'verified')
+
+        def outside_rows():
+            with self.db.connect() as db:
+                return [tuple(row) for table in ('pages', 'jobs') for row in
+                        db.execute(f'SELECT * FROM {table} WHERE page=?', ('different',))]
+
+        initial = outside_rows()
+        await self.begin()
+        now += 6
+        self.assertEqual(self.trial.refresh(prepare=self.prepare, commit=self.commit), 'verified')
+        self.assertEqual(self.trial.refresh(prepare=self.fail, commit=self.fail), 'idle')
+        self.assertEqual(outside_rows(), initial)
+        # Live reads still reject the expired claim, and the usual unrestricted
+        # maintenance routine will schedule that page when it next runs.
+        self.assertFalse(pages.current(saved)['verified'])
+        self.assertEqual(pages.current(saved)['context'], '')
+        self.assertEqual([(job['page'], job['reason']) for job in pages.pending()],
+                         [('different', 'evidence_changed')])
+
+    async def test_safety_event_escalates_an_ordinary_stop_and_cannot_be_downgraded(self):
+        for safety in ('leak', 'cross_bank', 'revived', 'unauthorized'):
+            with self.subTest(safety=safety):
+                trial = self.controller()
+                trial.stop('regression')
+                self.assertEqual((await trial.read(self.query))['answer'], '6')
+                trial.stop(safety)
+                trial.stop('failure')
+                trial.stop()
+                self.assertEqual(trial.status['reason'], safety)
+                with patch('memory_guard.trial.respond') as local:
+                    blocked = await trial.read(self.query)
+                local.assert_not_called()
+                self.assertEqual(blocked['injected'], [])
+                self.assertEqual(blocked['retrieved'], [])
+                self.assertNotIn('6', encode(blocked))
+
+    async def test_late_safety_event_discards_a_fallback_already_read(self):
+        import asyncio
+        from threading import Event
+        self.trial.stop('operator')
+        ready, release = Event(), Event()
+        read_local = self.trial._local
+
+        def delayed(query):
+            result = read_local(query)
+            self.assertEqual(result['answer'], '6')
+            ready.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            return result
+
+        with patch.object(self.trial, '_local', delayed):
+            task = asyncio.create_task(asyncio.to_thread(lambda: asyncio.run(self.trial.read(self.query))))
+            try:
+                self.assertTrue(await asyncio.to_thread(ready.wait, 5))
+                self.trial.stop('leak')
+            finally:
+                release.set()
+            result = await task
+        self.assertEqual(result['method'], 'missing')
+        self.assertEqual(result['injected'], [])
+        self.assertNotIn('6', encode(result))
+
+    async def test_safety_stop_during_mixed_read_disallows_local_fallback(self):
+        import asyncio
+        await self.begin()
+        self.assertEqual(self.trial.refresh(prepare=self.prepare, commit=self.commit), 'verified')
+        self.trial.advance()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def held(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return SimpleNamespace(results=[])
+
+        self.engine.recall_async.side_effect = held
+        with patch('memory_guard.trial.trace_mode', return_value='metadata'):
+            work = asyncio.create_task(self.trial.read(self.query))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                self.trial.stop('cross_bank')
+            finally:
+                release.set()
+            blocked = await work
+        self.assertEqual(self.trial.status['reason'], 'cross_bank')
+        self.assertEqual(blocked['injected'], [])
+        self.assertNotIn('6', encode(blocked))
+        self.assertEqual(self.baseline.await_count, 2)
+
+    async def test_stop_during_authorization_check_cannot_reactivate_the_trial(self):
+        self.grant = await self.plan()
+        original = self.trial._authorization
+        def observe():
+            if self.archive.exists():
+                self.trial.stop('leak')
+            return original()
+        self.trial._authorization = observe
+        with self.assertRaises(PermissionError):
+            self.trial.start(self.report, self.archive, export=self.export)
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+        self.assertEqual(self.trial.status['reason'], 'leak')
+        self.assertEqual((await self.trial.read(self.query))['injected'], [])
+
+    async def test_stopped_inflight_refresh_never_commits(self):
+        import asyncio
+        from threading import Event
+        await self.begin()
+        ready, release = Event(), Event()
+        def held(draft, maximum, key):
+            ready.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            return draft, 2
+        work = asyncio.create_task(asyncio.to_thread(self.trial.refresh, prepare=held, commit=self.fail))
+        try:
+            self.assertTrue(await asyncio.to_thread(ready.wait, 5))
+            self.trial.stop('leak')
+        finally:
+            release.set()
+        with self.assertRaises(PermissionError):
+            await work
+        self.assertEqual(self.trial.status['reason'], 'leak')
+        self.assertEqual((await self.trial.read(self.query))['injected'], [])
+        self.assertEqual(self.baseline.await_count, 2)
+
+    async def test_stale_shadow_cannot_change_the_original_reply(self):
+        await self.trial.read(self.query)
+        self.trial.shadow()
+        with patch('memory_guard.trial.respond', side_effect=RuntimeError('do not log this')):
+            self.assertIs(await self.trial.read(self.query), self.baseline.return_value)
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+        self.assertNotIn('untouched', encode(self.trial.comparisons))
+        self.assertNotIn('do not log', encode(self.trial.status))
+        self.assertFalse(self.archive.exists())
+
+    async def test_failed_recall_is_not_retried_and_no_saved_snapshot_is_reused(self):
+        await self.begin()
+        self.trial.refresh(prepare=self.prepare, commit=self.commit)
+        self.trial.advance()
+        async def drop(*args, **kwargs):
+            with PrivacyStore(self.privacy, 'codex') as policy:
+                policy.block(self.turn)
+            raise TimeoutError()
+        self.engine.recall_async.side_effect = drop
+        with patch('memory_guard.trial.trace_mode', return_value='disabled'):
+            for _ in range(2):
+                result = await self.trial.read(self.query)
+                self.assertEqual(result['injected'], [])
+                self.assertNotIn('6', result['answer'])
+        self.assertEqual(self.engine.recall_async.await_count, 1)
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+
+    async def test_timeout_notice_survives_rollback_without_disclosing_provider_text(self):
+        await self.begin()
+        self.trial.refresh(prepare=self.prepare, commit=self.commit)
+        self.trial.advance()
+        self.engine.recall_async.side_effect = TimeoutError('synthetic detail')
+        with patch('memory_guard.trial.trace_mode', return_value='metadata'):
+            result = await self.trial.read('document 当前版本号是多少？')
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+        self.assertIn('超时', result['answer'])
+        self.assertIn('超时', result['context'])
+        self.assertIn('待核验', result['answer'])
+        self.assertNotIn('synthetic detail', encode(result))
+        self.assertEqual(result['status'], 'timeout')
+        self.assertEqual(result['injected'], [])
+        self.engine.recall_async.assert_awaited_once()
+
+    async def test_timeout_still_allows_independent_local_evidence(self):
+        await self.begin()
+        self.trial.refresh(prepare=self.prepare, commit=self.commit)
+        self.trial.advance()
+        self.engine.recall_async.side_effect = TimeoutError()
+        with patch('memory_guard.trial.trace_mode', return_value='metadata'):
+            result = await self.trial.read(self.query)
+        self.assertEqual(result['status'], 'timeout')
+        self.assertIn('超时', result['answer'])
+        self.assertTrue(result['answer'].endswith('6'))
+        self.assertEqual(result['injected'], ['base'])
+        self.assertLessEqual(len(result['context'].encode()), 1800)
+        self.assertFalse(self.trial.status['scheduler'])
+
+    async def test_replacement_controller_starts_inactive_and_prior_grant_is_invalid(self):
+        await self.begin()
+        previous = self.grant
+        self.trial.stop()
+        self.trial = self.controller()
+        self.assertEqual(self.trial.status['phase'], 'baseline')
+        self.baseline.reset_mock()
+        self.archive = self.root / 'another-backup'
+        current = await self.plan()
+        self.assertNotEqual(current.proposal, previous.proposal)
+        with self.assertRaises(PermissionError):
+            self.trial.start(self.report, self.archive, export=self.export)
+        self.assertFalse(self.archive.exists())

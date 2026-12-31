@@ -74,6 +74,13 @@ class Reprocess(unittest.IsolatedAsyncioTestCase):
         if self.database is None:
             self.skipTest('Run via python -B -m tests_guard.pg_reprocess --pg-bin <directory>')
         asyncio.get_running_loop().slow_callback_duration = 30
+        self.bank = str(uuid4())
+        self.scope = Scope('codex', self.bank)
+        self.ledger = Ledger(self.database[0].parent / 'guard', self.scope, create=True)
+        await self.open_engine()
+
+    async def open_engine(self):
+        """Attach a fresh engine and an independent reader to this test's cluster."""
         import asyncpg
         from hindsight_api import __version__
         from hindsight_api.engine.cross_encoder import RRFPassthroughCrossEncoder
@@ -97,9 +104,6 @@ class Reprocess(unittest.IsolatedAsyncioTestCase):
         self.engine._llm_config = self.engine._retain_llm_config = self.script
         self.engine._consolidation_llm_config = self.script
         await self.engine.initialize()
-        self.bank = str(uuid4())
-        self.scope = Scope('codex', self.bank)
-        self.ledger = Ledger(data.parent / 'guard', self.scope, create=True)
         self.request = RequestContext(internal=True)
         self.sources = HindsightSources(self.engine, self.request, self.scope, self.bank)
 

@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from .evidence import evaluate_case, read_answers, recall_metrics
-from memory_guard.erasure_status import summarize_erasure
+from memory_guard.erasure_status import controlled_erasure, summarize_erasure
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -26,6 +26,10 @@ def suite(name, args, env, *, node=False):
         if name == 'python':
             if line.startswith('# guard-unit '):
                 tests.append(line.removeprefix('# guard-unit '))
+            elif line.startswith('# guard-evidence '):
+                receipt = json.loads(line.removeprefix('# guard-evidence '))
+                if receipt.get('scenario') == 'M079':
+                    diagnostics.append(receipt)
             continue
         if node and line.startswith('# guard-receipt '):
             diagnostics.append(json.loads(base64.b64decode(line[len('# guard-receipt '):], validate=True)))
@@ -58,14 +62,17 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None):
                              env.copy(), node=True)
         results = {'python': suite('python', args + ['tests_guard.unit_receipts'], env)}
         modules = ('pg_refresh', 'pg_sources', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
-                   'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_guarded')
+                   'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_guarded',
+                   'pg_delete', 'pg_pair', 'pg_linked_cleanup')
         def exercise(module):
             return suite(module, args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())], env)
         # Each module owns a different ephemeral cluster. Avoid overlapping the
         # timed semantic comparison with migrations on the other clusters.
-        others = [module for module in modules if module != 'pg_recall']
+        timed = ('pg_recall', 'pg_pair')
+        others = [module for module in modules if module not in timed]
         trials = dict(zip(others, pool.map(exercise, others), strict=True))
-        trials['pg_recall'] = exercise('pg_recall')
+        for module in timed:
+            trials[module] = exercise(module)
         results.update((module, trials[module]) for module in modules)
         results['node'] = client.result()
     if ui_root is not None:
@@ -87,6 +94,9 @@ def source_hashes():
         'dsh-preferences/dashboard/extraction_layout.css', 'dsh-preferences/tests/test_dashboard.py',
         'personal_prefs/semantic.py', 'dsh-preferences/dashboard/detail.js', 'dsh-preferences/dashboard/patch.py',
         'dsh-preferences/tests/test_ui_layout.py', 'dsh-preferences/tests/test_preference_transport.py'))
+    files.extend(ROOT / name for name in ('personal_prefs/llm.py', 'dsh-preferences/model_settings/llm_settings.py'))
+    files.extend(ROOT / 'dsh-preferences' / 'dsh_prefs' / (name + '.py') for name in
+                 ('__init__', 'llm', 'settings', 'prefs', 'activity', 'detect', 'matching', 'syncer', 'bank'))
     return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
             for p in sorted(files)}
 
@@ -111,10 +121,12 @@ def report(results, answers=None, reviews=None, *, initial=None):
     if initial is not None and hashes != initial:
         raise RuntimeError('source set changed during evaluation')
     erasure = summarize_erasure(results)
+    controlled = controlled_erasure(results)
     return dict(timestamp=datetime.now(timezone.utc).isoformat(), results=results, counts=dict(counts),
                 diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
                 recall=recall_metrics(results), erasure=erasure, source_checked=initial is not None,
-                stop=erasure['stop'] or any(r['result'] != '通过' for r in notes.values()),
+                controlled_erasure=controlled,
+                stop=erasure['stop'] or not controlled['verified'] or any(r['result'] != '通过' for r in notes.values()),
                 scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
 
 
