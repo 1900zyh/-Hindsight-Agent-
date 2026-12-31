@@ -18,6 +18,7 @@ _CONTROLLED_POLICIES = {'guarded_new': (False, False), 'legacy_reviewed': (True,
                         'legacy_linked_reviewed': (True, True)}
 _TRACE_FIRST_POLICIES = {'trace_first_default': 'full_trace_default',
                          'trace_first_linked': 'full_trace_delete_linked'}
+_DATABASE_POLICIES = {'db_default': False, 'db_linked': True}
 _OUTSIDE = ('host_transcript', 'external_inference', 'attachments', 'other_processes',
             'unattributed_copies', 'other_banks', 'backups', 'task_experiences', 'physical_media')
 # Fixed by the independent M099 seed observations, never by a submitted edit count.
@@ -271,6 +272,59 @@ def trace_first_erasure(results):
                 and all(v['verified'] for v in outcomes.values()))
     return dict(verified=verified, policies=outcomes, scope='isolated_single_bank_only',
                 outside_control=list(_OUTSIDE), authorizes_trial=False)
+
+
+def _database_scan(scan, *, linked, restored, tables):
+    scan = _mapping(scan)
+    before = _mapping(scan.get('before'))
+    trace_rows, unassigned, raw = (scan.get(k) for k in ('traceRows', 'unassignedRows', 'rawMarkerRows'))
+    expected_before = dict(async_operations=1, chunks=1, documents=1, memory_units=2,
+                           mental_model_history=1, mental_models=1)
+    return (scan.get('restored') is restored and scan.get('traceDeleteWithDocument') is linked
+            and _count(tables, len(_SOURCE_TABLES) + 1) and _count(scan.get('tablesScanned'))
+            and scan['tablesScanned'] == tables and _inventory(before, tables, False) and before == expected_before
+            and all(scan.get(k) == {} for k in ('afterDocumentCommit', 'afterAPI', 'after'))
+            and _count(trace_rows, _TRACE_ROWS + 1) and _count(unassigned) and unassigned == _MIXED
+            and _count(raw) and raw == _TRACE_ROWS and _count(scan.get('freshProbeRows'), 1)
+            and _count(scan.get('removedByEngine')) and scan['removedByEngine'] == (_LINKED if linked else 0)
+            and _count(scan.get('terminalJobsRemoved')) and scan['terminalJobsRemoved'] == 2
+            and all(scan.get(k) is True for k in ('cascadeIdsVerified', 'policyVerified', 'queuedWritesFlushed',
+                                                  'retainedIndependent', 'observationRebuilt', 'cachedDeliveryBlocked',
+                                                  'directInsertVerified', 'directUpdateVerified', 'usageVerified')))
+
+
+def database_trace_prevention(results):
+    """Validate new-write controls separately. They cannot clear old traces or grant access."""
+    results = _mapping(results)
+    rows = {key: _record(results, 'pg_trace_policy', key) for key in _DATABASE_POLICIES}
+    tables = _record(results, 'pg_erasure', 'metadata_from_ingestion').get('tablesScanned')
+    backups = [_mapping(r.get('pgBackup')) for r in rows.values()]
+    digests = [b.get('digest') for b in backups]
+    independent = (all(isinstance(d, str) and re.fullmatch('[a-f0-9]{64}', d) for d in digests)
+                   and len(set(digests)) == len(rows))
+    outcomes = {}
+    for (key, linked), backup in zip(_DATABASE_POLICIES.items(), backups, strict=True):
+        row = rows[key]
+        initial, restored = (_mapping(row.get(k)) for k in ('initial', 'restored'))
+        same = ('tablesScanned', 'before', 'traceRows', 'unassignedRows', 'rawMarkerRows')
+        checks = dict(
+            writer=row.get('providers') == 'scripted' and row.get('traceDetail') == 'full'
+                   and row.get('traceDeleteWithDocument') is linked and row.get('stop') is False,
+            initial=_database_scan(initial, linked=linked, restored=False, tables=tables),
+            restored=_database_scan(restored, linked=linked, restored=True, tables=tables),
+            same_inventory=bool(initial.get('before')) and all(initial.get(k) == restored.get(k) for k in same),
+            backup=bool(independent and backup.get('format') == 'pg_dump custom'
+                        and backup.get('retained') == 'temporary test only'
+                        and backup.get('beforeDeletion') is True and backup.get('restoreIntoNewDatabase') is True),
+        )
+        outcomes[key] = dict(verified=all(checks.values()), checks=checks,
+                             tables=tables if checks['initial'] and checks['restored'] else None)
+    entries = _mapping(results.get('pg_trace_policy')).get('diagnostics')
+    verified = (isinstance(entries, list) and [_mapping(r).get('policy') for r in entries] == list(rows)
+                and all(v['verified'] for v in outcomes.values()))
+    return dict(verified=verified, policies=outcomes, scope='isolated_fresh_single_bank_only',
+                outside_control=[*_OUTSIDE, 'recorder_buffer', 'server_logs', 'preexisting_traces'],
+                authorizes_trial=False)
 
 
 def summarize_erasure(results):

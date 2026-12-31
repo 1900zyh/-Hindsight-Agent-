@@ -57,6 +57,7 @@ _FIELDS = frozenset('title goal scope phase progress next_step constraints evide
                     'authorization_source environment status allowed_actions risk run '
                     'test deployment branch'.split())
 _STATES = ('active', 'paused', 'planned', 'completed')
+_UNKNOWN = frozenset(('', '?', 'unknown', 'null', 'none', 'n/a', '未知', '不详', '待核实', '待核验'))
 
 
 def _json(value):
@@ -107,6 +108,23 @@ def _environment(task):
     elif not saved.get('branch'):
         saved.pop('branch', None)
     return saved
+
+
+def _known(value):
+    """Matching placeholders do not establish an identity or a receipt."""
+    if isinstance(value, str):
+        return value.strip().casefold() not in _UNKNOWN
+    if isinstance(value, dict):
+        return bool(value) and all(_known(v) for v in value.values())
+    if isinstance(value, list):
+        return bool(value) and all(_known(v) for v in value)
+    return type(value) in (int, float)
+
+
+def _environment_changes(saved, live):
+    unchecked = {k for k, v in saved.items() if not _known(v) or not _known(live.get(k))}
+    changed = sorted(k for k in saved.keys() - unchecked if live[k] != saved[k])
+    return changed, sorted(unchecked)
 
 
 def _summary(task):
@@ -308,7 +326,17 @@ def _has_evidence(record):
     refs = record.get('evidence')
     if not isinstance(refs, list):
         refs = [refs]
-    return bool(refs) and all(isinstance(ref, str) and ref.strip() for ref in refs)
+    return bool(refs) and all(isinstance(ref, str) and _known(ref) for ref in refs)
+
+
+def _diagnostic_direction(row):
+    """Withholding the fix also means withholding copies in the diagnostic text."""
+    direction = ''.join(row['direction'].casefold().split())
+    for field in ('attempt', 'verification'):
+        value = ''.join((row[field] or '').casefold().split())
+        if value and value in direction:
+            return '核对当前故障现象与组件运行环境'
+    return row['direction']
 
 
 def _proof(record, env, *, deployment=False):
@@ -318,7 +346,7 @@ def _proof(record, env, *, deployment=False):
         return 'unknown'
     keys = {'build', 'environment'} if deployment else {'build', 'attempt'}
     keys.update(k for k in ('branch', 'environment') if record.get(k))
-    if any(record.get(k) in ('', None) or env.get(k) in ('', None) for k in keys):
+    if any(not _known(record.get(k)) or not _known(env.get(k)) for k in keys):
         return 'unknown'
     if any(record[k] != env[k] for k in keys):
         return 'recheck'
@@ -331,7 +359,7 @@ def _run_status(run, probe):
     if not run:
         return None
     fields = ('id', 'build', 'attempt')
-    if any(run.get(k) in (None, '') for k in fields):
+    if any(not _known(run.get(k)) for k in fields):
         return 'verify'
     if run.get('status') in ('passed', 'failed', 'exited') and _has_evidence(run):
         return None
@@ -596,8 +624,7 @@ class TaskStore:
             return out
         self._last = lookup, _json(task), time.time(), refs
         previous = _environment(task)
-        changed = sorted(k for k in live.keys() & previous.keys() if live[k] != previous[k])
-        unchecked = sorted(previous.keys() - live.keys())
+        changed, unchecked = _environment_changes(previous, live)
         status = task['status']
         if status == 'active':
             if changed or unchecked:
@@ -761,6 +788,8 @@ class TaskStore:
     def reconcile(self, operation_id, evidence):
         """Attach independently verified success evidence after an interrupted call."""
         _check(operation_id, evidence)
+        if not _known(evidence):
+            return False
         with self._db(write=True) as db:
             row = db.execute('SELECT task FROM task_receipts WHERE scope=? AND operation=?',
                              (self.scope, operation_id)).fetchone()
@@ -793,8 +822,7 @@ class TaskStore:
                 return False
             task = _current(db, *key)
             saved = _environment(task)
-            if saved and (not isinstance(environment, dict) or any(
-                    k not in environment or environment[k] != v for k, v in saved.items())):
+            if saved and (not isinstance(environment, dict) or any(_environment_changes(saved, environment))):
                 return False
             if _run_status(task.get('run'), None):
                 return False
@@ -832,7 +860,7 @@ class TaskStore:
                 try:
                     dispatched = True
                     evidence = run(operation_id)
-                    if evidence is None:
+                    if not _known(evidence):
                         return dict(status='unknown', executed=None)
                     _check(evidence)
                 except Exception:
@@ -863,27 +891,28 @@ class TaskStore:
                                attempt, result, verification, evidence, origin, invalid_when)).lastrowid
 
     def experiences(self, issue, *, component='', version='', environment=None, limit=5):
-        """Rank verified matches first. Expose only diagnostics outside the tested scope."""
+        """Match the entire recorded scope, including any build and retry constraints."""
+        if environment is not None and not isinstance(environment, dict):
+            raise ValueError('environment requires a mapping')
         if not self.path.exists():
             return []
         env = _json(environment or {})
+        known = _known(component) and _known(version) and all(_known(v) for v in (environment or {}).values())
         with self._db() as db:
             rows = db.execute('''SELECT * FROM task_experiences WHERE scope=? AND issue=?
                 ORDER BY id DESC''', (self.scope, issue))
             found, seen = [], set()
             for r in rows:
-                exact = (component, version, env) == (r['component'], r['version'], r['environment'])
-                if any(not value or value.casefold() in ('unknown', '?', '未知', '待核实')
-                       for value in (component, version)):
-                    exact = False
-                proof = bool(r['origin'] in ('test', 'user') and r['verification'] and r['evidence']
-                             and r['result'] != 'unknown')
+                exact = known and (component, version, env) == (r['component'], r['version'], r['environment'])
+                proof = (r['origin'] in ('test', 'user') and _known(r['verification']) and _known(r['evidence'])
+                         and r['result'] != 'unknown')
                 key = (r['component'], r['version'], r['environment'], r['attempt'])
                 latest = key not in seen
                 if proof:
                     seen.add(key)
                 applicable = exact and proof and latest and r['result'] == 'success'
-                item = dict(id=r['id'], issue=issue, direction=r['direction'], component=r['component'],
+                direction = r['direction'] if applicable else _diagnostic_direction(r)
+                item = dict(id=r['id'], issue=issue, direction=direction, component=r['component'],
                             version=r['version'], applicable=applicable, execute=False, requires_authorization=True,
                             result=r['result'] if proof else 'unverified', evidence=r['evidence'] if proof else '')
                 if exact and proof and latest:

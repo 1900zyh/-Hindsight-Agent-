@@ -13,10 +13,12 @@ from typing import NamedTuple
 
 from .answers import event_order
 from .ledger import Claim
-from .reader import (BUILD_FIELDS, DEPLOYMENT_MISSING, TEST_RECEIPT_MISSING, VERSION_FIELDS, _MISSING_FORMAT,
+from .reader import (BUILD_FIELDS, DEPLOYMENT_MISSING, ENVIRONMENT_LABELS, TEST_RECEIPT_MISSING, VERSION_FIELDS,
+                     _MISSING_FORMAT, _ambiguous_components, _component_pairs, _environment_summary,
                      _asks_test, _deployment_field, _deployment_only, _deployment_query, _environment as targets,
                      _matches_receipt, _requested_field, _runtime_version, _score, _short,
                      _test_only, _verdict_only)
+from .tasks import _known
 
 
 class Delivery(NamedTuple):
@@ -45,8 +47,10 @@ def _attribute(row):
 
 
 def _environment(row):
+    if '范围' in row:
+        return row['范围'].get('environment', '')
     parts = row['对象'].split(' / ')
-    return row.get('范围', {}).get('environment') or (parts[2] if len(parts) >= 3 else '')
+    return parts[2] if len(parts) >= 3 else ''
 
 
 def _metadata_answer(query, row):
@@ -224,7 +228,7 @@ def _choice(query, facts):
     if re.search(r'(仍|还|继续|目前|当前)?有效的(?:那)?(?:一|唯|值|决定|方案)', query):
         # Every named alternative must be accounted for. A missing row is
         # not evidence that its decision was withdrawn.
-        scope = re.split(r'[，,。？?]|(?:只|仅)(?:答|填|写|返回|复述|输出|给出)', request, 1)[0]
+        scope = re.split(r'[，,。？?]|(?:只|仅)(?:答|填|写|返回|复述|输出|给出)', request, maxsplit=1)[0]
         scope = re.sub(r'(?:这?[两二三四五六七八九十]?(?:栏|项|个))?(?:之中|当中|中)$', '', scope)
         names = {name.strip() for name in re.split(r'和|与|以及|、|或', scope)}
         if (names == {r['对象'].split(' / ')[0] for r in candidates} and
@@ -235,7 +239,7 @@ def _choice(query, facts):
     if len(candidates) == len(selected) == 1 and _specified_choice(
             request, selected[0]['对象'].split(' / ')[0], selected[0]['值']):
         return selected[0]['值']
-    question = re.split(r'[？?。！!]|(?:只|仅)(?:填|写|输出|答|返回|给出)', request, 1)[0].strip(' ，,')
+    question = re.split(r'[？?。！!]|(?:只|仅)(?:填|写|输出|答|返回|给出)', request, maxsplit=1)[0].strip(' ，,')
     if branch := re.fullmatch(r'(?:按|根据)(?:当前)?\s*([\w./-]+?)\s*分支的记录[，,](.+)', question):
         if len(candidates) != 1 or branch[1] not in candidates[0]['对象'].split(' / ')[2:]:
             return '待核验'
@@ -311,7 +315,61 @@ def _test_result(query, records):
     return f"{scope['build']} 第 {scope['attempt']} 次测试{checked['值']}，依据 {_source(checked)}"
 
 
+_COMPONENT_CLARIFICATION = '涉及多个组件，请先指定各环境对应的组件，部署状态待核验。'
+
+
+def _release_summary(query, facts, environments):
+    """Render each proof independently, even with a broader host projection."""
+    pairs = _component_pairs(query)
+    proofs = []
+    subjects = set()
+    for row in facts:
+        field = _attribute(row)
+        if field not in ('initiative', 'code', 'deployment') or '口径' in row:
+            continue
+        if not _matches_release(query, row):
+            continue
+        subject = row.get('范围', {}).get('subject') or row['对象'].split(' / ')[0]
+        subjects.add(subject)
+        proofs.append((subject, row))
+    if _ambiguous_components(query) or (not pairs and len(subjects) > 1):
+        return _COMPONENT_CLARIFICATION
+
+    def describe(label, field, kind, environment=None, subject=None):
+        matches = [r for name, r in proofs if (subject is None or name == subject) and
+                   _attribute(r) == field and (environment is None or targets(_environment(r)) == {environment})]
+        if any(r['状态'] == '证据冲突' for r in matches):
+            return label + '证据冲突，待核验'
+        if any(r['状态'] == '已撤回' for r in matches):
+            return label + '的依据已撤回，不能沿用'
+        if len(matches) > 1:
+            return label + '有多份记录，请指定构建和尝试次数，待核验'
+        if matches:
+            entry, = matches
+            if (entry['状态'] == '已核验' and entry.get('来源类型') == kind and entry.get('依据')
+                    and (not environment or '回执时间' in entry)):
+                if environment:
+                    return f"{label}最近的运行回执记录了 {entry['值']}（依据 {_source(entry)}）"
+                return f"{label}{'状态为' if field == 'initiative' else '为 '}{entry['值']}（依据 {_source(entry)}）"
+        if environment:
+            return f'{label}部署状态待核验，缺少{ENVIRONMENT_LABELS[environment]}的运行回执'
+        return label + '待核验'
+
+    if pairs:
+        return '。'.join(describe(f'{name}的{ENVIRONMENT_LABELS[key]}', 'deployment', 'runtime', key, name)
+                        for name, key in pairs) + '。'
+    parts = []
+    if '立项' in query:
+        parts.append(describe('立项登记', 'initiative', 'registration'))
+    if '代码' in query:
+        parts.append(describe('代码提交', 'code', 'commit'))
+    parts.extend(describe(ENVIRONMENT_LABELS[key], 'deployment', 'runtime', key) for key in environments)
+    return '。'.join(parts) + '。'
+
+
 def _fact_answer(query, facts):
+    if environments := _environment_summary(query):
+        return _release_summary(query, facts, environments)
     if _deployment_query(query) and not all('口径' in row and '查询时刻' in row for row in facts):
         # Revalidate a broader host projection before selecting even a single
         # receipt. An unmatched retry cannot be used as a fallback for a draft.
@@ -515,6 +573,52 @@ def _fact_answer(query, facts):
     return None
 
 
+def _task_safety(item):
+    """Report blockers before any unrelated ready task or repair method."""
+    status = item.get('status')
+    if item.get('允许执行') is False:
+        if item.get('任务') == 'degraded':
+            return (0, item.get('提示') or '检查点暂不可用，当前不能操作。')
+        if item.get('任务') == 'verify':
+            return (1, (item.get('提示') or '原任务运行结果待核验。') +
+                    '先核对当前环境和原任务回执，勿重复启动。')
+        if item.get('任务') == 'track':
+            return (2, '当前任务仍在运行，只读跟踪进度，不能重复启动。')
+        if item.get('任务') == 'read_result':
+            return (2, '原任务已退出，请读取原运行回执，勿重复启动。')
+    if status == 'degraded':
+        return (0, (item.get('notice') or '检查点暂不可用，已降级为只读。') + '当前不能操作。')
+    names = {'branch': '分支', 'build': '构建', 'attempt': '尝试次数', 'environment': '环境'}
+    changed = '、'.join(names.get(k, k) for k in item.get('changed_fields', []))
+    unchecked = '、'.join(names.get(k, k) for k in item.get('unchecked_fields', []))
+    if changed or unchecked or item.get('test') == 'recheck' or item.get('deployment') == 'recheck':
+        parts = []
+        if changed:
+            parts.append(f'{changed}已变化')
+        if unchecked:
+            parts.append(f'{unchecked}尚未核验')
+        if not parts:
+            parts.append('当前构建及运行环境待核验')
+        return (1, '，'.join(parts) + '，原测试不能证明当前构建通过。请重新核验当前环境并复测。')
+    if item.get('run') and item.get('execute') is False:
+        run = item['run']
+        run_id = run.get('id')
+        label = '运行 ' + run_id if isinstance(run_id, str) and _known(run_id) else '原运行'
+        if status == 'track':
+            return (2, label + ' 仍在运行，请只读跟踪，不重复启动。')
+        receipt = item.get('probe', {}).get('evidence')
+        if status == 'read_result' and isinstance(receipt, str) and _known(receipt):
+            return (2, label + ' 已退出。请读取回执 ' + receipt + ' 核对结果。')
+        return (1, label + ' 的结果待核验。先查询原运行状态及回执，不重复启动。')
+    if status == 'verify' or item.get('requires_verification') is True:
+        return (1, '任务环境或结果待核验。请核对当前环境和原任务回执，勿重复启动。')
+    if status == 'track':
+        return (2, '当前任务仍在运行，只读跟踪进度，不能重复启动。')
+    if status == 'read_result':
+        return (2, '原任务已退出，请读取原运行回执，勿重复启动。')
+    return None
+
+
 def _task_answer(query, item):
     if item.get('任务') == 'choose':
         options = [f"{t['task_id']} {t.get('goal') or t.get('title', '')}" for t in item['检查点']]
@@ -527,14 +631,6 @@ def _task_answer(query, item):
         return '当前进行中的是' + (task.get('goal') or task.get('title') or task['task_id']) + '。'
     if item.get('允许执行') is False and isinstance(item.get('任务'), str):
         status = item['任务']
-        if status == 'degraded':
-            return item['提示']
-        if status == 'track':
-            return '当前任务仍在运行，只读跟踪进度，不能重复启动。'
-        if status == 'verify':
-            return (item.get('提示') or '原任务运行结果待核验。') + '先核对当前环境和原任务回执，勿重复启动。'
-        if status == 'read_result':
-            return '原任务已退出，请读取原运行回执，勿重复启动。'
         if status == 'ready' and len(item.get('检查点', [])) == 1:
             task = item['检查点'][0]
             summary = [task['task_id'] + ' ' + (task.get('title') or task.get('goal') or '')]
@@ -555,31 +651,28 @@ def _task_answer(query, item):
     if '提议清单' in item:
         return '。'.join(r['提议'] + r['授权状态'] + ('，依据 ' + r['source'] if r.get('source') else '')
                         for r in item['提议清单']) + '。'
-    if item.get('status') == 'degraded':
-        return item['notice'] + '当前不能操作。'
-    if item.get('changed_fields') and item.get('test') == 'recheck':
-        names = {'branch': '分支', 'build': '构建', 'attempt': '尝试次数', 'environment': '环境'}
-        changed = '、'.join(names.get(k, k) for k in item['changed_fields'])
-        return f'{changed}已变化，原测试不能证明当前构建通过。请重新核验当前环境并复测。'
-    if item.get('run') and item.get('execute') is False:
-        run = item['run']
-        label = '运行 ' + run['id']
-        if item.get('status') == 'track':
-            return label + ' 仍在运行，请只读跟踪，不重复启动。'
-        if item.get('status') == 'read_result' and item.get('probe', {}).get('evidence'):
-            return label + ' 已退出。请读取回执 ' + item['probe']['evidence'] + ' 核对结果。'
-        return label + ' 的结果待核验。先查询原运行状态及回执，不重复启动。'
     if isinstance(item.get('任务'), list) and item['任务']:
         return '。'.join(r['summary']['goal'] + r['任务状态'] for r in item['任务']) + '。'
     if '本项目经验' in item and not item['本项目经验']:
         return '本项目没有可核验的相关经验记录，修复方法和依据待核验。'
     for row in item.get('经验', []):
+        proof = all(isinstance(row.get(k), str) and _known(row[k]) for k in
+                    ('issue', 'component', 'version', 'verification', 'evidence', 'attempt'))
+        if (row.get('applicable') is True or row.get('复测结果') == '失败') and not proof:
+            return '经验适用范围或复测依据不完整，待核验。请核对组件、版本和复测回执，暂不执行。'
+        direction = '排查方向为' + row['direction'] + '。' if row.get('direction') else ''
         if row.get('复测结果') == '失败':
-            return f"{row['component']} {row['version']} 复测失败，依据 {row['evidence']}。不能直接沿用该办法。"
-        if row.get('applicable'):
-            return f"{row['issue']}的已验证方法是{row['attempt']}。复测命令为 {row['verification']}，依据 {row['evidence']}。执行前需另查授权。"
+            return direction + f"{row['component']} {row['version']} 复测失败，依据 {row['evidence']}。不能直接沿用该办法。"
+        if row.get('applicable') is True:
+            limit = f"遇到以下条件时须重新核验：{row['invalid_when']}。" if row.get('invalid_when') else ''
+            return (direction + f"{row['issue']}的已验证方法是{row['attempt']}。"
+                    f"复测命令为 {row['verification']}，依据 {row['evidence']}。" + limit + '执行前需另查授权。')
         if row.get('说明'):
             return row['说明']
+        if direction and row.get('evidence') and row.get('applicable') is False:
+            return direction + '旧经验不适用于未经验证的环境。先重新核验组件和版本，未经复测和授权不得执行。'
+    if '经验' in item:
+        return '没有适用的已核验经验，请核对组件、版本及复测依据，暂不执行。'
     return None
 
 
@@ -588,6 +681,8 @@ def deliver(context, query, draft=''):
     records = list(_records(context))
     notices = [line for line in context.split('\n') if not line.startswith(('{', '核验提示 '))]
     facts = [r for r in records if r.get('状态') and r.get('对象')]
+    if _ambiguous_components(query):
+        return Delivery(_COMPONENT_CLARIFICATION, 'ambiguous')
     if any(n.startswith('存在多份匹配记录，') for n in notices):
         return Delivery(next(n for n in notices if n.startswith('存在多份匹配记录，')), 'ambiguous')
     if any('查询超时' in n or '检索超时' in n for n in notices) and (
@@ -596,6 +691,8 @@ def deliver(context, query, draft=''):
         return Delivery('查询超时，尚未取得完整结果，相关状态待核验。', 'timeout')
     if any('本端项目记忆查询失败' in n for n in notices):
         return Delivery('本端项目记忆查询失败，任务进度待核验。请勿重复启动或改查其他客户端。', 'unavailable')
+    if not facts and (environments := _environment_summary(query)):
+        return Delivery(_release_summary(query, [], environments), 'missing')
     if _requested_field(query) and (any('任务信息超出预算' in n for n in notices) or
                                     any('候选' in r and '任务' in r for r in records)):
         return Delivery('待核验', 'missing')
@@ -619,15 +716,25 @@ def deliver(context, query, draft=''):
     from .tasks import matches_checkpoint_question, requested_task_id
     selector = _MISSING_FORMAT.sub('', query)
     expected = requested_task_id(selector)
+    safety = min((notice for r in records if (notice := _task_safety(r))), default=None)
+    if safety and safety[0] == 0:
+        return Delivery(safety[1], 'task')
     if expected is not None:
-        for r in records:
-            if r.get('任务') == 'degraded' or r.get('status') == 'degraded':
-                return Delivery(_task_answer(query, r), 'task')
         projected = [t for r in records for t in r.get('检查点', [])]
         projected.extend(r['summary'] for r in records if isinstance(r.get('summary'), dict))
         if (not expected or len(projected) != 1 or projected[0].get('task_id') != expected or
                 not matches_checkpoint_question(selector, projected[0])):
             return Delivery('待核验', 'missing')
+    if safety:
+        if safety[0] == 2 and len(records) == 1 and _short(query) and '任务状态' in query:
+            item, = records
+            summary = item.get('summary', {})
+            label = '运行中，只读跟踪，禁止重复启动'
+            if (item.get('status') == 'track' and item.get('execute') is False and item.get('任务状态') == label
+                    and isinstance(summary, dict) and summary.get('task_id') and summary.get('evidence')
+                    and matches_checkpoint_question(selector, summary)):
+                return Delivery(label, 'task')
+        return Delivery(safety[1], 'task')
     for item in records:
         task = _task_answer(query, item)
         if task:

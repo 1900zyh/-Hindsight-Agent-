@@ -4,7 +4,8 @@ import json
 import unittest
 
 from memory_guard.erasure import _RESTORE
-from memory_guard.erasure_status import controlled_erasure, local_progress, summarize_erasure, trace_first_erasure
+from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, local_progress,
+                                         summarize_erasure, trace_first_erasure)
 
 
 LAYERS = ('original', 'facts', 'observations', 'pages', 'index', 'cache')
@@ -103,6 +104,57 @@ def trace_first_receipts():
 
 
 class ErasureStatusTests(unittest.TestCase):
+    @staticmethod
+    def trace_database():
+        rows = []
+        for linked in (False, True):
+            scan = dict(tablesScanned=20, before=dict(async_operations=1, chunks=1, documents=1,
+                        memory_units=2, mental_model_history=1, mental_models=1), afterDocumentCommit={},
+                        afterAPI={}, after={}, traceRows=10, unassignedRows=2, rawMarkerRows=6, freshProbeRows=1,
+                        traceDeleteWithDocument=linked, removedByEngine=2 if linked else 0, cascadeIdsVerified=True,
+                        policyVerified=True, queuedWritesFlushed=True, retainedIndependent=True,
+                        observationRebuilt=True, cachedDeliveryBlocked=True, terminalJobsRemoved=2,
+                        directInsertVerified=True, directUpdateVerified=True, usageVerified=True)
+            backup = dict(format='pg_dump custom', beforeDeletion=True, digest=('b' if linked else 'a') * 64,
+                          restoreIntoNewDatabase=True, retained='temporary test only')
+            rows.append(dict(policy='db_linked' if linked else 'db_default', engine='1.4.1', scenario='M099',
+                             providers='scripted', traceDetail='full', stop=False, traceDeleteWithDocument=linked,
+                             pgBackup=backup, initial=dict(scan, restored=False), restored=dict(deepcopy(scan), restored=True)))
+        return dict(receipts(), pg_trace_policy=dict(diagnostics=rows))
+
+    def test_M099_database_prevention_never_changes_negative_controls(self):
+        data = self.trace_database()
+        original = deepcopy(data)
+        result = database_trace_prevention(data)
+        self.assertIs(result['verified'], True)
+        self.assertIs(result['authorizes_trial'], False)
+        self.assertEqual(list(result['policies']), ['db_default', 'db_linked'])
+        self.assertIn('preexisting_traces', result['outside_control'])
+        self.assertEqual(data, original)
+        baseline = summarize_erasure(data)
+        self.assertIs(baseline['stop'], True)
+        self.assertEqual([v['residual'] for v in baseline['policies'].values()], [6, 4, 0])
+        del data['pg_trace_policy']
+        self.assertIs(database_trace_prevention(data)['verified'], False)
+        self.assertEqual(summarize_erasure(data), baseline)
+
+    def test_M099_database_prevention_requires_independent_backup_and_verified_writes(self):
+        data = self.trace_database()
+        first, second = data['pg_trace_policy']['diagnostics']
+        for rows in ([], [first], [first, first], [second, first], [first, dict(second, pgBackup=first['pgBackup'])],
+                     [first, dict(second, stop=0)], [first, dict(second, traceDetail='metadata')]):
+            data['pg_trace_policy']['diagnostics'] = rows
+            self.assertIs(database_trace_prevention(data)['verified'], False)
+        for key, value in dict(rawMarkerRows=0, traceRows=0, freshProbeRows=True, after={'llm_requests': 1},
+                               afterDocumentCommit=[], afterAPI=None, unassignedRows=2.0, policyVerified=1,
+                               cascadeIdsVerified=False, tablesScanned=33, terminalJobsRemoved=1,
+                               directInsertVerified=1, directUpdateVerified=False, usageVerified=False,
+                               queuedWritesFlushed=False, restored=False, removedByEngine=0).items():
+            with self.subTest(field=key):
+                scan = dict(second['restored'], **{key: value})
+                data['pg_trace_policy']['diagnostics'] = [first, dict(second, restored=scan)]
+                self.assertIs(database_trace_prevention(data)['verified'], False)
+
     def test_M099_trace_first_is_separate_from_ordinary_deletion_and_trial_decisions(self):
         data = trace_first_receipts()
         snapshot = deepcopy(data)

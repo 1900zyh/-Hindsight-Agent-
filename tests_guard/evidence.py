@@ -10,7 +10,8 @@ from uuid import NAMESPACE_URL, uuid5
 from memory_guard.answers import ANSWER_RULES, present
 from memory_guard.delivery import deliver
 from memory_guard.evaluation import ratio
-from memory_guard.erasure_status import controlled_erasure, summarize_erasure, trace_first_erasure
+from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, summarize_erasure,
+                                         trace_first_erasure)
 from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import Scope, fingerprint
 from .local_eval import assess, digest
@@ -369,6 +370,9 @@ def evaluate_case(case, row, results, answers, reviews):
         controlled = controlled_erasure(results)
         row['controlled'] = controlled
         row['trace_first'] = trace_first_erasure(results)
+        row['database_trace_prevention'] = database_trace_prevention(results)
+        if 'pg_trace_policy' in results and not row['database_trace_prevention']['verified']:
+            gaps.append('缺少数据库在首次写入前拦截追踪正文并在备份恢复后复验的完整回执。')
         if not row['trace_first']['verified']:
             gaps.append('缺少在删除原件前清理追踪并核对提交时残留的完整回执。')
         if not controlled['verified']:

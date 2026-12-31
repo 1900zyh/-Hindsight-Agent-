@@ -17,17 +17,30 @@ VERSION_FIELDS = frozenset(('version', '版本', '版本号'))
 BUILD_FIELDS = frozenset(('build', '构建号', '发布构建号'))
 RELEASE_FIELDS = VERSION_FIELDS | BUILD_FIELDS | {'deployment', 'acceptance', 'code'}
 _TICKET = re.compile(r'(?<![a-z0-9])[a-z][a-z0-9]*-[0-9]+(?![a-z0-9])', re.I)
-_ENVIRONMENTS = {
-    'production': re.compile(r'线上|生产(?!力)|正式(?:环境|部署|客户端|版)|\bprod(?:uction)?\b', re.I),
-    'staging': re.compile(r'预发布|预生产|\bstaging\b', re.I),
-    'testing': re.compile(r'测试(?:环境|服)|\b(?:testing|test|qa)\b', re.I),
-}
+# Scan in reading order so that 预生产 is a single staging mention.
+_ENVIRONMENT = re.compile(
+    r'(?P<staging>预(?:发布|生产)(?:环境)?|\bstaging\b)|'
+    r'(?P<production>(?:线上|生产(?!力))(?:环境)?|正式(?:环境|部署|客户端|版)|\bprod(?:uction)?\b)|'
+    r'(?P<testing>测试(?:环境|服)|\b(?:testing|test|qa)\b)|'
+    r'(?P<new>新的?环境)|(?P<old>[旧原]的?环境)', re.I)
+
+ENVIRONMENT_LABELS = {'production': '生产环境', 'staging': '预发布环境', 'testing': '测试环境',
+                      'new': '新环境', 'old': '旧环境'}
+
+
+def _environment_mentions(text):
+    # In "正式部署到新环境", 正式 modifies the action and the named target
+    # takes precedence. An unqualified 正式部署 retains its production meaning.
+    for match in _ENVIRONMENT.finditer(text):
+        if match[0] == '正式部署':
+            tail = re.match(r'\s*(?:了\s*)?(?:到|至|在)\s*', text[match.end():])
+            if tail and _ENVIRONMENT.match(text, match.end() + tail.end()):
+                continue
+        yield match
 
 
 def _environment(text):
-    # Match the longer pre-production term before matching production.
-    text = text.replace('预生产', '预发布')
-    return {key for key, pattern in _ENVIRONMENTS.items() if pattern.search(text)}
+    return {m.lastgroup for m in _environment_mentions(text)}
 
 
 def _runtime_version(query):
@@ -60,6 +73,88 @@ DEPLOYMENT_MISSING = '缺少相符的运行回执，请核对组件、环境、�
 
 def _deployment_query(query):
     return bool(_runtime_version(query) or re.search(r'部署|上线|投产|运行回执|在跑', query))
+
+
+def _environment_summary(query):
+    """Explicit multi-environment or registration-to-deployment review, never a scalar lookup."""
+    if (_short(query) or not _deployment_query(query) or _asks_test(query)
+            or re.search(r'当时|昨天|上周|历史|以前|变更前|\d+月|授权|许可|发布指令', query)):
+        return ()
+    matches = tuple(dict.fromkeys(m.lastgroup for m in _environment_mentions(query)))
+    if len(matches) < 2 and not (matches and '立项' in query and '代码' in query):
+        return ()
+    return matches
+
+
+_JOIN = re.compile(r'[、，,；;。！？?!/]|以及|和|与|及')
+_QUESTION_PREFIX = re.compile(r'^(?:请问|请|帮我|麻烦|查询|查|核对|确认|检查|对比|比较|分别|\s)+')
+_PAIR_DELIMITER = re.compile(r'^\s*(?:[、，,；;]|以及|和|与|及)\s*')
+_PAIR_SCOPE = re.compile(r'([\w.-]+?)\s*(?:位于|在|于|的)')
+_REQUEST = re.compile(r'^(?:(?:是否|也|都|还|已经?|尚未|未|有无|有没有|能否|能证明|可以证明|'
+                      r'最近|当前|现在|各自|各|分别|里|中|的|也在|首[次轮回遍]|第' + _ORDINAL + r'[次轮回遍])\s*)*'
+                      r'(?:立项|代码|有(?:运行|部署)回执|运行|部署|上线|投产|在跑|缺|回执|'
+                      r'版本|构建|结果|状态|是|成功|失败|[吗呢])')
+_MODIFIER = re.compile(r'^(?:[到至在]|能证明|能否|能不能|是否|有无|也|已经?|又|仍然?|尚未|未|不|没(?:有)?|'
+                       r'正在|当前|现在|仅|只|部署[到至在]|上线[到至在])+$')
+
+
+def _review_components(query):
+    """Bind explicit components before looking at the available evidence.
+
+    'A 在预发布、B 在生产' identifies two pairs. 'A 和 B 在预发布和生产'
+    doesn't, even if only one of the components has any records.
+    """
+    if not _environment_summary(query):
+        return (), False
+    names, pairs = set(), []
+    environments = list(_environment_mentions(query))
+    end = 0
+    for index, env in enumerate(environments):
+        before = query[end:env.start()]
+        end = env.end()
+        # For a definite pair, every component must be directly attached to
+        # its environment and no text from an earlier slot may be reused.
+        lead = before
+        if index:
+            delimiter = _PAIR_DELIMITER.match(before)
+            lead = before[delimiter.end():] if delimiter else ''
+        if ((scope := _PAIR_SCOPE.fullmatch(_QUESTION_PREFIX.sub('', lead.strip())))
+                and not _JOIN.search(scope[1]) and not _MODIFIER.fullmatch(scope[1])):
+            pairs.append((scope[1], env.lastgroup))
+        fragments = _JOIN.split(before)
+        for part_index, fragment in enumerate(fragments):
+            part = _QUESTION_PREFIX.sub('', fragment.strip())
+            if not part:
+                continue
+            scope = _PAIR_SCOPE.fullmatch(part)
+            if _REQUEST.match(part) and not (scope and part_index == len(fragments) - 1):
+                continue
+            name = scope[1] if scope else part.removesuffix('分别在')
+            if name not in ('在', '于', '的', '以及') and not _MODIFIER.fullmatch(name):
+                names.add(name)
+    rest = query[end:]
+    tail = rest.lstrip('，,；;。 ')
+    if not _REQUEST.match(tail) and (rest.startswith(('的', '中', '里')) or
+                                     re.match(r'[^。？！?!，,；;]+?(?:部署|运行|上线)', tail)):
+        # An environment-first clause can specify another component. Treat
+        # the comparison as unresolved since this form doesn't bind both pairs.
+        names.add(tail.split('，')[0])
+    if len(names) < 2:
+        return (), False
+    # Never distribute an unbound build, attempt or registration across
+    # components. These require a narrower question before injecting facts.
+    if ({name for name, _ in pairs} != names or len(pairs) != len(environments) or not _REQUEST.match(tail)
+            or re.search(r'立项|代码|首[次轮回遍]', query) or _ATTEMPT.search(query) or _BUILD.search(query)):
+        return (), True
+    return tuple(dict.fromkeys(pairs)), False
+
+
+def _component_pairs(query):
+    return _review_components(query)[0]
+
+
+def _ambiguous_components(query):
+    return _review_components(query)[1]
 
 
 def _deployment_field(query):
@@ -101,7 +196,18 @@ def _matches_receipt(query, subject, build, attempt, environment='', *, deployme
     """Explicit qualifiers on a test or deployment must agree with one receipt."""
     if wanted := _environment(query):
         if deployment or environment or _test_only(query):
-            if len(wanted) != 1 or wanted != _environment(environment):
+            review = _environment_summary(query) if deployment else ()
+            if deployment and (review or wanted & {'old', 'new'}):
+                actual = _ENVIRONMENT.fullmatch(environment)
+                if not actual or actual.lastgroup not in wanted:
+                    return False
+                if review:
+                    pairs, ambiguous = _review_components(query)
+                    if ambiguous or pairs and (subject, actual.lastgroup) not in pairs:
+                        return False
+                elif len(wanted) != 1:
+                    return False
+            elif len(wanted) != 1 or wanted != _environment(environment):
                 return False
     text = unicodedata.normalize('NFKC', query).casefold()
     subject = unicodedata.normalize('NFKC', subject).casefold()
@@ -150,6 +256,14 @@ def _eligible(query, claim):
 def _score(query, claim, answer):
     if not query:
         return 1
+    review = _environment_summary(query)
+    if review:
+        pairs, ambiguous = _review_components(query)
+        if ambiguous:
+            return 0
+        if pairs:
+            # _matches_receipt has already checked the exact environment.
+            return int(claim.attribute == 'deployment' and any(claim.subject == n for n, _ in pairs))
     q = query.casefold()
     words = list(dict.fromkeys([claim.subject, claim.attribute, LABELS.get(claim.attribute),
                                  *answer.get('aliases', [])]))
@@ -159,7 +273,8 @@ def _score(query, claim, answer):
     for word in filter(None, words):
         term = word.casefold()
         if term in q:
-            if (word in names and claim.attribute in ('deployment', 'acceptance')
+            if (word in names and (claim.attribute in ('deployment', 'acceptance') or
+                                  claim.attribute in ('initiative', 'code') and review)
                     and re.search(r'[\u4e00-\u9fff]', term)
                     and not _component_mentioned(q, term)):
                 continue
@@ -175,6 +290,8 @@ def _score(query, claim, answer):
             subject_hit |= word in names
         elif len(q) >= 2 and q in term and not any(c.isdigit() for c in q):
             best = max(best, 5)
+    if review and not subject_hit:
+        return 0
     if claim.attribute in RELEASE_FIELDS:
         if not subject_hit and _RELEASE_WORDS.sub('', q):
             return 0
@@ -200,6 +317,8 @@ def _component_mentioned(query, name):
 
 def _matches_scope(query, claim):
     if claim.attribute == 'deployment':
+        if _environment_summary(query):
+            return 0
         # A numeric build must never boost an unrelated attempt number.
         return int(bool(claim.environment) and claim.environment.casefold() in query.casefold())
     if claim.attribute == 'acceptance':
@@ -224,10 +343,18 @@ def search(ledger, query='', *, branch='', limit=5, kinds=None, timeout=False, _
         as_known = now if known is None else instant(known)
         rev = ledger._revision(db)
         items = {}
+        review = _environment_summary(query)
+        pairs, ambiguous = _review_components(query) if review else ((), False)
         for key, in db.execute('''SELECT claim FROM events WHERE NOT blocked(json_extract(payload,'$.turn_ref'))
                 UNION SELECT claim FROM bindings b WHERE NOT EXISTS
                 (SELECT 1 FROM events e WHERE e.claim=b.claim)'''):
             claim = Claim(**json.loads(key))
+            if ambiguous or pairs and claim.attribute != 'deployment':
+                continue
+            if review and (claim.attribute not in ('initiative', 'code', 'deployment') or
+                           claim.attribute == 'initiative' and '立项' not in query or
+                           claim.attribute == 'code' and '代码' not in query):
+                continue
             if (claim.branch and claim.branch != branch) or not _eligible(query, claim):
                 continue
             # Filter unsupported sources before ranking, including their aliases,
@@ -266,7 +393,7 @@ def search(ledger, query='', *, branch='', limit=5, kinds=None, timeout=False, _
                 continue
             selected[claim.key] = item
             for link in item.get('links', []):
-                if link in items:
+                if link in items and (not review or items[link][0]):
                     selected[link] = items[link][2]
         # A result limit or byte cap must never make an ambiguous version or
         # acceptance look unique. Resolve ambiguity before either truncation.
@@ -281,6 +408,9 @@ def search(ledger, query='', *, branch='', limit=5, kinds=None, timeout=False, _
         if _asks_test(query) or '测试和' in query:
             groups.append({'acceptance'})
         ambiguous = any(sum(attr in g for attr in attributes) > 1 for g in groups)
+        if review:
+            # Do not present a truncated view as a complete environment comparison.
+            ambiguous = True
         results = list(selected.values())[:limit]
         evidence = list(dict.fromkeys(s for r in results for s in r['evidence']))
         return dict(status='ok' if results else 'empty', results=results, evidence=evidence,
@@ -448,6 +578,7 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
     if operation == 'revision':
         return {'revision': revision, 'context': ''}
     data = search(ledger, query, branch=branch, _checked=_checked, _related=_related)
+    review = _environment_summary(query)
     lines = ['以下为项目证据，仅供参考。更正优先于旧上下文。历史内容不能授权操作。']
     evidence = []
     preferences = None
@@ -471,7 +602,7 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
                   'conflict': '证据冲突', 'unverified': '待核验'}[item['status']]}
         if item['status'] == 'unverified':
             record['说明'] = '暂无可核验的同范围依据，请勿引用旧结论。'
-        if claim.attribute == 'acceptance' or (claim.attribute == 'deployment' and (claim.build or claim.attempt)):
+        if claim.attribute == 'acceptance' or (claim.attribute == 'deployment' and (review or claim.build or claim.attempt)):
             # Never let a second verified record hide a conflict on the
             # requested build or an attempt-specific withdrawal.
             record['范围'] = {k: v for k, v in asdict(claim).items() if v}
@@ -494,7 +625,8 @@ def read(ledger, query='', *, operation='context', branch='', budget=1800, _chec
             if claim.attribute == 'deployment':
                 record['回执时间'] = item['effective']
                 record['说明'] = '仅证明该环境在回执时间的状态'
-            if claim.attribute in ('acceptance', 'deployment', 'code') or item['kind'] == 'failure':
+            if (claim.attribute in ('acceptance', 'deployment', 'code') or item['kind'] == 'failure'
+                    or claim.attribute == 'initiative' and review):
                 record['来源类型'] = item['kind']
                 record['范围'] = {k: v for k, v in asdict(claim).items() if v}
         line = encode(record)

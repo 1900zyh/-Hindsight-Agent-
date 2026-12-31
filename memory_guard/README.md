@@ -111,6 +111,8 @@ $report.scenarios.M099
 $report.erasure.policies
 $report.controlled_erasure.policies
 $report.trace_first_erasure.policies
+$report.database_trace_prevention.policies
+$report.drills_verified
 ~~~
 
 - 组合测试依赖 Python 3.11 的 Hindsight API 1.4.1 环境、`asyncpg`、含 `vector` 扩展及 `initdb` 和 `pg_ctl` 的 PostgreSQL、Git、Node.js 及 `@vectorize-io/hindsight-coding-agents` 0.10.1。部分引擎测试用预设的模型与向量响应。真实召回实验需要 `onnxruntime`、`tokenizers`、`numpy` 和本地 BGE 模型。组合命令默认从 `Path(sys.prefix).parent / 'personal_prefs' / 'model'` 查找 `model_quantized.onnx` 和 `tokenizer.json`，文件须匹配 [semantic.py](../personal_prefs/semantic.py) 的摘要。单独运行 `tests_guard.pg_recall` 可用 `--model-dir` 指定位置。
@@ -131,6 +133,9 @@ $report.trace_first_erasure.policies
 | `pg_cleanup`、`pg_linked_cleanup` | 分别在完整追踪和跟随文档删除的单库副本上复核定向清理。覆盖清单遗漏、混合片段、回滚、重试、原地恢复相同记录和再次批准。 |
 | `pg_delete` | M099 分开演练受控新写入和带旧追踪的资料。核查删除时的回执丢失、重试、独立材料保留、混合观察重建，随后从删除前的 PostgreSQL 备份恢复到新库，重新核实清理范围与结果。 |
 | `pg_trace_first` | 两份旧库分别关闭、开启随文档删除。将追踪清理提前，原件最后删除。在进程刚退出且引擎尚未重开时独立查表，另从旧备份还原到新库再测。 |
+| `pg_trace_policy` | 两个初始无追踪的隔离单库分别关闭、开启随文档删除。用完整追踪的 1.4.1 写入器产生记录，核对数据库保存前剥离正文、错误和任意元数据。保留可验证的关联和用量，恢复备份后另查新写入及删除。 |
+
+报告的 `drills` 另存四项实际执行的组合演练。覆盖双会话并发撤权与丢失回执、立项提交及多环境运行回执、禁记后的断网重试与偏好学习，以及排障版本和审批。报告核对每项的分母、行为与交付结果。组合结果不计入原有 100 项，也不重复计入自动化检查次数。
 
 使用同一套本地依赖可单跑下列检查。`$pg` 所指的目录还需有与临时服务器匹配的 `pg_dump` 和 `pg_restore`。`pg_pair` 也支持 `--model-dir`。
 
@@ -138,6 +143,7 @@ $report.trace_first_erasure.policies
 python -B -X utf8 -m tests_guard.pg_pair --pg-bin $pg
 python -B -X utf8 -m tests_guard.pg_delete --pg-bin $pg
 python -B -X utf8 -m tests_guard.pg_trace_first --pg-bin $pg
+python -B -X utf8 -m tests_guard.pg_trace_policy --pg-bin $pg
 python -B -X utf8 -m unittest tests_guard.test_guarded_delete tests_guard.test_trial tests_guard.test_degraded tests_guard.test_route_adapters
 ~~~
 
@@ -263,3 +269,11 @@ print(status['pilot'], status['rollout'])
 3. `apply_trace_first` 锁定并重新核查清单，先提交禁用限制，再改写指定追踪中属于原件的片段。保留无关来源。复核后依次移除派生叶页、已结束的重处理父子任务、原件。引擎在删除原件时处理已经批准的级联记录。各步骤之间独立检查审批与数据库实际状态。
 4. 这些步骤跨多个存储，可能只完成一部分。中断时保持副本离线。核对已消耗的追踪审批和实际剩余记录。若原件处理日志已有进度，以保存的文档计划通过 `review_remaining` 复核，取得新的批准后才用 `apply_delete` 续办。数据库重启或还原后须重新核对身份和范围，旧审批不能沿用。不可仅凭流程返回值开放读取。
 5. 独立检查所有在线表及本地副本和恢复清单。查看 `trace_first_erasure` 与 `results.pg_trace_first.diagnostics` 中的 `afterDocumentCommit`、`afterAPI` 和 `after`。与原始删除对照分开计分。任何即时残留继续阻止试用。
+
+### 在隔离库中验证首次追踪写入
+
+[`trace_policy`](trace_policy.py) 限于从未保存过追踪、只监听本机回环地址的废弃式单库测试副本。停写后用只读连接执行 `review_policy`。由宿主核对该库身份及策略摘要，并对该次核查明确批准，再用另一连接调用 `install_policy`。安装在事务内重新核对库、锁和目录。部署入口不会自动安装。复制、重启或恢复后使用独立连接调用 `verify_policy`，旧安装批准不得重用。
+
+数据库在插入和更新时剥离输入、输出、错误正文及任意元数据。它保留用量、时长、可分组的模型和服务商摘要、已知操作标签及符合格式的关联编号。未知标签会被移除，按明文模型名筛选日志的行为会改变。这些标识不足以匿名化记录。应用缓冲区、日志、外部推理、已存在的追踪、旧备份及标识中刻意编码的内容仍在覆盖范围外。正常的受控写入路径继续拒绝完整追踪。
+
+查看 `database_trace_prevention` 及 `results.pg_trace_policy.diagnostics`，核对引擎确实提交了记录，直接插入和更新也被过滤，数值用量可对账，原有联删关联准确。两份备份分别还原后重新验证策略及新写入。此结果不改变原始删除对照、不解除停止条件，也不授权试点。

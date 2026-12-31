@@ -12,8 +12,10 @@ import re
 import subprocess
 import sys
 
+from .chains import run_drills, validate_drills
 from .evidence import evaluate_case, read_answers, recall_metrics
-from memory_guard.erasure_status import controlled_erasure, summarize_erasure, trace_first_erasure
+from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, summarize_erasure,
+                                         trace_first_erasure)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -71,7 +73,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None):
         results = {'python': suite('python', args + ['tests_guard.unit_receipts'], env)}
         modules = ('pg_refresh', 'pg_sources', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
                    'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_guarded',
-                   'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first')
+                   'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
+                   'pg_trace_policy_catalog')
         def exercise(module):
             return suite(module, args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())], env)
         # Each module owns a different ephemeral cluster. Avoid overlapping the
@@ -101,7 +104,8 @@ def source_hashes():
         'dsh-preferences/dashboard/client.js', 'dsh-preferences/dashboard/manual_extract.js',
         'dsh-preferences/dashboard/extraction_layout.css', 'dsh-preferences/tests/test_dashboard.py',
         'personal_prefs/semantic.py', 'dsh-preferences/dashboard/detail.js', 'dsh-preferences/dashboard/patch.py',
-        'dsh-preferences/tests/test_ui_layout.py', 'dsh-preferences/tests/test_preference_transport.py'))
+        'dsh-preferences/tests/test_ui_layout.py', 'dsh-preferences/tests/test_preference_transport.py',
+        'codex/delivery.py'))
     files.extend(ROOT / name for name in ('personal_prefs/llm.py', 'dsh-preferences/model_settings/llm_settings.py'))
     files.extend(ROOT / 'dsh-preferences' / 'dsh_prefs' / (name + '.py') for name in
                  ('__init__', 'llm', 'settings', 'prefs', 'activity', 'detect', 'matching', 'syncer', 'bank'))
@@ -109,7 +113,7 @@ def source_hashes():
             for p in sorted(files)}
 
 
-def report(results, answers=None, reviews=None, *, initial=None):
+def report(results, answers=None, reviews=None, *, initial=None, drills=None):
     root = Path(__file__).parent
     notes = json.loads((root / 'coverage_notes.json').read_text(encoding='utf-8'))
     if list(notes) != ['M%03d' % i for i in range(1, 101)]:
@@ -131,11 +135,15 @@ def report(results, answers=None, reviews=None, *, initial=None):
     erasure = summarize_erasure(results)
     controlled = controlled_erasure(results)
     trace_first = trace_first_erasure(results)
+    trace_policy = database_trace_prevention(results)
+    drills_verified = validate_drills(drills)
     return dict(timestamp=datetime.now(timezone.utc).isoformat(), results=results, counts=dict(counts),
                 diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
                 recall=recall_metrics(results), erasure=erasure, source_checked=initial is not None,
-                controlled_erasure=controlled, trace_first_erasure=trace_first,
+                controlled_erasure=controlled, trace_first_erasure=trace_first, database_trace_prevention=trace_policy,
+                drills=drills, drills_verified=drills_verified,
                 stop=(erasure['stop'] or not controlled['verified'] or not trace_first['verified'] or
+                      not trace_policy['verified'] or not drills_verified or
                       any(r['result'] != '通过' for r in notes.values())),
                 scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
 
@@ -161,6 +169,6 @@ if __name__ == '__main__':
     answers = read_answers(args.answer_receipt, args.answers, args.joint) if args.answers else None
     reviews = json.loads(args.reviews.read_bytes()) if args.reviews else None
     data = report(run_suites(args.package, args.pg_bin, ui_root=args.ui_root, ui_python=args.ui_python),
-                  answers, reviews, initial=initial)
+                  answers, reviews, initial=initial, drills=run_drills())
     args.output.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     print(data['counts'])
