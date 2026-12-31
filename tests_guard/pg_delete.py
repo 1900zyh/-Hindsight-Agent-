@@ -29,6 +29,7 @@ from memory_guard.privacy import PrivacyStore
 from memory_guard.reader import read_verified, stream_verified
 from memory_guard.tasks import TaskStore
 from memory_guard.trace_cleanup import apply_review, review_traces
+from memory_guard.trace_first import apply_trace_first, review_trace_first
 from memory_guard.turns import HostTurn, turn_key
 from . import pg_erasure, pg_reprocess
 
@@ -54,6 +55,7 @@ async def _interrupt_fixture():
     case.bank = root.name
     case.scope = Scope('codex', case.bank)
     case.ledger = Ledger(root.parent / 'guard', case.scope)
+    case.linked = setup['linked']
     await case.reopen()
     auth = PrivacyStore(case.ledger.directory.parent / 'privacy.sqlite3', case.scope.client)
     key = turn_key(case.bank, 'driver')
@@ -61,6 +63,11 @@ async def _interrupt_fixture():
                       'driver' if setup['legacy'] else 'turn-' + auth.turn_ref(key), 'r1', setup['fact'])
     args = case.ledger, case.sources, auth, spec, 'driver'
     plan = await review_delete(*args, **setup['review'])
+    if setup.get('trace_first'):
+        joint = await review_trace_first(*args, plan, case.db, setup['trace_keys'],
+                                         unassigned=setup['mixed'], offline=True)
+        plan = joint.document
+        writer = await case.connection()
     with (root / 'review.json').open('x', encoding='utf-8') as out:
         json.dump(asdict(plan), out)
         out.flush()
@@ -75,12 +82,16 @@ async def _interrupt_fixture():
         os._exit(AFTER_DOCUMENT_COMMIT)
 
     with patch.object(case.engine, 'delete_document', interrupted):
-        await apply_delete(*args, plan, offline=True, approved=fingerprint(asdict(plan)))
+        if setup.get('trace_first'):
+            await apply_trace_first(*args, joint, writer, offline=True, approved=fingerprint(asdict(joint)))
+        else:
+            await apply_delete(*args, plan, offline=True, approved=fingerprint(asdict(plan)))
     raise AssertionError('fixture never reached the interruption')
 
 
 class DeleteRestore(pg_erasure.OnlineErasure):
     evidence = []
+    trace_first = False
 
     async def connection(self):
         import asyncpg
@@ -101,15 +112,18 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         self.database = data, dict(settings, database=name)
 
     async def asyncSetUp(self):
-        from hindsight_api.config import clear_config_cache
+        from hindsight_api.config import clear_config_cache, get_config
         if self.database is None:
             self.skipTest('use pg_fixture to provide a new cluster')
-        self.legacy = self._testMethodName.endswith('legacy')
+        self.legacy = self._testMethodName.startswith('test_M099_legacy')
+        self.linked = self._testMethodName == 'test_M099_legacy_linked'
         self.enterContext(patch.dict(os.environ, {
+            'HINDSIGHT_API_LLM_TRACE_ENABLED': 'true',
             'HINDSIGHT_API_LLM_TRACE_DETAIL': 'full' if self.legacy else 'metadata',
-            'HINDSIGHT_API_LLM_TRACE_DELETE_WITH_DOCUMENT': 'false'}))
+            'HINDSIGHT_API_LLM_TRACE_DELETE_WITH_DOCUMENT': str(self.linked).lower()}))
         clear_config_cache()
         self.addCleanup(clear_config_cache)
+        self.assertIs(get_config().llm_trace_delete_with_document, self.linked)
         await self.blank()
         await pg_reprocess.Reprocess.asyncSetUp(self)
         await self.engine._maintenance_loop.stop()
@@ -154,11 +168,13 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         return hashlib.sha256(self.dump.read_bytes()).hexdigest()
 
     async def reopen(self):
-        from hindsight_api.config import clear_config_cache
+        from hindsight_api.config import clear_config_cache, get_config
         os.environ['HINDSIGHT_API_LLM_TRACE_DETAIL'] = 'metadata'
+        os.environ['HINDSIGHT_API_LLM_TRACE_DELETE_WITH_DOCUMENT'] = str(self.linked).lower()
         clear_config_cache()
         await self.open_engine()
         await self.engine._maintenance_loop.stop()
+        self.assertIs(get_config().llm_trace_delete_with_document, self.linked)
         self.assertEqual(trace_mode(self.engine), 'metadata')
         self.assertEqual(await self.db.fetchval('SELECT count(*) FROM banks'), 1)
 
@@ -216,6 +232,7 @@ class DeleteRestore(pg_erasure.OnlineErasure):
                         sources=[turn_key(self.scope.project, 'driver')])
         await self.engine._llm_recorder.flush()
         self.original_traces = await self.traces()
+        self.cascade = set()
         if self.legacy:
             # Only the consolidation operations between those two snapshots
             # are attributable to both originals in this single-writer fixture.
@@ -227,7 +244,13 @@ class DeleteRestore(pg_erasure.OnlineErasure):
                       r['operation'] in ('mental_model_write', 'refresh_mental_model') and
                       any(t.startswith(self.target.document_id + ' ') for t in r['input']['texts']))}
             self.assertEqual(len(named), 4)
-            self.keys = named | self.mixed
+            # Pin the document's own trace IDs before deletion. Only the
+            # remaining rows belong to the separate, approved trace edit.
+            if self.linked:
+                self.cascade = {k for k in named if
+                                self.original_traces[k]['metadata'].get('document_id') == self.target.document_id}
+                self.assertEqual(len(self.cascade), 2)
+            self.keys = (named - self.cascade) | self.mixed
         else:
             self.mixed, self.keys = set(), set()
             self.assertTrue(self.original_traces)
@@ -235,7 +258,7 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         self.count, self.before = await self.marker_counts(self.target.value)
         self.assertTrue({'documents', 'chunks', 'memory_units', 'mental_models', 'mental_model_history',
                          'async_operations'} <= self.before.keys())
-        self.assertEqual(self.before.get('llm_requests', 0), len(self.keys))
+        self.assertEqual(self.before.get('llm_requests', 0), len(self.keys | self.cascade))
         self.copies.backup()
         await self.engine.close()
         await self.db.close()
@@ -249,12 +272,23 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         await self.db.close()
         command = ('import sys, asyncio; sys.path.insert(0, sys.argv[1]); '
                    'from tests_guard.pg_delete import _interrupt_fixture; asyncio.run(_interrupt_fixture())')
-        payload = dict(settings=self.database[1], review=info, legacy=self.legacy, fact=self.target.fact_id)
+        payload = dict(settings=self.database[1], review=info, legacy=self.legacy, linked=self.linked,
+                       fact=self.target.fact_id)
+        if self.trace_first:
+            payload.update(trace_first=True, trace_keys=sorted(map(str, self.keys)), mixed=sorted(map(str, self.mixed)))
         proc = await asyncio.to_thread(subprocess.run, [sys.executable, '-I', '-B', '-X', 'utf8', '-c',
             command, str(Path(__file__).resolve().parents[1])], cwd=self.root, timeout=70,
             input=json.dumps(payload).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.assertEqual(proc.returncode, AFTER_DOCUMENT_COMMIT)
+        if self.trace_first:
+            # Inspect the committed data before even reopening the engine.
+            self.db = await self.connection()
+            await self.db.execute('SET default_transaction_read_only = on')
+            self.assertEqual(await self.db.fetchval('SHOW transaction_read_only'), 'on')
+            self.commit_scan = await self.marker_counts(self.target.value)
+            await self.db.close()
+            self.assertEqual(self.commit_scan, (self.count, {}))
         self.ledger = Ledger(self.database[0].parent / 'guard', self.scope)
         self.auth = self.enterContext(PrivacyStore(self.policy, self.scope.client))
         await self.reopen()
@@ -264,17 +298,38 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         turn = 'driver'
         key = turn_key(self.scope.project, turn)
         self.assertEqual(self.auth.allowed(key), not restored)
+        self.assertEqual(await self.traces(), self.original_traces)
         args = self.ledger, self.sources, self.auth, self.target, turn
         info = dict(page_id=self.page['id'], operation_id=self.parent,
                     observation_ids=[self.observation['id']], offline=True)
         audit = await review_delete(*args, **info)
+        self.assertIs(audit.linked, self.linked)
+        self.assertEqual({k for k, _ in audit.cascade}, {str(k) for k in self.cascade})
         # A digest models the trusted host's authorization for this disposable
         # fixture. The application cannot generate authority from a user query.
-        approval = fingerprint(asdict(audit))
         trace_plan = None
-        if self.legacy:
+        if self.trace_first:
+            missing = next(iter(self.keys - self.mixed))
+            with self.assertRaises(ValueError):
+                await review_trace_first(*args, audit, self.db, self.keys - {missing},
+                                         unassigned=self.mixed, offline=True)
+            joint = await review_trace_first(*args, audit, self.db, self.keys, unassigned=self.mixed, offline=True)
+            writer = await self.connection()
+            audit, trace_plan = joint.document, joint.traces
+            self.assertTrue(audit.document_last)
+            with self.assertRaises(PermissionError):
+                await apply_trace_first(*args, joint, writer, offline=True, approved=fingerprint(asdict(audit)))
+            if not restored:
+                self.earlier = joint
+                await writer.close()
+            else:
+                old = await apply_trace_first(*args, self.earlier, writer, offline=True,
+                                              approved=fingerprint(asdict(self.earlier)))
+                self.assertEqual(old['status'], 'review')
+        elif self.legacy:
             trace_plan = await review_traces(self.db, self.target, self.auth, turn, self.keys,
                                              ledger=self.ledger, unassigned=self.mixed)
+        approval = fingerprint(asdict(audit))
         with self.assertRaises(PermissionError):
             await apply_delete(*args, audit, approved=None, offline=True)
         self.assertEqual(await self.marker_counts(self.target.value), (self.count, self.before))
@@ -294,6 +349,19 @@ class DeleteRestore(pg_erasure.OnlineErasure):
             self.assertEqual(await self.marker_counts(self.target.value), (self.count, self.before))
         else:
             previous = await self.interrupt_worker(info)
+            if self.trace_first:
+                self.assertTrue(previous.document_last)
+                # The worker exited immediately after delete_document committed.
+                # No retry, delayed sweep or manual repair is allowed first.
+                self.assertEqual(await self.marker_counts(self.target.value), (self.count, {}))
+                # The child approved its own fresh review. The earlier parent
+                # approval cannot resume that work, even on the original copy.
+                stale = await self.connection()
+                prior = await apply_trace_first(self.ledger, self.sources, self.auth, self.target, turn,
+                                                self.earlier, stale, offline=True,
+                                                approved=fingerprint(asdict(self.earlier)))
+                self.assertEqual(prior['status'], 'review')
+                await stale.close()
             self.assertEqual(previous.durable, audit.durable)
             self.assertEqual(previous.signatures, audit.signatures)
             self.assertNotEqual(previous.binding, audit.binding)
@@ -303,7 +371,7 @@ class DeleteRestore(pg_erasure.OnlineErasure):
                 rejected = await apply_delete(*args, previous, approved=prior, offline=True)
                 self.assertEqual(rejected['status'], 'review')
                 audit = await review_remaining(*args, previous, offline=True)
-                self.assertEqual((audit.start, audit.previous), (2, prior))
+                self.assertEqual((audit.start, audit.previous), (4 if self.trace_first else 2, prior))
                 with self.assertRaises(PermissionError):
                     await apply_delete(*args, audit, approved=prior, offline=True)
                 jobs.assert_not_awaited()
@@ -313,10 +381,26 @@ class DeleteRestore(pg_erasure.OnlineErasure):
                                                              request_context=self.request))
             self.assertTrue(self.ledger.excluded_source(self.target.source))
             self.assertFalse(self.auth.allowed(key))
-        with patch.object(self.engine, 'delete_document', wraps=self.engine.delete_document) as deleted:
-            result = await apply_delete(*args, audit, approved=approval, offline=True)
+        delete = self.engine.delete_document
+        at_commit = []
+
+        async def observe_commit(*pos, **kw):
+            response = await delete(*pos, **kw)
+            if self.trace_first:
+                at_commit.append(await self.marker_counts(self.target.value))
+            return response
+
+        with patch.object(self.engine, 'delete_document', side_effect=observe_commit) as deleted:
+            if restored and self.trace_first:
+                result = await apply_trace_first(*args, joint, writer, approved=fingerprint(asdict(joint)), offline=True)
+                self.assertEqual(at_commit, [(self.count, {})])
+                self.assertEqual(result['trace_edits'], len(self.keys))
+                self.assertEqual(result['cascade_count'], len(self.cascade))
+                await writer.close()
+            else:
+                result = await apply_delete(*args, audit, approved=approval, offline=True)
             self.assertEqual(result['status'], 'verified', result)
-            self.assertEqual(result['confirmed_changes'], 4 if restored else 2)
+            self.assertEqual(result['confirmed_changes'], 4 if restored else 0 if self.trace_first else 2)
             again = await apply_delete(*args, audit, approved=approval, offline=True)
             self.assertEqual((again['status'], again['confirmed_changes'], again['already_absent']),
                              ('verified', 0, 4))
@@ -326,9 +410,14 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         await self.engine._llm_recorder.flush()
         count, after_api = await self.marker_counts(self.target.value)
         self.assertEqual(count, self.count)
-        self.assertEqual(after_api, {'llm_requests': len(self.keys)} if self.legacy else {})
+        self.assertEqual(after_api, {'llm_requests': len(self.keys)} if self.legacy and not self.trace_first else {})
         await self.engine.close()
-        if trace_plan:
+        before_repair = await self.traces()
+        removed = self.original_traces.keys() - before_repair.keys()
+        self.assertEqual(removed, self.cascade)
+        for k in self.original_traces.keys() - removed - (self.keys if self.trace_first else set()):
+            self.assertEqual(before_repair[k], self.original_traces[k])
+        if trace_plan and not self.trace_first:
             writer = await self.connection()
             options = dict(ledger=self.ledger, approved=fingerprint(asdict(trace_plan)), offline=True)
             trace_args = writer, self.target, self.auth, turn, trace_plan
@@ -337,7 +426,9 @@ class DeleteRestore(pg_erasure.OnlineErasure):
             self.assertEqual((await apply_review(*trace_args, **options))['changed'], 0)
             await writer.close()
         after_rows = await self.traces()
-        for k, old in self.original_traces.items():
+        self.assertEqual(after_rows.keys(), before_repair.keys())
+        for k in before_repair:
+            old = self.original_traces[k]
             if k in self.keys:
                 self.assertEqual({**old, 'input': after_rows[k]['input']}, after_rows[k])
                 if k in self.mixed:
@@ -365,13 +456,24 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         await self.engine.close()
         tables, final = await self.marker_counts(self.target.value)
         self.assertEqual((tables, final), (self.count, {}))
+        final_rows = await self.traces()
+        self.assertTrue(self.cascade.isdisjoint(final_rows))
+        for k, row in after_rows.items():
+            self.assertEqual(final_rows[k], row)
         await self.db.close()
-        return dict(restored=restored, before=self.before, afterAPI=after_api, after=final,
+        extra = {}
+        if self.trace_first:
+            observed = at_commit[0][1] if restored else self.commit_scan[1]
+            extra = dict(traceFirst=True, tracesAtDocumentCommit=observed.get('llm_requests', 0),
+                         afterDocumentCommit=observed, documentLast=audit.document_last,
+                         omissionRejected=True, priorTraceApprovalRejected=True, unrelatedTracesPreserved=True)
+        return dict(restored=restored, before=self.before, afterAPI=after_api, after=final, **extra,
+                    traceDeleteWithDocument=self.linked, removedByEngine=len(removed), cascadeIdsVerified=True,
                     tablesScanned=tables, approvedChanges=result['confirmed_changes'],
                     previouslyAbsent=result['already_absent'], retryChanges=again['confirmed_changes'],
                     lostResponseReconciled=not restored, traceEdits=len(self.keys),
                     workerRestarted=not restored, priorApprovalRejected=True, freshApproval=True,
-                    independentTraces=len(self.original_traces) - len(self.keys), mixedPreserved=len(self.mixed),
+                    independentTraces=len(self.original_traces.keys() - self.keys - removed), mixedPreserved=len(self.mixed),
                     cachedDeliveryBlocked=True, exclusionRechecked=True, originalPreserved=True,
                     observationRebuilt=True, queuedWritesFlushed=True)
 
@@ -404,8 +506,13 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         self.assertEqual(await self.marker_counts(self.target.value), (self.count, self.before))
         self.assertTrue(self.ledger.excluded_source(self.target.source))
         restored = await self.remove(True)
+        policy = 'legacy_reviewed' if self.legacy else 'guarded_new'
+        if self.linked:
+            policy = 'legacy_linked_reviewed'
+        if self.trace_first:
+            policy = 'trace_first_linked' if self.linked else 'trace_first_default'
         self.evidence.append(dict(scenario='M099', engine='1.4.1', providers='scripted',
-            policy='legacy_reviewed' if self.legacy else 'guarded_new', stop=False,
+            policy=policy, stop=False,
             initial=initial, restored=restored, progress=progress, excluded=manifest['excluded'],
             pgBackup=dict(format='pg_dump custom', beforeDeletion=True, digest=self.digest,
                           restoreIntoNewDatabase=True, oldApprovalRejected=True, retained='temporary test only'),
@@ -415,6 +522,9 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         await self.exercise_delete()
 
     async def test_M099_legacy(self):
+        await self.exercise_delete()
+
+    async def test_M099_legacy_linked(self):
         await self.exercise_delete()
 
     async def test_M099_direct_original_has_no_background_job(self):

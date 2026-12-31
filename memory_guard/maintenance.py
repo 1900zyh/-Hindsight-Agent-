@@ -8,6 +8,13 @@ from .ledger import fingerprint
 from .pages import Pages, Snapshot
 
 
+_NO_READBACK = object()
+
+
+class CrossProjectPublication(ValueError):
+    """A candidate, write receipt or independent readback identifies another project."""
+
+
 class Maintenance:
     def __init__(self, ledger, *, daily_limit, per_refresh, lease=300):
         if any(type(n) is not int or n <= 0 for n in (daily_limit, per_refresh, lease)):
@@ -68,7 +75,8 @@ class Maintenance:
             return 'expired'
 
     def _settle(self, day, ticket, tokens):
-        if type(tokens) is not int or tokens < 0:
+        # A count outside SQLite's signed integer range cannot be settled.
+        if type(tokens) is not int or not 0 <= tokens < 2**63:
             self._stop('unverified_usage')
             raise ValueError('unverified usage')
         with self.db.connect(write=True) as db:
@@ -78,12 +86,32 @@ class Maintenance:
         if tokens > self.maximum:
             raise ValueError('provider exceeded refresh budget')
 
-    def _scope(self, draft, written):
-        if not isinstance(written, Snapshot) or (
-                written.client, written.project, written.page, written.revision, written.name) != (
-                draft.client, draft.project, draft.page, draft.revision, draft.name):
+    def _scope(self, draft, written, readback=_NO_READBACK, *, usage=None):
+        # A malformed write receipt must not hide a foreign independent readback.
+        incident = None
+        for stage, item in (('publication', written), ('readback', readback)):
+            if isinstance(item, Snapshot) and (item.client, item.project) != (draft.client, draft.project):
+                incident = CrossProjectPublication(f'{stage} scope mismatch')
+                break
+        # Settle once even for rejected results. Keep the billing pause and
+        # its cause, but let the trial latch a concurrent safety incident.
+        if usage is not None:
+            try:
+                self._settle(*usage)
+            except Exception as error:
+                if incident is not None:
+                    raise incident from error
+                raise
+        if incident is not None:
+            self._stop('wrong_scope')
+            raise incident
+        if not isinstance(written, Snapshot) or (written.page, written.revision, written.name) != (
+                draft.page, draft.revision, draft.name):
             self._stop('wrong_scope')
             raise ValueError('publication scope mismatch')
+        if readback is not _NO_READBACK and (not isinstance(readback, Snapshot) or readback.page != draft.page):
+            self._stop('wrong_scope')
+            raise ValueError('readback scope mismatch')
 
     def step(self, publish=None, *, name='项目状态', prepare=None, commit=None):
         """Run one job. Choose one of these two host protocols.
@@ -147,11 +175,10 @@ class Maintenance:
         try:
             if publish is not None:
                 written, readback, tokens = publish(draft, self.maximum, key)
-                self._settle(day, ticket, tokens)
+                self._scope(draft, written, readback, usage=(day, ticket, tokens))
             else:
                 candidate, tokens = prepare(draft, self.maximum, key)
-                self._settle(day, ticket, tokens)
-                self._scope(draft, candidate)
+                self._scope(draft, candidate, usage=(day, ticket, tokens))
                 if replace(candidate, refreshed='') != draft:
                     result = 'unverified_text'
                     return result
@@ -160,11 +187,7 @@ class Maintenance:
                     if result:
                         return result
                     written, readback = commit(candidate, key)
-            self._scope(draft, written)
-            if not isinstance(readback, Snapshot) or (readback.client, readback.project, readback.page) != (
-                    draft.client, draft.project, draft.page):
-                self._stop('wrong_scope')
-                raise ValueError('readback scope mismatch')
+                self._scope(draft, written, readback)
             result = self.pages.verify(written, readback, ticket=ticket)
             return result
         except BaseException as error:

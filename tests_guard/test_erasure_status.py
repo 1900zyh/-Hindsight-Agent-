@@ -4,7 +4,7 @@ import json
 import unittest
 
 from memory_guard.erasure import _RESTORE
-from memory_guard.erasure_status import controlled_erasure, local_progress, summarize_erasure
+from memory_guard.erasure_status import controlled_erasure, local_progress, summarize_erasure, trace_first_erasure
 
 
 LAYERS = ('original', 'facts', 'observations', 'pages', 'index', 'cache')
@@ -60,30 +60,135 @@ def receipts():
                 pg_expiry=dict(diagnostics=[expiry]))
 
 
-def controlled_receipts():
+def _lifecycle_rows(policies, *, trace_first=False):
     rows = []
-    for legacy in (True, False):
-        masks = 6 if legacy else 0
-        traces = {'llm_requests': masks} if legacy else {}
+    for policy, masks, removed in policies:
+        legacy = policy != 'guarded_new'
+        traces = {'llm_requests': masks} if legacy and not trace_first else {}
         before = dict(documents=1, chunks=1, memory_units=2, mental_models=1, mental_model_history=1,
-                      async_operations=1, **traces)
+                      async_operations=1)
+        if legacy:
+            before['llm_requests'] = 6
         sample = dict(tablesScanned=20, before=before, afterAPI=traces, after={}, retryChanges=0,
+                      traceDeleteWithDocument=bool(removed), removedByEngine=removed, cascadeIdsVerified=True,
                       traceEdits=masks, independentTraces=4, mixedPreserved=2 if legacy else 0,
                       cachedDeliveryBlocked=True, exclusionRechecked=True, originalPreserved=True,
                       observationRebuilt=True, queuedWritesFlushed=True, priorApprovalRejected=True, freshApproval=True)
-        backup = dict(format='pg_dump custom', beforeDeletion=True, digest=('a' if legacy else 'b') * 64,
+        if trace_first:
+            sample.update(traceFirst=True, documentLast=True, tracesAtDocumentCommit=0, afterDocumentCommit={},
+                          omissionRejected=True,
+                          priorTraceApprovalRejected=True, unrelatedTracesPreserved=True)
+        initial_changes, absent = (0, 4) if trace_first else (2, 2)
+        digest = str(len(rows) + (4 if trace_first else 1)) * 64
+        backup = dict(format='pg_dump custom', beforeDeletion=True, digest=digest,
                       restoreIntoNewDatabase=True, oldApprovalRejected=True, retained='temporary test only')
-        rows.append(dict(scenario='M099', engine='1.4.1', policy='legacy_reviewed' if legacy else 'guarded_new',
+        rows.append(dict(scenario='M099', engine='1.4.1', policy=policy,
                          stop=False, excluded=dict.fromkeys(LAYERS, 1), pgBackup=backup,
                          progress=local_progress(*local_receipts(), restored=True),
-                         initial=dict(sample, restored=False, approvedChanges=2, previouslyAbsent=2,
+                         initial=dict(sample, restored=False, approvedChanges=initial_changes, previouslyAbsent=absent,
                                       lostResponseReconciled=True, workerRestarted=True),
-                         restored=dict(sample, restored=True, approvedChanges=4, previouslyAbsent=0,
+                         restored=dict(deepcopy(sample), restored=True, approvedChanges=4, previouslyAbsent=0,
                                        lostResponseReconciled=False, workerRestarted=False)))
+    return rows
+
+
+def controlled_receipts():
+    rows = _lifecycle_rows([('legacy_reviewed', 6, 0), ('guarded_new', 0, 0), ('legacy_linked_reviewed', 4, 2)])
     return {'pg_delete': {'diagnostics': rows}}
 
 
+def trace_first_receipts():
+    rows = _lifecycle_rows([('trace_first_default', 6, 0), ('trace_first_linked', 4, 2)], trace_first=True)
+    return dict(receipts(), pg_trace_first={'diagnostics': rows})
+
+
 class ErasureStatusTests(unittest.TestCase):
+    def test_M099_trace_first_is_separate_from_ordinary_deletion_and_trial_decisions(self):
+        data = trace_first_receipts()
+        snapshot = deepcopy(data)
+        status = trace_first_erasure(data)
+        self.assertTrue(status['verified'])
+        self.assertEqual(list(status['policies']), ['trace_first_default', 'trace_first_linked'])
+        self.assertFalse(status['authorizes_trial'])
+        self.assertEqual(data, snapshot)
+        self.assertFalse(controlled_erasure(data)['verified'])
+        data.update(controlled_receipts())
+        self.assertEqual(trace_first_erasure(data), status)
+        self.assertTrue(controlled_erasure(data)['verified'])
+        self.assertTrue(summarize_erasure(data)['stop'])
+        del data['pg_trace_first']
+        self.assertFalse(trace_first_erasure(data)['verified'])
+        self.assertTrue(controlled_erasure(data)['verified'])
+
+    def test_M099_trace_first_requires_both_policies_once_in_order(self):
+        data = trace_first_receipts()
+        first, second = data['pg_trace_first']['diagnostics']
+        guarded = controlled_receipts()['pg_delete']['diagnostics'][1]
+        for entries in (None, [], [first], [second, first], [first, first], [first, guarded],
+                        [first, second, guarded], [first, dict(second, engine='other')], [first, 'private-canary']):
+            data['pg_trace_first']['diagnostics'] = entries
+            status = trace_first_erasure(data)
+            self.assertFalse(status['verified'])
+            self.assertFalse(status['authorizes_trial'])
+            self.assertNotIn('private-canary', json.dumps(status))
+
+    def test_M099_trace_first_requires_typed_evidence_on_both_passes(self):
+        data = trace_first_receipts()
+        for index, row in enumerate(data['pg_trace_first']['diagnostics']):
+            edits, removed = ((6, 0), (4, 2))[index]
+            invalid = {key: (None, False, 1) for key in ('traceFirst', 'documentLast', 'omissionRejected',
+                                                         'priorTraceApprovalRejected', 'unrelatedTracesPreserved',
+                                                         'cascadeIdsVerified')}
+            invalid.update(tracesAtDocumentCommit=(None, 1, False, 0.0), afterAPI=(None, [], {'llm_requests': edits}),
+                           afterDocumentCommit=(None, [], {'async_operations': 1}, {'llm_requests': 1}),
+                           after=({'llm_requests': 1},), removedByEngine=(2 - removed, float(removed), False),
+                           traceEdits=(edits - 1, float(edits)), mixedPreserved=(1, 2.0), retryChanges=(1, False),
+                           approvedChanges=(2, False, 4.0), previouslyAbsent=(2, False, 4.0),
+                           traceDeleteWithDocument=(not bool(removed), int(bool(removed))))
+            for phase in ('initial', 'restored'):
+                for key, values in invalid.items():
+                    for value in values:
+                        with self.subTest(policy=row['policy'], phase=phase, key=key, value=value):
+                            case = deepcopy(data)
+                            scan = case['pg_trace_first']['diagnostics'][index][phase]
+                            if value is None:
+                                del scan[key]
+                            else:
+                                scan[key] = value
+                            status = trace_first_erasure(case)
+                            self.assertFalse(status['verified'])
+                            self.assertFalse(status['policies'][row['policy']]['checks'][phase])
+
+    def test_M099_trace_first_requires_full_independent_inventory(self):
+        data = trace_first_receipts()
+        for index in range(3):
+            for value in (None, 19, 20.0):
+                with self.subTest(control=index, tables=value):
+                    case = deepcopy(data)
+                    case['pg_erasure']['diagnostics'][index]['tablesScanned'] = value
+                    self.assertFalse(trace_first_erasure(case)['verified'])
+        for row in data['pg_trace_first']['diagnostics']:
+            for phase in ('initial', 'restored'):
+                row[phase]['tablesScanned'] -= 1
+        self.assertFalse(trace_first_erasure(data)['verified'])
+        del data['pg_erasure']
+        self.assertFalse(trace_first_erasure(data)['verified'])
+
+    def test_M099_trace_first_requires_distinct_verified_backups_and_local_restores(self):
+        data = trace_first_receipts()
+        digest = data['pg_trace_first']['diagnostics'][0]['pgBackup']['digest']
+        for section, key, value in [('pgBackup', 'digest', digest), ('pgBackup', 'digest', []),
+                                    ('pgBackup', 'digest', 'X' * 64), ('pgBackup', 'beforeDeletion', 1),
+                                    ('pgBackup', 'oldApprovalRejected', False), ('pgBackup', 'restoreIntoNewDatabase', 1),
+                                    ('progress', 'backup_days', True), ('excluded', 'facts', 1.0),
+                                    ('restored', 'independentTraces', 3), ('restored', 'workerRestarted', True)]:
+            with self.subTest(section=section, key=key, value=value):
+                case = deepcopy(data)
+                case['pg_trace_first']['diagnostics'][1][section][key] = value
+                self.assertFalse(trace_first_erasure(case)['verified'])
+        data['pg_trace_first']['diagnostics'][0]['progress']['checks']['restore_readback'] = False
+        self.assertFalse(trace_first_erasure(data)['verified'])
+
     def test_M099_consistently_underreported_traces_do_not_pass_both_restores(self):
         for count, mixed in ((2, 1), (5, 2), (6, 1), (7, 2), (6.0, 2), (6, 2.0)):
             with self.subTest(count=count, mixed=mixed):
@@ -159,7 +264,59 @@ class ErasureStatusTests(unittest.TestCase):
         self.assertTrue(status['linked_repair']['verified'])
         self.assertIn('residue_before_expiry', status['reasons'])
 
-    def test_M099_require_both_lifecycles_without_clearing_the_stop_rule(self):
+    def test_M099_each_controlled_policy_must_appear_once(self):
+        data = controlled_receipts()
+        expected = {'guarded_new', 'legacy_reviewed', 'legacy_linked_reviewed'}
+        self.assertEqual(set(controlled_erasure(data)['policies']), expected)
+        for index, row in enumerate(data['pg_delete']['diagnostics']):
+            for change in ('missing', 'duplicate', 'substitution'):
+                with self.subTest(policy=row['policy'], change=change):
+                    case = deepcopy(data)
+                    entries = case['pg_delete']['diagnostics']
+                    if change == 'missing':
+                        entries.pop(index)
+                    elif change == 'duplicate':
+                        entries.append(deepcopy(row))
+                    else:
+                        entries[index] = deepcopy(entries[index - 1])
+                    status = controlled_erasure(case)
+                    self.assertFalse(status['verified'])
+                    self.assertFalse(status['policies'][row['policy']]['verified'])
+
+    def test_M099_require_typed_cascade_evidence_on_each_pass(self):
+        data = controlled_receipts()
+        for index, row in enumerate(data['pg_delete']['diagnostics']):
+            linked = row['policy'] == 'legacy_linked_reviewed'
+            for phase in ('initial', 'restored'):
+                for key, invalid in [('traceDeleteWithDocument', (None, not linked, int(linked))),
+                                     ('removedByEngine', (None, 0 if linked else 2, 2.0 if linked else False)),
+                                     ('cascadeIdsVerified', (None, False, 1))]:
+                    for value in invalid:
+                        with self.subTest(policy=row['policy'], phase=phase, key=key, value=value):
+                            case = deepcopy(data)
+                            scan = case['pg_delete']['diagnostics'][index][phase]
+                            if value is None:
+                                del scan[key]
+                            else:
+                                scan[key] = value
+                            status = controlled_erasure(case)
+                            self.assertFalse(status['verified'])
+                            self.assertFalse(status['policies'][row['policy']]['checks'][phase])
+
+    def test_M099_linked_legacy_requires_six_original_traces_and_four_reviewed_edits(self):
+        for field, value in [('before', 4), ('afterAPI', {'llm_requests': 6}), ('afterAPI', {'llm_requests': 4.0}),
+                             ('traceEdits', 6), ('mixedPreserved', 1), ('tablesScanned', 19), ('freshApproval', False)]:
+            with self.subTest(field=field):
+                data = controlled_receipts()
+                row = data['pg_delete']['diagnostics'][2]
+                for phase in ('initial', 'restored'):
+                    if field == 'before':
+                        row[phase]['before']['llm_requests'] = value
+                    else:
+                        row[phase][field] = value
+                self.assertFalse(controlled_erasure(data)['verified'])
+
+    def test_M099_require_all_lifecycles_without_clearing_the_stop_rule(self):
         data = controlled_receipts()
         self.assertTrue(controlled_erasure(data)['verified'])
         for field in ('workerRestarted', 'priorApprovalRejected', 'freshApproval', 'lostResponseReconciled'):
@@ -174,10 +331,9 @@ class ErasureStatusTests(unittest.TestCase):
                 case['pg_delete']['diagnostics'][0]['restored'][field] = value
                 self.assertFalse(controlled_erasure(case)['verified'])
         data.update(receipts())
+        self.assertTrue(controlled_erasure(data)['verified'])
         self.assertTrue(summarize_erasure(data)['stop'])
         self.assertFalse(controlled_erasure(data)['authorizes_trial'])
-        data['pg_delete']['diagnostics'].pop()
-        self.assertFalse(controlled_erasure(data)['verified'])
 
     def test_M099_repair_and_expiry_do_not_override_immediate_residues(self):
         results = receipts()

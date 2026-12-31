@@ -110,6 +110,7 @@ $report.stop
 $report.scenarios.M099
 $report.erasure.policies
 $report.controlled_erasure.policies
+$report.trace_first_erasure.policies
 ~~~
 
 - 组合测试依赖 Python 3.11 的 Hindsight API 1.4.1 环境、`asyncpg`、含 `vector` 扩展及 `initdb` 和 `pg_ctl` 的 PostgreSQL、Git、Node.js 及 `@vectorize-io/hindsight-coding-agents` 0.10.1。部分引擎测试用预设的模型与向量响应。真实召回实验需要 `onnxruntime`、`tokenizers`、`numpy` 和本地 BGE 模型。组合命令默认从 `Path(sys.prefix).parent / 'personal_prefs' / 'model'` 查找 `model_quantized.onnx` 和 `tokenizer.json`，文件须匹配 [semantic.py](../personal_prefs/semantic.py) 的摘要。单独运行 `tests_guard.pg_recall` 可用 `--model-dir` 指定位置。
@@ -129,12 +130,14 @@ $report.controlled_erasure.policies
 | `pg_erasure`、`pg_expiry` | 核查各追踪策略的即时残留和内置过期清理。过期测试只调整合成追踪的时间戳，模拟 23 和 25 小时后手动执行维护。过期清理成功仍须保留即时删除失败的判定。 |
 | `pg_cleanup`、`pg_linked_cleanup` | 分别在完整追踪和跟随文档删除的单库副本上复核定向清理。覆盖清单遗漏、混合片段、回滚、重试、原地恢复相同记录和再次批准。 |
 | `pg_delete` | M099 分开演练受控新写入和带旧追踪的资料。核查删除时的回执丢失、重试、独立材料保留、混合观察重建，随后从删除前的 PostgreSQL 备份恢复到新库，重新核实清理范围与结果。 |
+| `pg_trace_first` | 两份旧库分别关闭、开启随文档删除。将追踪清理提前，原件最后删除。在进程刚退出且引擎尚未重开时独立查表，另从旧备份还原到新库再测。 |
 
 使用同一套本地依赖可单跑下列检查。`$pg` 所指的目录还需有与临时服务器匹配的 `pg_dump` 和 `pg_restore`。`pg_pair` 也支持 `--model-dir`。
 
 ~~~powershell
 python -B -X utf8 -m tests_guard.pg_pair --pg-bin $pg
 python -B -X utf8 -m tests_guard.pg_delete --pg-bin $pg
+python -B -X utf8 -m tests_guard.pg_trace_first --pg-bin $pg
 python -B -X utf8 -m unittest tests_guard.test_guarded_delete tests_guard.test_trial tests_guard.test_degraded tests_guard.test_route_adapters
 ~~~
 
@@ -204,6 +207,10 @@ print(status['pilot'], status['rollout'])
 
 `through` 可选 `read`、`refresh` 或 `recall`，授权只覆盖该计划限定的连续阶段。撤权、校验异常或宿主确认效果退化时应停止试用。受控删除复验成功不能解除默认策略的残留警告。报告仍有停止条件时，保留对照结果，不启动试用。
 
+发生串库、泄露、越权或撤回后复活时，控制器在当前项目的账本目录内写入 `trial-safety-stop`，只保存原因代码。已运行的控制器与重启后的实例均须核对该标记。写入或回读返回了其他客户端或项目的快照也会触发安全停止。标记为空、格式无效或无法核实时按停止处理。遇到标记写入失败，宿主须立即停调度并隔离相应入口。外部删除标记、回滚整个权威目录或另起未共享该目录的宿主时，无法仅靠这份标记恢复限制。标记不随引擎备份还原，控制器不自动解除停止。
+
+恢复期间不持有整个控制器锁。停止标记的写入与备份、恢复目录的最终重命名通过同一项目下的空 SQLite 锁文件串行处理。恢复前后都要复查授权。重放期间已发生安全停止时，独立恢复命令和控制器都不会发布恢复目录。即使用量回执异常，刷新返回的跨项目快照仍触发安全停止。可核实的超额按实记录，无法核实的令牌保留原有预留。
+
 ### 回退与恢复
 
 1. 在副本中计算对照结果，正式输出保持原路。若发现串库、泄露、越权、撤回后复活或未清理的受控数据，停止扩大试用，保留脱敏回执和限制。单库试用须先另行确认，备份配置与数据，逐项核验读取、定向刷新和召回。
@@ -231,10 +238,28 @@ print(status['pilot'], status['rollout'])
 - 没有归属记录的转述、宿主对话、外部推理、其他进程、磁盘快照和物理介质都需另行说明覆盖范围与保留期限。上述接口只处理各自管理的逻辑记录。
 - 用 `erasure_status.summarize_erasure` 分开查看各策略残留、离线修复、过期清理和未覆盖范围。本地逐层结果另用 `erasure_status.local_progress(local, project, backup, restored=checked)` 核对。前三项分别传入 `LocalCopies.erase`、`erase_project` 和 `restore_manifest` 的同范围回执。只有独立检查恢复副本后才能传 `checked=True`。仍在保留期内的离线备份需单列。
 
-### 读懂 M099 的两组结果
+### 读懂 M099 的即时删除和受控复验结果
 
-追踪清理在第一次更新前先于独立隐私库登记审批已使用。执行失败或旧数据恢复后，先重新核查并取得新的授权。成功后使用相同回执重试仅可确认当前状态。停写时还需由宿主撤销所有未使用的旧授权，单独保留最新隐私库。查询仅能发现完全一致的规范原文。转述、改写和拆分后的片段仍需按来源追查。
+开启随文档删除时，`review_delete` 先排空当前进程的追踪队列，按文档和原始事实编号分别查找引擎会删除的追踪，合并并核对逐条详情。审批记录包含开关状态和每条追踪的编号与摘要。仅处理可确认归属的单条文档向量请求。结果不完整、涉及多项来源、载荷无法确认或审批后范围变化时，流程停止。引擎外的写入者须另行停写。
 
-`erasure.policies` 对照引擎默认的完整追踪、随文档删除和入库前仅保留元数据三种策略。`controlled_erasure` 单独核查受控流程。`guarded_new` 在首次写入前即只记元数据。`legacy_reviewed` 使用已有完整追踪的副本，停写后以元数据模式重新打开，核对并定向清理有归属证据的旧向量请求。两组分别检查 `initial` 和 `restored` 的 `afterAPI` 与 `after`，区分引擎删除后的残留和额外核查后的结果。
+追踪清理在首次更新前向独立隐私库登记审批已使用。执行失败或旧数据恢复后，先重新核查并取得新的授权。成功后使用相同回执重试仅可确认当前状态。停写时还需由宿主撤销所有未使用的旧授权，单独保留最新隐私库。查询仅能发现完全一致的规范原文。转述、改写和拆分后的片段仍需按来源追查。
 
-两组都用 `pg_dump` 生成删除前的备份，核对摘要后用 `pg_restore` 还原到新数据库，再次清理并复查所有应用表。PostgreSQL 备份只在本次临时演练中存在。14 天是此次本地六层文件备份的测试保留策略。正式环境需按各存储端的实际策略核实。`controlled_erasure.verified` 只针对这两组隔离演练，不会授权试点。
+`erasure.policies` 对照引擎默认的完整追踪、随文档删除和入库前仅保留元数据三种策略。`controlled_erasure` 单独核查以下三组受控流程。每组分别比较 `initial` 和 `restored` 的 `before`、`afterAPI` 和 `after`，区分引擎删除后的残留和额外核查后的结果。
+
+| 受控流程 | 合成数据和预期的核对结果 |
+| --- | --- |
+| `guarded_new` | 首次写入前只记元数据，追踪内没有测试正文。 |
+| `legacy_reviewed` | 旧库停写后只记元数据。引擎删除文档后仍有 6 条旧追踪，另行审批并定向清理。 |
+| `legacy_linked_reviewed` | 同样的旧库另开启随文档删除。引擎删除 2 条，核对实际编号，再另行处理剩余 4 条。两条混合记录内的其他来源内容应保留。 |
+
+三组均用 `pg_dump` 生成删除前的备份，核对摘要后用 `pg_restore` 还原到新数据库，再次清理并复查所有应用表。PostgreSQL 备份只在本次临时演练中存在。14 天是此次本地六层文件备份的测试保留策略。正式环境需按各存储端的实际策略核实。`controlled_erasure.verified` 只针对这三组隔离演练，不会授权试点。
+
+### 在删除原件前清理旧追踪
+
+[trace_first](trace_first.py) 适用于已停写、仅含一个项目库的 Hindsight 1.4.1 PostgreSQL 副本。只处理已有归属证据的规范向量请求。宿主应禁止对外读取，关闭所有其他写入，确认引擎不再记录正文，独立保存当前隐私库和审批记录。
+
+1. 先用 `review_delete` 检查原件、派生页、重处理任务及随文档删除的追踪。将不会随文档删除的追踪编号作为 `keys`，将另有独立归属证据的无库编号行作为 `unassigned`。通过专用只读连接调用 `review_trace_first`。漏项或数据库身份不符时停止。
+2. 由宿主独立批准并保管整份 `TraceFirstPlan`。保存其中 `asdict(plan.document)` 供故障后复核。此次顺序、追踪清单与检查摘要都是审批内容。批准单个子计划无法启动联合流程。
+3. `apply_trace_first` 锁定并重新核查清单，先提交禁用限制，再改写指定追踪中属于原件的片段。保留无关来源。复核后依次移除派生叶页、已结束的重处理父子任务、原件。引擎在删除原件时处理已经批准的级联记录。各步骤之间独立检查审批与数据库实际状态。
+4. 这些步骤跨多个存储，可能只完成一部分。中断时保持副本离线。核对已消耗的追踪审批和实际剩余记录。若原件处理日志已有进度，以保存的文档计划通过 `review_remaining` 复核，取得新的批准后才用 `apply_delete` 续办。数据库重启或还原后须重新核对身份和范围，旧审批不能沿用。不可仅凭流程返回值开放读取。
+5. 独立检查所有在线表及本地副本和恢复清单。查看 `trace_first_erasure` 与 `results.pg_trace_first.diagnostics` 中的 `afterDocumentCommit`、`afterAPI` 和 `after`。与原始删除对照分开计分。任何即时残留继续阻止试用。

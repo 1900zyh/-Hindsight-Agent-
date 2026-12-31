@@ -14,6 +14,10 @@ from .privacy import _LAYERS
 
 _POLICIES = {'full_trace_default': ('full', False), 'full_trace_delete_linked': ('full', True),
              'metadata_from_ingestion': ('metadata', True)}
+_CONTROLLED_POLICIES = {'guarded_new': (False, False), 'legacy_reviewed': (True, False),
+                        'legacy_linked_reviewed': (True, True)}
+_TRACE_FIRST_POLICIES = {'trace_first_default': 'full_trace_default',
+                         'trace_first_linked': 'full_trace_delete_linked'}
 _OUTSIDE = ('host_transcript', 'external_inference', 'attachments', 'other_processes',
             'unattributed_copies', 'other_banks', 'backups', 'task_experiences', 'physical_media')
 # Fixed by the independent M099 seed observations, never by a submitted edit count.
@@ -179,55 +183,92 @@ def _expiry(row, expected_tables):
                 retention_days=days if _count(days, 1) else None, interval_seconds=interval if _count(interval, 1) else None)
 
 
-def _pass_scan(scan, *, legacy, restored):
+def _pass_scan(scan, *, legacy, linked, restored, trace_first=False):
     scan = _mapping(scan)
     before = _mapping(scan.get('before'))
-    masks = _TRACE_ROWS if legacy else 0
+    removed = _LINKED if linked else 0
+    masks = _TRACE_ROWS - removed if legacy else 0
     api = scan.get('afterAPI')
+    # The first worker exits just after committing the document. In the
+    # trace-first experiment this is the last of the four approved steps.
+    completed = 0 if restored else (4 if trace_first else 2)
+    if trace_first:
+        if not (legacy and scan.get('afterDocumentCommit') == {} and _count(scan.get('tracesAtDocumentCommit'))
+                and scan['tracesAtDocumentCommit'] == 0 and all(scan.get(k) is True for k in (
+                    'traceFirst', 'documentLast', 'omissionRejected', 'priorTraceApprovalRejected',
+                    'unrelatedTracesPreserved'))):
+            return False
+    expected_api = {'llm_requests': masks} if legacy and not trace_first else {}
     return (scan.get('restored') is restored and _inventory(before, scan.get('tablesScanned'), legacy) and
-            api == ({'llm_requests': masks} if legacy else {}) and all(_count(n, 1) for n in api.values()) and
+            scan.get('traceDeleteWithDocument') is linked and scan.get('cascadeIdsVerified') is True and
+            _count(scan.get('removedByEngine')) and scan['removedByEngine'] == removed and
+            api == expected_api and all(_count(n, 1) for n in api.values()) and
             _count(scan.get('traceEdits')) and scan['traceEdits'] == masks and scan.get('after') == {} and
             _count(scan.get('mixedPreserved')) and scan['mixedPreserved'] == (_MIXED if legacy else 0) and
             _count(scan.get('independentTraces'), 1) and scan.get('lostResponseReconciled') is (not restored) and
             scan.get('workerRestarted') is (not restored) and scan.get('priorApprovalRejected') is True and
             scan.get('freshApproval') is True and
             _count(scan.get('retryChanges')) and scan['retryChanges'] == 0 and
-            _count(scan.get('approvedChanges')) and scan['approvedChanges'] == (4 if restored else 2) and
-            _count(scan.get('previouslyAbsent')) and scan['previouslyAbsent'] == (0 if restored else 2) and
+            _count(scan.get('approvedChanges')) and scan['approvedChanges'] == 4 - completed and
+            _count(scan.get('previouslyAbsent')) and scan['previouslyAbsent'] == completed and
             all(scan.get(k) is True for k in ('cachedDeliveryBlocked', 'exclusionRechecked', 'originalPreserved',
                                              'observationRebuilt', 'queuedWritesFlushed')))
 
 
+def _lifecycle(row, *, legacy, linked, references, trace_first=False, independent_backup=None):
+    before, after = _mapping(row.get('initial')), _mapping(row.get('restored'))
+    backup = _mapping(row.get('pgBackup'))
+    days = _mapping(row.get('progress')).get('backup_days')
+    checks = dict(
+        initial=_pass_scan(before, legacy=legacy, linked=linked, restored=False, trace_first=trace_first),
+        restored=_pass_scan(after, legacy=legacy, linked=linked, restored=True, trace_first=trace_first),
+        local=_checked_local(row.get('progress'), days) and _excluded(row.get('excluded')),
+        same_inventory=bool(before.get('before')) and before.get('before') == after.get('before') and
+                       before.get('tablesScanned') == after.get('tablesScanned') and
+                       before.get('independentTraces') == after.get('independentTraces') and
+                       all(_count(n) and before.get('tablesScanned') == n for n in references),
+        backup=(backup.get('format') == 'pg_dump custom' and backup.get('retained') == 'temporary test only'
+                and isinstance(backup.get('digest'), str) and bool(re.fullmatch('[a-f0-9]{64}', backup['digest']))
+                and all(backup.get(k) is True for k in ('beforeDeletion', 'restoreIntoNewDatabase',
+                                                       'oldApprovalRejected'))),
+        uninterrupted_review=row.get('stop') is False,
+    )
+    if trace_first:
+        checks['independent_backup'] = independent_backup is True
+    return dict(verified=all(checks.values()), checks=checks, backup_days=days if _count(days, 1) else None,
+                tables=before.get('tablesScanned') if checks['initial'] else None)
+
+
 def controlled_erasure(results):
-    """Require both complete, independent M099 lifecycles. No live trial decision."""
+    """Require independent M099 lifecycles for guarded writes and both legacy deletion modes."""
     results = _mapping(results)
     outcomes = {}
     reference = _record(results, 'pg_erasure', 'metadata_from_ingestion').get('tablesScanned')
-    for key in ('guarded_new', 'legacy_reviewed'):
-        row = _record(results, 'pg_delete', key)
-        before, after = _mapping(row.get('initial')), _mapping(row.get('restored'))
-        backup = _mapping(row.get('pgBackup'))
-        days = _mapping(row.get('progress')).get('backup_days')
-        checks = dict(
-            initial=_pass_scan(before, legacy=key == 'legacy_reviewed', restored=False),
-            restored=_pass_scan(after, legacy=key == 'legacy_reviewed', restored=True),
-            local=_checked_local(row.get('progress'), days) and _excluded(row.get('excluded')),
-            same_inventory=bool(before.get('before')) and before.get('before') == after.get('before') and
-                           before.get('tablesScanned') == after.get('tablesScanned') and
-                           before.get('independentTraces') == after.get('independentTraces') and
-                           ('pg_erasure' not in results or (_count(reference) and before.get('tablesScanned') == reference)),
-            backup=(backup.get('format') == 'pg_dump custom' and backup.get('retained') == 'temporary test only'
-                    and isinstance(backup.get('digest'), str) and bool(re.fullmatch('[a-f0-9]{64}', backup['digest']))
-                    and all(backup.get(k) is True for k in ('beforeDeletion', 'restoreIntoNewDatabase',
-                                                           'oldApprovalRejected'))),
-            uninterrupted_review=row.get('stop') is False,
-        )
-        outcomes[key] = dict(verified=all(checks.values()), checks=checks,
-                             backup_days=days if _count(days, 1) else None,
-                             tables=before.get('tablesScanned') if checks['initial'] else None)
+    for key, (legacy, linked) in _CONTROLLED_POLICIES.items():
+        outcomes[key] = _lifecycle(_record(results, 'pg_delete', key), legacy=legacy, linked=linked,
+                                   references=(reference,) if 'pg_erasure' in results else ())
     entries = _mapping(results.get('pg_delete')).get('diagnostics')
-    verified = (isinstance(entries, list) and len(entries) == 2 and all(v['verified'] for v in outcomes.values())
-                and outcomes['guarded_new']['tables'] == outcomes['legacy_reviewed']['tables'])
+    verified = (isinstance(entries, list) and len(entries) == len(_CONTROLLED_POLICIES)
+                and all(v['verified'] for v in outcomes.values()) and len({v['tables'] for v in outcomes.values()}) == 1)
+    return dict(verified=verified, policies=outcomes, scope='isolated_single_bank_only',
+                outside_control=list(_OUTSIDE), authorizes_trial=False)
+
+
+def trace_first_erasure(results):
+    """Verify both trace-first M099 experiments independently of the ordinary deletion controls."""
+    results = _mapping(results)
+    rows = {key: _record(results, 'pg_trace_first', key) for key in _TRACE_FIRST_POLICIES}
+    digests = [_mapping(row.get('pgBackup')).get('digest') for row in rows.values()]
+    independent = all(isinstance(d, str) for d in digests) and len(set(digests)) == len(rows)
+    reference = _record(results, 'pg_erasure', 'metadata_from_ingestion').get('tablesScanned')
+    outcomes = {}
+    for key, control in _TRACE_FIRST_POLICIES.items():
+        tables = _record(results, 'pg_erasure', control).get('tablesScanned')
+        outcomes[key] = _lifecycle(rows[key], legacy=True, linked=_POLICIES[control][1],
+                                   references=(reference, tables), trace_first=True, independent_backup=independent)
+    entries = _mapping(results.get('pg_trace_first')).get('diagnostics')
+    verified = (isinstance(entries, list) and [_mapping(row).get('policy') for row in entries] == list(rows)
+                and all(v['verified'] for v in outcomes.values()))
     return dict(verified=verified, policies=outcomes, scope='isolated_single_bank_only',
                 outside_control=list(_OUTSIDE), authorizes_trial=False)
 

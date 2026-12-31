@@ -760,6 +760,7 @@
       "pg_expiry",
       "pg_cleanup",
         "pg_linked_cleanup",
+        "pg_trace_first",
       "pg_guarded",
       "pg_delete"
     ],

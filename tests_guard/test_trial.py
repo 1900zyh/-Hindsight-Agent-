@@ -9,15 +9,16 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
-from memory_guard.erasure_status import controlled_erasure, summarize_erasure
+from memory_guard.erasure_status import controlled_erasure, summarize_erasure, trace_first_erasure
 from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import Claim, Ledger, Scope, encode, fingerprint
 from memory_guard.pages import Pages
 from memory_guard.privacy import PrivacyStore
+from memory_guard.readiness import assess_readiness
 from memory_guard.trial import Export, Grant, SingleBankTrial, _file_set
 from memory_guard.turns import turn_key
 from tests_guard.test_readiness import regression
-from tests_guard.test_erasure_status import controlled_receipts, receipts
+from tests_guard.test_erasure_status import controlled_receipts, receipts, trace_first_receipts
 
 
 def synthetic_review():
@@ -41,6 +42,7 @@ def synthetic_review():
     tests['pg_cleanup'] = receipts()['pg_cleanup']
     tests['pg_linked_cleanup'] = receipts()['pg_linked_cleanup']
     tests.update(controlled_receipts())
+    tests['pg_trace_first'] = trace_first_receipts()['pg_trace_first']
     tests['pg_expiry'] = dict(diagnostics=[dict(common, policy='default_trace_expiry', traceRetentionDays=1,
         afterDeletion=dict(assigned=0, unassigned=0), afterEarlySweep=0, configuredIntervalSeconds=3600,
         unrelatedTracesUnchanged=5, immediateDeletionPassed=True, stop=False, afterExpiry={})])
@@ -51,7 +53,7 @@ def synthetic_review():
         measurements=[dict(expectedReject=bad, shadowReject=bad, candidate=dict(source='b', rejected=bad),
                            original=dict(source='a', rejected=False)) for bad in (False, True)])])
     return dict(report, source_checked=True, files=_file_set(), erasure=summarize_erasure(tests),
-                controlled_erasure=controlled_erasure(tests))
+                controlled_erasure=controlled_erasure(tests), trace_first_erasure=trace_first_erasure(tests))
 
 
 class TrialTests(unittest.IsolatedAsyncioTestCase):
@@ -182,17 +184,60 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.trial.status['phase'], 'stopped')
         self.export.assert_not_called()
 
+    async def assert_erasure_stop_before_export(self, reason):
+        suites = self.report['results']
+        self.report['erasure'] = summarize_erasure(suites)
+        self.assertTrue(self.report['erasure']['stop'])
+        self.assertEqual(self.report['erasure']['reasons'], [reason])
+        self.assertTrue(controlled_erasure(suites)['verified'])
+        pilot = assess_readiness(self.report, pilot_confirmed=True)['pilot']
+        self.assertFalse(pilot['ready'])
+        self.assertEqual(pilot['reasons'], ['unsafe_diagnostic'])
+        self.grant = await self.plan()
+        with self.assertRaises(PermissionError):
+            self.trial.start(self.report, self.archive, export=self.export)
+        self.assertEqual(self.trial.status['phase'], 'stopped')
+        self.assertFalse(self.trial.status['scheduler'])
+        self.assertFalse(self.archive.exists())
+        self.export.assert_not_called()
+
+    async def test_M099_default_residue_stops_trial_even_after_all_controlled_repairs(self):
+        suites = self.report['results']
+        suites['pg_erasure']['diagnostics'][0] = receipts()['pg_erasure']['diagnostics'][0]
+        await self.assert_erasure_stop_before_export('full_trace_default_residue')
+
+    async def test_M099_linked_residue_alone_stops_trial_after_verified_repair(self):
+        suites = self.report['results']
+        suites['pg_erasure']['diagnostics'][1] = receipts()['pg_erasure']['diagnostics'][1]
+        await self.assert_erasure_stop_before_export('full_trace_delete_linked_residue')
+        erasure = self.report['erasure']
+        self.assertTrue(erasure['linked_repair']['verified'])
+        self.assertEqual(erasure['policies']['full_trace_delete_linked']['residual'], 4)
+
+    async def test_M099_residue_before_expiry_alone_stops_trial_after_clean_sweep(self):
+        suites = self.report['results']
+        suites['pg_expiry'] = receipts()['pg_expiry']
+        await self.assert_erasure_stop_before_export('residue_before_expiry')
+        self.assertTrue(self.report['erasure']['expiry']['verified'])
+        self.assertTrue(self.report['erasure']['expiry']['immediate_failed'])
+        self.assertEqual(suites['pg_expiry']['diagnostics'][0]['afterExpiry'], {})
+
     async def test_missing_or_inconsistent_controlled_erasure_stops_before_export(self):
-        for scenario in ('missing', 'residue', 'wrong_summary'):
+        for scenario in ('missing', 'missing_linked', 'invalid_cascade', 'residue', 'wrong_summary'):
             with self.subTest(scenario=scenario):
                 self.report = synthetic_review()
                 self.trial = self.controller()
                 self.baseline.reset_mock()
+                entries = self.report['results']['pg_delete']['diagnostics']
                 if scenario == 'missing':
                     self.report['results'].pop('pg_delete')
+                elif scenario == 'missing_linked':
+                    entries[:] = [row for row in entries if row['policy'] != 'legacy_linked_reviewed']
+                elif scenario == 'invalid_cascade':
+                    linked = next(row for row in entries if row['policy'] == 'legacy_linked_reviewed')
+                    linked['restored']['cascadeIdsVerified'] = False
                 elif scenario == 'residue':
-                    case = self.report['results']['pg_delete']['diagnostics'][0]
-                    case['restored']['after'] = {'llm_requests': 2}
+                    entries[0]['restored']['after'] = {'llm_requests': 2}
                 else:
                     self.report['controlled_erasure']['verified'] = False
                 self.grant = await self.plan()
@@ -200,6 +245,21 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                     self.trial.start(self.report, self.archive, export=self.export)
                 self.assertFalse(self.archive.exists())
                 self.export.assert_not_called()
+
+    async def test_M099_trace_first_requires_a_clean_scan_at_document_commit_before_export(self):
+        for stage in ('initial', 'restored'):
+            with self.subTest(stage=stage):
+                self.report = synthetic_review()
+                self.trial = self.controller()
+                self.baseline.reset_mock()
+                self.assertTrue(self.report['trace_first_erasure']['verified'])
+                entry = self.report['results']['pg_trace_first']['diagnostics'][1][stage]
+                entry['afterDocumentCommit'] = {'async_operations': 1}
+                self.grant = await self.plan()
+                with self.assertRaisesRegex(PermissionError, 'document commit'):
+                    self.trial.start(self.report, self.archive, export=self.export)
+                self.export.assert_not_called()
+                self.assertFalse(self.archive.exists())
 
     async def test_stale_approval_and_changed_sources_do_not_start(self):
         self.grant = await self.plan()
@@ -375,6 +435,10 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(blocked['injected'], [])
                 self.assertEqual(blocked['retrieved'], [])
                 self.assertNotIn('6', encode(blocked))
+                # Each subtest models a separate incident in this temporary fixture.
+                marker = self.db.directory / 'trial-safety-stop'
+                self.assertEqual(marker.read_bytes(), safety.encode('ascii'))
+                marker.unlink()
 
     async def test_late_safety_event_discards_a_fallback_already_read(self):
         import asyncio

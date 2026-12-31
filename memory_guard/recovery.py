@@ -14,7 +14,7 @@ live replica. Recheck evidence and task state before resuming work.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import zip_longest
 import os
 from pathlib import Path
@@ -35,6 +35,36 @@ _REPLAY = (
     'SELECT * FROM usage ORDER BY day,job',
     'SELECT * FROM worker WHERE slot=0',
 )
+
+
+_SAFETY_MARKER = 'trial-safety-stop'
+
+
+def _check_safety(directory):
+    # Even a damaged or partially written marker blocks publication. Only a
+    # verified absence is acceptable, including for the standalone command.
+    try:
+        (directory / _SAFETY_MARKER).lstat()
+    except FileNotFoundError:
+        return
+    raise PermissionError('safety stop')
+
+
+@contextmanager
+def _publication_lock(directory):
+    """Serialize the final rename with a safety stop across host processes.
+
+    Keep this lock independent of the ledger. A stop must work even inside a
+    writer callback or while the caller is checking and replaying an archive.
+    The lock file holds no data and a dead process cannot leave a lease.
+    """
+    path = directory / 'trial-publication.sqlite3'
+    if os.path.lexists(path) and (path.resolve(strict=True) != path or not path.is_file()
+                                 or path.stat().st_nlink != 1 or path.stat().st_size):
+        raise ValueError('invalid publication lock')
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rwc', uri=True, timeout=2)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        yield
 
 
 def _exclusions(path, client):
@@ -60,7 +90,7 @@ def _check_copy(current, restored, expected):
             raise ValueError('invalid restored page state')
 
 
-def recover_project(authority: Ledger, backup, destination, *, expected: int) -> Ledger:
+def recover_project(authority: Ledger, backup, destination, *, expected: int, _before_publish=None) -> Ledger:
     """Publish a new project root only after checking both current authorities.
 
     destination must be a new sibling or other unused directory outside the
@@ -69,6 +99,7 @@ def recover_project(authority: Ledger, backup, destination, *, expected: int) ->
     """
     if type(expected) is not int or expected < 0:
         raise ValueError('expected an authoritative revision')
+    _check_safety(authority.directory)
     backup = Path(backup).resolve(strict=True)
     requested = Path(destination)
     if not requested.name or requested.name in ('.', '..'):
@@ -102,9 +133,13 @@ def recover_project(authority: Ledger, backup, destination, *, expected: int) ->
                 if _exclusions(privacy_file, scope.client) != exclusions:
                     raise ValueError('privacy changed during recovery')
                 _check_copy(current, restored, expected)
-                if os.path.lexists(target):
-                    raise FileExistsError('recovery destination appeared')
-                stage.rename(target)
+                if _before_publish is not None:
+                    _before_publish()
+                with _publication_lock(authority.directory):
+                    if os.path.lexists(target):
+                        raise FileExistsError('recovery destination appeared')
+                    _check_safety(authority.directory)
+                    stage.rename(target)
     return Ledger(target, scope, clock=authority.clock)
 
 

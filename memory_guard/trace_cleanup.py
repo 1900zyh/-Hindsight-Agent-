@@ -204,15 +204,40 @@ async def apply_review(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, r
         raise PermissionError('scope or exclusion changed')
     _, authority = _binding(ledger, spec, privacy, turn_id, excluded=True)
     _check(authority == review.authority, 'local authority changed')
+    return await _apply_rows(conn, spec, privacy, review)
+
+
+async def _cascade_rows(conn, bank, keys):
+    # These exact, independently reviewed rows belong to the engine's pending
+    # document cascade. They must stay unmodified until that transaction.
+    if not keys:
+        return ()
+    rows = await _rows(conn, keys)
+    _check(all(row['bank_id'] == bank for row in rows), 'different bank')
+    return tuple((str(r['id']), fingerprint(json.loads(r['body']))) for r in rows)
+
+
+async def _apply_rows(conn, spec, privacy, review, *, cascade=(), before_edit=None):
+    """One transaction, entered only after verification of the host's approval."""
     keys = _ids(k for k, _, _ in review.rows)
+    reserved = _ids(k for k, _ in cascade)
+    _check(not set(reserved).intersection(keys), 'overlapping trace plans')
+    approved = fingerprint(asdict(review))
     _check(keys and not conn.is_in_transaction(), 'separate transaction required')
     count = 0
     async with conn.transaction():
         await conn.execute('LOCK TABLE public.banks IN SHARE MODE NOWAIT')
         await conn.execute('LOCK TABLE public.llm_requests IN SHARE ROW EXCLUSIVE MODE NOWAIT')
         _check(await _identity(conn, spec) == review.database, 'database changed')
-        _check(await _unaccounted(conn, spec, keys) is False, 'unreviewed trace remains')
+        _check(await _cascade_rows(conn, spec.bank_id, reserved) == cascade, 'cascade changed')
+        _check(await _unaccounted(conn, spec, keys + reserved) is False, 'unreviewed trace remains')
         records = await _rows(conn, keys, lock=True)
+        if before_edit is not None:
+            # Joint review preflights every row under the table lock before
+            # committing even the local exclusion. No partial plan may start.
+            for row, signature in zip(records, review.rows, strict=True):
+                _check(_change(row, spec, review.unassigned)[1] == signature, 'trace changed since review')
+            before_edit()
         for row, signature in zip(records, review.rows, strict=True):
             current = fingerprint(json.loads(row['body']))
             if current == signature[2]:
@@ -229,6 +254,7 @@ async def apply_review(conn, spec: SourceSpec, privacy: PrivacyStore, turn_id, r
             count += 1
         for row, signature in zip(await _rows(conn, keys), review.rows, strict=True):
             _check(fingerprint(json.loads(row['body'])) == signature[2], 'trace verification failed')
-        _check(await _unaccounted(conn, spec, ()) is False, 'trace verification failed')
+        _check(await _cascade_rows(conn, spec.bank_id, reserved) == cascade, 'cascade changed')
+        _check(await _unaccounted(conn, spec, reserved) is False, 'trace verification failed')
     return dict(reviewed=len(keys), changed=count, already_redacted=len(keys) - count,
                 unassigned=len(review.unassigned), requires_independent_scan=True)

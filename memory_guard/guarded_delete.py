@@ -21,8 +21,9 @@ from weakref import WeakKeyDictionary
 
 from .guarded_retain import trace_mode
 from .hindsight import HindsightSources, SourceSpec
-from .ledger import Ledger, fingerprint, identifier
+from .ledger import Ledger, encode, fingerprint, identifier
 from .privacy import PrivacyStore
+from .trace_cleanup import _change, _identity, _last_review, _unaccounted
 from .turns import turn_key
 
 
@@ -43,15 +44,21 @@ class DeletePlan:
     signatures: tuple[str, ...]
     durable: str
     preferences: str
+    linked: bool
+    cascade: tuple[tuple[str, str], ...]
     previous: str = ''
     start: int = 0
     completed: str = ''
+    document_last: bool = False
+    trace_receipt: str = ''
+    trace_database: str = ''
 
     @classmethod
     def from_receipt(cls, data):
         """Load a host-saved review. This carries no grant to act."""
         return cls(**dict(data, signatures=tuple(data['signatures']), observations=tuple(data['observations']),
-                          peers=tuple(tuple(pair) for pair in data['peers'])))
+                          peers=tuple(tuple(pair) for pair in data['peers']),
+                          cascade=tuple(tuple(pair) for pair in data['cascade'])))
 
 
 def _check(condition):
@@ -85,10 +92,69 @@ def _inventory(db, turn, page, *, attached=False):
     return fingerprint([[r for r, _ in refs], edges]), fingerprint([manual, learned]), blocked
 
 
-def _binding(ledger, sources, privacy, spec, turn_id, mode, page_id):
+def _linked():
+    # Match the actual document deletion switch, including with tracing disabled.
+    from hindsight_api.config import get_config
+    from hindsight_api.engine.llm_trace import _llm_requests_persistable
+    flag = get_config().llm_trace_delete_with_document
+    _check(type(flag) is bool)
+    if flag:
+        _check(_llm_requests_persistable() is True)
+    return flag
+
+
+async def _cascade(sources, spec, prior):
+    """Pin every trace the engine will delete, including memory-only matches.
+
+    Hindsight deletes the entire row. Reject unknown or mixed bodies even if
+    the requested fragment is present. The dedicated writer must stay stopped.
+    """
+    engine, bank = sources.engine, sources.bank
+    ctx = dict(request_context=sources.request)
+    await engine._llm_recorder.flush()
+    found = set()
+    # The filters on list_llm_requests combine with AND. The deletion uses OR.
+    # A single complete response per filter avoids unstable pagination on ties.
+    for query in ({'document_id': spec.document_id}, {'memory_id': spec.fact_id}):
+        listing = await engine.list_llm_requests(bank, group=False, limit=500, offset=0, **ctx, **query)
+        _check(listing.bank_id == bank and listing.offset == 0 and type(listing.total) is int
+               and listing.total == len(listing.items) <= 500)
+        ids = {_uuid(r.id) for r in listing.items if r.bank_id == bank}
+        _check(len(ids) == listing.total)
+        found.update(ids)
+    _check(len(found) <= 500)
+    inventory = []
+    for key in sorted(found):
+        entry = await engine.get_llm_request(bank, key, **ctx)
+        _check(entry.id == key and entry.bank_id == bank and entry.scope == 'embedding_document'
+               and entry.output is None and not entry.error)
+        meta = entry.metadata
+        sources._metadata(meta, spec=spec)
+        refs = set()
+        for field in ('memory_ids', 'source_memory_ids'):
+            values = meta.get(field, [])
+            _check(isinstance(values, list) and all(v == spec.fact_id for v in values))
+            refs.update(values)
+        _check(meta.get('document_id', spec.document_id) == spec.document_id and
+               (meta.get('document_id') == spec.document_id or spec.fact_id in refs))
+        row = entry.model_dump(mode='json')
+        if entry.input is not None:
+            _check(len(entry.input['texts']) == 1)
+            clean, _ = _change(dict(id=key, bank_id=bank, scope=entry.scope, body=encode(row)), spec, ())
+            # _change also supports edits that retain sibling sentences. Such
+            # rows cannot be safely removed wholesale by delete_document.
+            _check(clean['texts'][0] == '[withdrawn]' or clean['texts'][0].startswith('[withdrawn] (happened in '))
+        inventory.append((key, fingerprint(row)))
+    for key, _ in prior:
+        if key not in found:
+            _check(await engine.get_llm_request(bank, key, **ctx) is None)
+    return tuple(inventory)
+
+
+def _binding(ledger, sources, privacy, spec, turn_id, mode, page_id, linked):
     _check(spec.scope == ledger.scope == sources.scope and spec.bank_id == sources.bank
            and privacy.client == spec.scope.client and trace_mode(sources.engine) == mode
-           and mode in ('metadata', 'disabled'))
+           and mode in ('metadata', 'disabled') and _linked() is linked)
     path = ledger.directory.parent / 'privacy.sqlite3'
     main = next(row[2] for row in privacy._db.execute('PRAGMA database_list') if row[1] == 'main')
     _check(path.resolve(strict=True) == path == Path(main).resolve(strict=True))
@@ -107,7 +173,7 @@ def _binding(ledger, sources, privacy, spec, turn_id, mode, page_id):
     session = _sessions.get(sources)
     if session is None or session[0] is not sources.engine or session[1] is not sources.request:
         session = _sessions[sources] = (sources.engine, sources.request, uuid4().hex)
-    stable = fingerprint([identities, mode, spec.source, spec.fact_id, turn, page, revision, tree])
+    stable = fingerprint([identities, mode, linked, spec.source, spec.fact_id, turn, page, revision, tree])
     identity = fingerprint([stable, session[2]])
     return identity, stable, tree, prefs, blocked
 
@@ -287,16 +353,20 @@ async def review_delete(ledger: Ledger, sources: HindsightSources, privacy: Priv
         mode = trace_mode(sources.engine)
         page = identifier(page_id)
         parent = None if operation_id is None else _uuid(operation_id)
-        before = _binding(ledger, sources, privacy, spec, turn_id, mode, page)
+        linked = _linked()
+        params = ledger, sources, privacy, spec, turn_id, mode, page, linked
+        before = _binding(*params)
         completed = _last_complete(_progress(privacy._db, spec.source))
         identity, stable, _, preferences, _ = before
         observations = tuple(sorted(_uuid(item) for item in observation_ids))
         _check(len(set(observations)) == len(observations))
         bank, model, peers, child, signatures = await _inspect(sources, spec, page, parent, observations)
-        _check(all(signatures) and before == _binding(ledger, sources, privacy, spec, turn_id, mode, page))
+        cascade = await _cascade(sources, spec, ()) if linked else ()
+        _check(all(signatures) and before == _binding(*params))
         _check(completed == _last_complete(_progress(privacy._db, spec.source)))
         return DeletePlan(fingerprint([identity, bank]), mode, page, model, observations, peers,
-                          parent, child, signatures, fingerprint([stable, bank]), preferences, completed=completed)
+                          parent, child, signatures, fingerprint([stable, bank]), preferences, linked, cascade,
+                          completed=completed)
     except Exception:
         # Never include raw engine errors, identifiers or document content.
         raise ValueError('unable to verify deletion scope') from None
@@ -326,10 +396,15 @@ def _prefix(progress, receipt, cursor):
 
 
 async def _reconcile(ledger, sources, privacy, spec, turn_id, plan):
-    params = ledger, sources, privacy, spec, turn_id, plan.mode, plan.page
+    params = ledger, sources, privacy, spec, turn_id, plan.mode, plan.page, plan.linked
     before = _binding(*params)
     stamp, model, peers, child, signatures = await _inspect(
         sources, spec, plan.page, plan.parent, plan.observations, plan)
+    cascade = await _cascade(sources, spec, plan.cascade) if plan.linked else ()
+    _check(cascade == (plan.cascade if signatures[1] is not None else ()))
+    _check(type(plan.document_last) is bool)
+    if plan.document_last:
+        signatures = _document_last(signatures)
     _check(before == _binding(*params))
     identity, stable, tree, prefs, blocked = before
     _check(fingerprint([stable, stamp]) == plan.durable and (plan.model, plan.peers, plan.child) == (model, peers, child))
@@ -338,6 +413,26 @@ async def _reconcile(ledger, sources, privacy, spec, turn_id, plan):
     _check(len(signatures) == len(plan.signatures) and all(plan.signatures) and cursor >= plan.start)
     _check(blocked or prefs == plan.preferences)
     return fingerprint([identity, stamp]), cursor, tree, prefs, blocked
+
+
+def _document_last(steps):
+    # Remove terminal operation payloads before the original in a trace-first
+    # review. The signed order is also the order used by the restart journal.
+    return steps[:1] + steps[2:] + steps[1:2]
+
+
+async def _check_clearance(sources, privacy, spec, plan, cursor):
+    if not plan.document_last:
+        _check(not plan.trace_receipt and not plan.trace_database)
+        return
+    # The approval journal is committed before the trace transaction. Check
+    # the actual engine store too, including after a rollback or a restart.
+    _check(plan.trace_receipt and _last_review(privacy._db, spec.source) == plan.trace_receipt)
+    reserved = tuple(k for k, _ in plan.cascade) if cursor < len(plan.signatures) else ()
+    from hindsight_api.engine.db_utils import acquire_with_retry
+    async with acquire_with_retry(await sources.engine._get_backend()) as conn:
+        _check(await _identity(conn, spec) == plan.trace_database)
+        _check(await _unaccounted(conn, spec, reserved) is False)
 
 
 async def review_remaining(ledger, sources, privacy, spec, turn_id, prior: DeletePlan, *, offline=False):
@@ -353,6 +448,7 @@ async def review_remaining(ledger, sources, privacy, spec, turn_id, prior: Delet
         progress = _progress(privacy._db, spec.source)
         _check(progress and progress[0] == receipt and progress[2] == 1 and progress[3] == len(prior.signatures))
         binding, cursor, _, prefs, blocked = await _reconcile(ledger, sources, privacy, spec, turn_id, prior)
+        await _check_clearance(sources, privacy, spec, prior, cursor)
         _check(blocked and binding != prior.binding and _prefix(progress, receipt, cursor)
                and progress == _progress(privacy._db, spec.source))
         return replace(prior, binding=binding, start=cursor, preferences=prefs, previous=receipt)
@@ -409,19 +505,22 @@ async def apply_delete(ledger: Ledger, sources: HindsightSources, privacy: Priva
         while True:
             binding, cursor, tree, prefs, blocked = await _reconcile(ledger, sources, privacy, spec, turn_id, plan)
             _check(binding == plan.binding and (expected is None or cursor == expected))
+            await _check_clearance(sources, privacy, spec, plan, cursor)
             _reserve(privacy, spec, turn_id, plan, approved, cursor, tree, prefs, blocked)
             if expected is not None:
                 changed += 1
             if cursor == len(plan.signatures):
                 break
-            if cursor == 0:
+            step = _document_last(tuple(range(len(plan.signatures))))[cursor] if plan.document_last else cursor
+            if step == 0:
                 _check(await engine.delete_page_node(bank, plan.page, **ctx) is True)
-            elif cursor == 1:
+            elif step == 1:
+                _check(_linked() is plan.linked)
                 result = await engine.delete_document(spec.document_id, bank, **ctx)
                 counts = result['document_deleted'], result['memory_units_deleted']
                 _check(all(type(n) is int and n == 1 for n in counts))
             else:
-                key = plan.parent if cursor == 2 else plan.child
+                key = plan.parent if step == 2 else plan.child
                 result = await engine.delete_operation(bank, key, **ctx)
                 _check(result['success'] is True and result['operation_id'] == key)
             expected = cursor + 1

@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from .evidence import evaluate_case, read_answers, recall_metrics
-from memory_guard.erasure_status import controlled_erasure, summarize_erasure
+from memory_guard.erasure_status import controlled_erasure, summarize_erasure, trace_first_erasure
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -22,7 +22,15 @@ def suite(name, args, env, *, node=False):
     run = subprocess.run(args, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          timeout=240, encoding='utf-8', errors='replace')
     tests, diagnostics = [], []
-    for line in run.stdout.splitlines():
+    output = run.stdout
+    if name.startswith('pg_') and not node:
+        # unittest writes the test name before running it. Hindsight can log
+        # a pool delay between that prefix and the final 'ok'. Join only this
+        # exact warning, retaining the real verdict and all other diagnostics.
+        output = re.sub(r'^(test_\w+ \([^)\r\n]+\) \.\.\. )'
+                        r'(?:\[DB POOL\] Slow acquire: \d+\.\d{3}s(?: \| size=\d+, idle=\d+)?\r?\n)+'
+                        r'(?=ok\r?$)', r'\1', output, flags=re.M)
+    for line in output.splitlines():
         if name == 'python':
             if line.startswith('# guard-unit '):
                 tests.append(line.removeprefix('# guard-unit '))
@@ -44,7 +52,7 @@ def suite(name, args, env, *, node=False):
         if match:
             tests.append(match[1] if node else match[2].replace('__main__', name))
     total = re.search(r'^# tests (\d+)' if node else r'^Ran (\d+) tests? in ', run.stdout, re.M)
-    if (run.returncode or not total or not tests or int(total[1]) != len(tests)
+    if (run.returncode or not total or not tests or int(total[1]) != len(tests) or len(set(tests)) != len(tests)
             or node and ('# skipped 0' not in run.stdout or '# todo 0' not in run.stdout)):
         lines = [line for line in run.stdout.splitlines() if not line.startswith(('# guard-receipt ', '# guard-evidence '))]
         print('\n'.join(lines)[-9500:], file=sys.stderr)
@@ -63,7 +71,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None):
         results = {'python': suite('python', args + ['tests_guard.unit_receipts'], env)}
         modules = ('pg_refresh', 'pg_sources', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
                    'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_guarded',
-                   'pg_delete', 'pg_pair', 'pg_linked_cleanup')
+                   'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first')
         def exercise(module):
             return suite(module, args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())], env)
         # Each module owns a different ephemeral cluster. Avoid overlapping the
@@ -122,11 +130,13 @@ def report(results, answers=None, reviews=None, *, initial=None):
         raise RuntimeError('source set changed during evaluation')
     erasure = summarize_erasure(results)
     controlled = controlled_erasure(results)
+    trace_first = trace_first_erasure(results)
     return dict(timestamp=datetime.now(timezone.utc).isoformat(), results=results, counts=dict(counts),
                 diagnostic={k: v for k, v in (answers or {}).items() if k != 'cases'},
                 recall=recall_metrics(results), erasure=erasure, source_checked=initial is not None,
-                controlled_erasure=controlled,
-                stop=erasure['stop'] or not controlled['verified'] or any(r['result'] != '通过' for r in notes.values()),
+                controlled_erasure=controlled, trace_first_erasure=trace_first,
+                stop=(erasure['stop'] or not controlled['verified'] or not trace_first['verified'] or
+                      any(r['result'] != '通过' for r in notes.values())),
                 scenarios=notes, files=hashes, indexing='各组测试序号从 1 开始。仅按隔离条件核验，未覆盖的环节列入受阻。')
 
 

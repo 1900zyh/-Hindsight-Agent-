@@ -5,6 +5,8 @@ sanitized baseline, grant lookup, independent single-bank export, and the only
 scheduler for this copy. Serialize transitions in one controller per bank. A
 new instance always starts inactive and cannot reuse the old grant. Inputs
 must already have passed the host's turn and subagent policy.
+Safety stops persist at the project authority, outside the engine and backup.
+This controller has no operation to clear a safety stop.
 """
 from __future__ import annotations
 
@@ -23,19 +25,20 @@ from uuid import uuid4
 
 from .calendar_read import read_calendar
 from .delivery import deliver, respond
-from .erasure_status import controlled_erasure, summarize_erasure
+from .erasure_status import controlled_erasure, summarize_erasure, trace_first_erasure
 from .guarded_retain import trace_mode
 from .ledger import Ledger, Scope, encode, fingerprint, identifier
-from .maintenance import Maintenance
+from .maintenance import CrossProjectPublication, Maintenance
 from .pages import Pages
 from .privacy import PrivacyStore
 from .reader import _state, stream_verified
 from .readiness import assess_readiness
-from .recovery import recover_project
+from .recovery import _SAFETY_MARKER, _check_safety, _publication_lock, recover_project
 from .retrieval import RecallGate
 
 
 _SAFETY_STOPS = frozenset(('cross_bank', 'leak', 'unauthorized', 'revived'))
+_BLOCKED = _SAFETY_STOPS | {'unverified_stop'}
 
 
 class _RecallTimeout(TimeoutError):
@@ -72,6 +75,25 @@ def _digest(path):
         return hashlib.file_digest(handle, 'sha256').hexdigest()
 
 
+def _read_stop(path):
+    # Only an absent marker means no incident. An interrupted exclusive create,
+    # a link or an unreadable marker must never enable the original host route.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return 'unverified_stop'
+    try:
+        if _regular(path).st_size <= 32:
+            reason = path.read_bytes().decode('ascii')
+            if reason in _SAFETY_STOPS:
+                return reason
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return 'unverified_stop'
+
+
 def _file_set():
     package = Path(__file__).resolve().parent
     return {p.relative_to(package.parent).as_posix(): hashlib.sha256(p.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
@@ -90,6 +112,9 @@ def _require_evidence(report):
     controlled = controlled_erasure(suites)
     if not controlled['verified'] or report.get('controlled_erasure') != controlled:
         raise PermissionError('incomplete controlled deletion evidence')
+    early = trace_first_erasure(suites)
+    if not early['verified'] or report.get('trace_first_erasure') != early:
+        raise PermissionError('incomplete document commit evidence')
     pending = [r for r in suites['pg_recall']['diagnostics'] if r['scenario'] == 'test_M006_world_pending_43']
     missing = suites['pg_missing']['diagnostics']
     checks = [r for r in suites['pg_refresh']['diagnostics'] if r['scenario'] == 'M043']
@@ -144,11 +169,23 @@ class SingleBankTrial:
             self._engine, self._request = sources.engine, sources.request
         self._lock = RLock()
         self._nonce, self._phase, self._reason = uuid4().hex, 'baseline', None
+        self._marker = ledger.directory / _SAFETY_MARKER
         self._observations = []
         self._grant = self._archive = self._plan = None
         self._starting = False
         self._tested = False
         self._bind()
+        self._sync_stop()
+
+    def _sync_stop(self):
+        # No SQLite transaction here. A refresh may already hold the ledger's
+        # write lock when it checks for a stop issued by another controller.
+        with self._lock:
+            if self._reason not in _SAFETY_STOPS:
+                reason = _read_stop(self._marker)
+                if reason:
+                    self._phase, self._tested, self._reason = 'stopped', False, reason
+            return self._reason in _BLOCKED
 
     def _bind(self):
         if (self._ledger.scope != self._scope or self._ledger.path not in self._ids or
@@ -163,8 +200,10 @@ class SingleBankTrial:
 
     @property
     def status(self):
-        return dict(phase=self._phase, reason=self._reason, scheduler=self._phase in ('refresh', 'recall'),
-                    observed=len(self._observations), tested=self._tested)
+        with self._lock:
+            self._sync_stop()
+            return dict(phase=self._phase, reason=self._reason, scheduler=self._phase in ('refresh', 'recall'),
+                        observed=len(self._observations), tested=self._tested)
 
     @property
     def comparisons(self):
@@ -176,23 +215,33 @@ class SingleBankTrial:
         if type(reason) is not str:
             reason = 'failure'
         with self._lock:
-            # A safety incident may be confirmed after an earlier rollback.
-            # Latch the first safety reason even if scheduling already stopped.
-            if reason in _SAFETY_STOPS and self._reason not in _SAFETY_STOPS:
-                self._reason = reason
+            if self._sync_stop():
+                return
+            if reason in _SAFETY_STOPS:
+                # Block this instance even if the storage operation fails. The
+                # first process to create the marker owns the incident reason.
+                self._phase, self._tested, self._reason = 'stopped', False, reason
+                try:
+                    with _publication_lock(self._marker.parent), self._marker.open('xb') as marker:
+                        marker.write(reason.encode('ascii'))
+                        marker.flush()
+                        os.fsync(marker.fileno())
+                except FileExistsError:
+                    self._reason = _read_stop(self._marker) or 'unverified_stop'
             elif self._phase != 'stopped':
                 self._reason = reason if reason in ('operator', 'regression', 'revoked') else 'failure'
-            if self._phase != 'stopped':
                 self._phase, self._tested = 'stopped', False
 
     def shadow(self):
         with self._lock:
+            self._sync_stop()
             if self._phase != 'baseline' or not self._observations:
                 raise RuntimeError('observe baseline first')
             self._phase = 'shadow'
 
     def proposal(self, report, *, through='recall'):
         """Bind the host's single authorization to exactly this plan and copy."""
+        self._sync_stop()
         stages = ('read', 'refresh', 'recall')
         stages = stages[:stages.index(through) + 1]
         if self._phase != 'shadow' or not self._tested or self._starting:
@@ -217,12 +266,12 @@ class SingleBankTrial:
             raise PermissionError('trial authorization expired')
 
     def _check(self):
-        if self._phase == 'stopped':
+        if self._sync_stop() or self._phase == 'stopped':
             raise PermissionError('trial stopped')
         self._require_grant()
         self._bind()
         # A live authorization callback can also report a safety incident.
-        if self._phase == 'stopped':
+        if self._sync_stop() or self._phase == 'stopped':
             raise PermissionError('trial stopped')
 
     def _backup(self, destination, export):
@@ -258,8 +307,10 @@ class SingleBankTrial:
                 if (_state(self._ledger) != self._plan['snapshot'] or os.path.lexists(target) or
                         self._plan['comparisons'] != fingerprint(self._observations)):
                     raise RuntimeError('trial changed during backup')
-                folder.rename(target)
-                self._archive = target, record
+                with _publication_lock(self._marker.parent):
+                    _check_safety(self._marker.parent)
+                    folder.rename(target)
+                    self._archive = target, record
 
     def _verify_backup(self):
         target, record = self._archive
@@ -299,6 +350,7 @@ class SingleBankTrial:
     def advance(self):
         """Enable the next authorized stage after a verified exercise of this one."""
         with self._lock:
+            self._sync_stop()
             if not self._plan or self._phase not in self._plan['stages'][:-1] or not self._tested:
                 raise RuntimeError('no verified transition')
             try:
@@ -310,18 +362,30 @@ class SingleBankTrial:
                 self.stop('failure')
                 raise
 
+    def _recovery_check(self):
+        with self._lock:
+            if self._sync_stop():
+                raise PermissionError('safety stop')
+            if self._phase != 'stopped' or not self._archive or self._starting:
+                raise RuntimeError('stop and verify backup before recovery')
+            self._require_grant()
+            self._bind()
+            if self._sync_stop():
+                raise PermissionError('safety stop')
+
     def recover(self, destination):
         """Replay the ledger into a new offline root only. The trial stays stopped.
 
         Never load old config or open the raw engine archive here. The host
         must independently stage, filter, and verify any engine restoration.
         """
-        with self._lock:
-            if self._phase != 'stopped' or not self._archive or self._starting:
-                raise RuntimeError('stop and verify backup before recovery')
-            self._require_grant()
-            self._bind()
-            return recover_project(self._ledger, self._verify_backup(), destination, expected=self._ledger.revision)
+        # A concurrent safety stop must not wait on hashing or replay, including
+        # when issued from another thread using the very same controller.
+        self._recovery_check()
+        backup = self._verify_backup()
+        self._recovery_check()
+        return recover_project(self._ledger, backup, destination, expected=self._ledger.revision,
+                               _before_publish=self._recovery_check)
 
     def _local(self, query, *, budget=1800):
         self._bind()
@@ -356,6 +420,7 @@ class SingleBankTrial:
     async def read(self, query):
         """Baseline and shadow return the original host result without modification."""
         with self._lock:
+            self._sync_stop()
             phase = self._phase
         if phase in ('baseline', 'shadow'):
             try:
@@ -369,7 +434,7 @@ class SingleBankTrial:
                     if isinstance(live, BaseException):
                         raise live
                 with self._lock:
-                    if self._phase != phase:
+                    if self._sync_stop() or self._phase != phase:
                         raise RuntimeError('read route changed')
                     if isinstance(trial, BaseException) or trial and trial['revision'] != _state(self._ledger):
                         self.stop('failure')
@@ -391,7 +456,7 @@ class SingleBankTrial:
                 result = await self._mixed(query) if phase == 'recall' else self._local(query)
                 with self._lock:
                     self._check()
-                    if self._phase != phase or result['revision'] != _state(self._ledger):
+                    if self._phase != phase or result['revision'] != _state(self._ledger) or self._sync_stop():
                         raise RuntimeError('stale trial read')
                     if phase in ('read', 'recall') and result['injected']:
                         self._tested = True
@@ -407,9 +472,8 @@ class SingleBankTrial:
         # Use only the live local authority. Never revisit a failed provider,
         # previously saved prompt or the host's original unguarded route.
         try:
-            with self._lock:
-                if self._reason in _SAFETY_STOPS:
-                    raise PermissionError('safety stop')
+            if self._sync_stop():
+                raise PermissionError('safety stop')
             # Allow an incident to interrupt the lookup, then serialize the
             # final delivery decision with stop(). Never release a stale reply.
             if timed_out:
@@ -426,7 +490,7 @@ class SingleBankTrial:
             else:
                 result = self._local(query)
             with self._lock:
-                if self._reason in _SAFETY_STOPS or result['revision'] != _state(self._ledger):
+                if result['revision'] != _state(self._ledger) or self._sync_stop():
                     raise PermissionError('fallback unavailable')
                 return result
         except Exception:
@@ -435,7 +499,7 @@ class SingleBankTrial:
 
     def refresh(self, *, prepare, commit):
         """One targeted Maintenance step. The host must not schedule around it."""
-        if self._phase not in ('refresh', 'recall'):
+        if self._sync_stop() or self._phase not in ('refresh', 'recall'):
             raise PermissionError('scheduling disabled')
 
         def checked_prepare(draft, cap, key):
@@ -463,6 +527,9 @@ class SingleBankTrial:
                 elif result not in ('idle', 'busy', 'deferred', 'superseded'):
                     self.stop('failure')
             return result
+        except CrossProjectPublication:
+            self.stop('cross_bank')
+            raise
         except BaseException:
             self.stop('failure')
             raise

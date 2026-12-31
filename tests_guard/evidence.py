@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 from memory_guard.answers import ANSWER_RULES, present
 from memory_guard.delivery import deliver
 from memory_guard.evaluation import ratio
-from memory_guard.erasure_status import controlled_erasure, summarize_erasure
+from memory_guard.erasure_status import controlled_erasure, summarize_erasure, trace_first_erasure
 from memory_guard.hindsight import SourceSpec
 from memory_guard.ledger import Scope, fingerprint
 from .local_eval import assess, digest
@@ -368,6 +368,9 @@ def evaluate_case(case, row, results, answers, reviews):
     if case == 'M099':
         controlled = controlled_erasure(results)
         row['controlled'] = controlled
+        row['trace_first'] = trace_first_erasure(results)
+        if not row['trace_first']['verified']:
+            gaps.append('缺少在删除原件前清理追踪并核对提交时残留的完整回执。')
         if not controlled['verified']:
             gaps.append('受控新写入或旧资料的删除及备份重放证据不完整。')
         scans = {r['policy']: r for r in results.get('pg_erasure', {}).get('diagnostics', [])}

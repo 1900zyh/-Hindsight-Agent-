@@ -19,6 +19,7 @@ from memory_guard.turns import turn_key
 class GuardedDelete(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.mode = self.enterContext(patch('memory_guard.guarded_delete.trace_mode', return_value='metadata'))
+        self.linked = self.enterContext(patch('memory_guard.guarded_delete._linked', return_value=False))
         self.home = self.enterContext(TemporaryDirectory())
         scope = Scope('dsh', 'temporary')
         self.ledger = Ledger(self.home, scope, create=True)
@@ -112,6 +113,74 @@ class GuardedDelete(unittest.IsolatedAsyncioTestCase):
 
     async def apply(self):
         return await apply_delete(*self.args, self.plan, approved=self.approval, offline=True)
+
+    def attach_traces(self):
+        self.linked.return_value = True
+        self.traces = {}
+        for meta in ({'document_id': self.spec.document_id, 'memory_ids': [self.spec.fact_id]},
+                     {'source_memory_ids': [self.spec.fact_id]}):
+            key = str(uuid4())
+            self.traces[key] = dict(id=key, bank_id='copy', metadata=meta, scope='embedding_document',
+                                    input={'texts': [self.spec.line]}, output=None, error=None)
+
+        def listing(bank, *, document_id=None, memory_id=None, **kw):
+            self.assertIsNot(bool(document_id), bool(memory_id))
+            self.assertIs(kw['group'], False)
+            items = []
+            for key, row in self.traces.items():
+                meta = row['metadata']
+                if (document_id and meta.get('document_id') == document_id or
+                        memory_id and any(memory_id in meta.get(k, []) for k in ('memory_ids', 'source_memory_ids'))):
+                    items.append(SimpleNamespace(id=key, bank_id=bank))
+            return SimpleNamespace(items=items, total=len(items), offset=0, bank_id=bank)
+
+        def detail(bank, key, **kw):
+            if key in self.traces:
+                row = self.traces[key]
+                return SimpleNamespace(**row, model_dump=lambda mode: dict(row))
+
+        self.engine._llm_recorder = SimpleNamespace(flush=AsyncMock())
+        self.engine.list_llm_requests = AsyncMock(side_effect=listing)
+        self.engine.get_llm_request = AsyncMock(side_effect=detail)
+
+    async def test_M099_document_and_memory_cascades_are_deduplicated_and_rechecked(self):
+        self.attach_traces()
+        self.assertEqual((await self.apply())['status'], 'review')  # flag changed
+        self.plan = await review_delete(*self.args, **self.params)
+        self.assertIs(self.plan.linked, True)
+        self.assertEqual([r[0] for r in self.plan.cascade], sorted(self.traces))
+        self.assertEqual(self.plan, DeletePlan.from_receipt(json.loads(json.dumps(asdict(self.plan)))))
+        self.assertNotIn(self.spec.value, str(self.plan))
+        self.approval = fingerprint(asdict(self.plan))
+        row = next(iter(self.traces.values()))
+        with patch.dict(row, total_tokens=42):
+            self.assertEqual((await self.apply())['status'], 'review')
+        self.linked.return_value = False
+        self.assertEqual((await self.apply())['status'], 'review')
+        self.assertFalse(self.deleted)
+        self.assertTrue(self.privacy.allowed(self.key))
+        self.linked.return_value = True
+        # Simulate an engine that claims success but leaves the linked rows.
+        self.assertEqual((await self.apply())['status'], 'review')
+        self.assertEqual(self.deleted, ['page', self.spec.document_id])
+        self.traces.clear()
+        self.assertEqual((await self.apply())['confirmed_changes'], 2)
+
+    async def test_M099_mixed_or_unverified_cascade_cannot_be_approved(self):
+        self.attach_traces()
+        row = next(iter(self.traces.values()))
+        for replacement in (dict(input={'texts': [self.spec.line, 'another']}),
+                            dict(input={'texts': [self.spec.line + '. other / version = keep.']}),
+                            dict(metadata=dict(row['metadata'], source_memory_ids=[self.sibling['id']])),
+                            dict(metadata=dict(row['metadata'], document_id='other')),
+                            dict(scope='generation'), dict(output='unrelated'), dict(bank_id='other')):
+            with self.subTest(fields=list(replacement)), patch.dict(row, replacement), self.assertRaises(ValueError):
+                await review_delete(*self.args, **self.params)
+        invalid = SimpleNamespace(items=[], total=1, offset=0, bank_id='copy')
+        with patch.object(self.engine, 'list_llm_requests', AsyncMock(return_value=invalid)), self.assertRaises(ValueError):
+            await review_delete(*self.args, **self.params)
+        self.assertFalse(self.deleted)
+        self.assertTrue(self.privacy.allowed(self.key))
 
     async def test_M099_verify_every_step_and_retry(self):
         self.assertNotIn(self.spec.value, str(self.plan))
