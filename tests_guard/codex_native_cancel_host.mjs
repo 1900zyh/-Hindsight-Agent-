@@ -17,12 +17,12 @@ function rpc(operation,payload){
 const canonical=value=>toNamespacedPath(realpathSync(value))
 async function finish(){
  let recoverRejected=false,readBlocked=false
- try{await invocation.recover()}catch{recoverRejected=true}
+ if(!config.preparationOnly){try{await invocation.recover()}catch{recoverRejected=true}}else recoverRejected=true
  try{await host.beforeRead()}catch{readBlocked=true}
  assert.ok(recoverRejected&&readBlocked)
  const status=host.status()
  assert.ok(status.submissions.length===1&&!['stored','excluded','cancelled'].includes(status.submissions[0].state))
- assert.deepEqual(operations,['prepare','readTranscript','foldTranscript'])
+ assert.deepEqual(operations,config.preparationOnly?['prepare']:['prepare','readTranscript','foldTranscript','qualify'])
  assert.equal(hostCancelCalls,0)
  emit({type:'done',receipt:{status:'passed',recoverRejected,readBlocked,hostCancelCalled:false,
   actualOfficialNodeHooks:true,actualPrivateIPC:true,events,operations,host:status,hostCancelCalls,realModels:0}})

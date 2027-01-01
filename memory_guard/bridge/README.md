@@ -410,11 +410,13 @@ Responses 边界核对本轮已确认 hook、原生 thread/session/turn 头和�
 
 pg_codex_restart 在同一 Python 引擎进程中重新打开实际存储，分别启动五份独立 Node 宿主，覆盖准备、总权限拒绝、可读但原件恢复未获准、获准恢复及重复核对。实际 CLI resume 的下一次输入采用7，数据库只有一份原件、一条事实及一次提取。另测引擎提交后回执丢失，新宿主只读核对为 duplicate，没有重复提取。Python 和数据库进程未在该用例中重启，不能据此声称整个服务崩溃恢复已完成。
 
-pg_codex_app_restart 将上述各阶段的 Python 应用宿主也依次关闭并重新启动。每项用例拥有五个新的 Python 工作进程和五个 Node 宿主，每个工作进程独立初始化和关闭真实 MemoryEngine，重新打开受保护准备索引、outbox 与账本。父测试仅持有独立只读 SQL 连接，并用 Windows 实际进程句柄核对旧工作进程已经退出。正常恢复及引擎提交后丢失回执两项均核对一次提取、一个原件及一条事实。此处覆盖正常关闭后的应用重启，数据库持续运行，强杀、断电与数据库重启仍需另验。
+pg_codex_app_restart 将上述各阶段的 Python 应用宿主也依次关闭并重新启动。每项用例拥有五个新的 Python 工作进程和五个 Node 宿主，每个工作进程独立初始化和关闭真实 MemoryEngine，重新打开受保护准备索引、outbox 与账本。父测试仅持有独立只读 SQL 连接，并用 Windows 实际进程句柄核对旧工作进程已经退出。正常恢复及引擎提交后丢失回执两项均核对一次提取、一个原件及一条事实。数据库持续运行。独立 pg_codex_app_abrupt 组向同一模块传入 --abrupt-prepare，在持久准备完成、原件提取尚未开始时终止实际 Python 工作进程，核对退出码93、没有正常关闭消息和最终回执，再运行后续四个新宿主。此项只覆盖这个固定终止点，任意位置强杀、断电和数据库重启仍需另验。
 
 旧 Codex 独立读取与 reference 路径现按原生 agent_id、agent_type 排除子代理，并在异步读取返回后复查来源。MCP 工具也在前后检查显式执行元数据。真实子代理测试使用实际 CLI 的 spawn_agent 与 wait_agent，脚本 Responses 与合成读取标记用于检验是否注入，不运行生成模型。报告保留经过字段筛选的父子会话、回合、钩子与 spawn/wait 关联，逐次请求仅记录合成标记次数，避免依赖临时 HTTP 正文。此项仍限新建默认子线程，继承上下文的 fork 路径、双会话并发及全服务异常退出仍需实链测试。正式客户端配置、安装和业务库未由隔离测试修改。
 
-codex_native_cancel 在新建隐藏 Windows 控制台中启动实际 CLI，官方钩子准备合成更正后，仅向该控制台发送 Ctrl+C。它核对实际用户回合、generic.turn_aborted 通知和 interrupted 事件的顺序，未调用宿主 cancel。原生日志折叠将未支持的中止来源保留为 review，随后 beforeRead 拒绝读取，旧账本值不会交付。此项没有调用引擎、提取或生成模型，不能证明中止后的自动恢复。随机强杀、断电及中止后经重新审核恢复仍需另验。
+codex_native_cancel 在新建隐藏 Windows 控制台中启动实际 CLI，官方钩子准备合成更正后，仅向该控制台发送 Ctrl+C。它核对实际用户回合、generic.turn_aborted 通知和 interrupted 事件的顺序，未调用宿主 cancel。完整用户原件已经消费时，严格日志折叠允许携带 turn_aborted、interrupted 和通知序号的消费回执。complete_ordinal 在该分支表示回合终止位置，不证明助手任务或工具执行成功。通知缺失、伪造、错序、错回合及未知中止原因继续返回 review。
+
+当前撤权负例调用实际存储，准备成功后撤回原件许可。中止原件虽可确认消费，qualify 仍被拒绝，beforeRead 继续阻断，旧账本值不会交付，引擎与模型调用为零。pg_codex_interrupted 正例在实际 Ctrl+C 后依次启动四个新 Python 应用与四个 Node 宿主，分别核对总权限拒绝、恢复准入未获准、重新获准恢复及重复核对。实际 CLI 续问得到更正证据7，独立 SQL 核对一个原件、一条事实和一次提取。它复用已有恢复接口，仍由可信宿主提供当前许可及含义审核。正式中止交互、任意工具副作用恢复和真实模型最终回答尚需验收。
 
 ## 固定任务的 SDK 工具注册
 
@@ -425,6 +427,14 @@ TaskSelectionHost 将已有任务选择、提案和确认机制接到同一会�
 启动与继续使用同一产品工具注册器。TaskSelectionHost 在每次执行前把当前会话和 SDK 复查传给 TaskExecutionHost，最终 submit、观察结果、reconcile 和检查点写入分别复查。环境或观察回调关闭会话后停止更新与交付。继续只能查找宿主登记的原操作句柄或持久结果，丢失句柄与未知回执不会触发重新启动。关闭选择器仅关闭本会话的选择和提案，运行进程继续由原宿主拥有。
 
 task_selection_sdk 通过实际 SDK 的六次用户消息和十次下游输入串联多任务选择、提案、对应确认、执行与继续。临时计算子进程仅启动一次，运行中和回执丢失时只观察，退出后独立结果更新检查点，另一任务保持未执行。当前用户来源及 reply_to 对应由合成宿主提供，模型工具选择为固定脚本。该证据无法证明正式客户端已收集真实授权，也无法证明通用自然语言理解准确率。
+
+### 当前主会话的任务卡片确认
+
+`task_card_actions.mjs` 提供显式服务子类与卡片注册器。启动方使用现有 SDK 的 ActionCards、Gateway 和 RemoteAccess，在原 Gateway 调用期间将 invocation 传到受控处理器。主会话原对象、header、cwd、owner principal、peer、请求、取消信号、卡片投影及当前项目许可在批准前后重新核对。卡片固定 task、action、version 和 revision，未知卡片、错误会话、非 owner 或重复确认均拒绝。一个 action kind 绑定一个固定会话，多会话应由启动方分别装配注册范围。导入模块不会修改正式 SDK 或创建身份与授权。
+
+Python 的 TaskCardSelectionHost.approve_card 使用独立卡片调用事件编号，复用现有提案与确认事务。可信宿主将明确的 owner 卡片确认映射到现有 live_user 策略，卡片调用不作为 SDK user/message。确认本身不启动操作，后续空参数任务工具仍到 TaskExecutionHost 的最终执行检查。宿主还应提供真实路径身份和许可查询，固定会话编号与 owner 字段不能单独授予项目权限。确认已经提交后关闭可能保留已存审批，但当前宿主未获得可执行内存确认，新组合也不能凭旧审批自动启动。
+
+`owner_task_card_sdk` 用实际安装版 Gateway、RemoteAccess、SessionController、ActionCards、公开消息与任务工具验证隔离流程。卡片编号对应真实 assistant/message，两次工具调用仅启动一个临时计算子进程，另一任务保持未执行。模型、peer身份及Python跨进程recheck为合成夹具，不能证明真实人类同意、登录认证、跨进程即时撤权或正式桌面加载。单元测试另覆盖回调关闭、属性读取重入、peer与header替换和取消。
 
 关闭注册或实际 agent 销毁时移除工具并取消其信号。忽略取消的宿主请求仍计入 pending，whenIdle 等待实际回调结束，不声称取消已经回滚。task_execution_sdk 已改为使用此产品注册器，成功和失败两例继续通过真实 SDK 工具、真实子进程结果及更新后的检查点验证。
 

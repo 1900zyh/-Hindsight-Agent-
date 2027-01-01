@@ -72,7 +72,16 @@ class AsyncMaintenance(Maintenance):
     An external write can finish after a correction. The final local guard will
     reject it and preserve the newer pending job, without asserting rollback.
     """
-    def __init__(self, ledger, *, bank_id, daily_limit, per_refresh, lease=300, active_pages=None, page_names=None):
+    def __init__(self, ledger, *, bank_id, daily_limit, per_refresh, lease=300, active_pages=None, page_names=None,semantic_host=None):
+        if semantic_host is not None:
+            from .semantic_pages import SemanticPageHost
+            if type(semantic_host) is not SemanticPageHost or semantic_host.ledger is not ledger or semantic_host.sources.bank!=bank_id:
+                raise ValueError('expected same-bank fixed semantic maintenance host')
+            semantic_host.check()
+            names={p.page_id:p.name for p in semantic_host.registrations.values()}
+            if page_names is not None and page_names!=names:raise ValueError('semantic maintenance registration differs')
+            page_names=names
+        self._semantic_host=self._registered_semantic_host=semantic_host
         if page_names is not None:
             if (type(page_names) is not dict or not page_names or
                     any(type(name) is not str or not name.strip() or len(name)>256 or '\x00' in name
@@ -110,6 +119,13 @@ class AsyncMaintenance(Maintenance):
             return not denied
         if not current():return 'unauthorized'
         if self.paused():return 'paused'
+        semantic=self._semantic_host
+        if semantic is not self._registered_semantic_host:raise PermissionError('semantic maintenance host replaced')
+        if semantic is not None:
+            semantic.check()
+            if semantic.ledger is not self.db or semantic.sources.bank!=self.bank:raise PermissionError('semantic maintenance binding changed')
+            await semantic.reconcile_maintenance()
+            if not current():return 'unauthorized'
         jobs = self._ordered(self.pages.pending(due_only=True))
         if self._page_names is not None:
             jobs=[job for job in jobs if job['page'] in self._page_names]
@@ -131,11 +147,13 @@ class AsyncMaintenance(Maintenance):
                 db.execute('INSERT OR REPLACE INTO worker VALUES(1,?,?)',(ticket,now+self.lease))
                 db.execute('INSERT INTO usage VALUES(?,?,?,0)',(day,ticket,self.maximum))
                 db.execute("UPDATE pages SET status='stale' WHERE page=?",(draft.page,))
+                if semantic is not None:semantic.begin_maintenance(db,draft,ticket,day)
             capture = UsageCapture(ticket,self.bank)
             loop=asyncio.get_running_loop()
             def late_usage():
                 # Called by the numerical recorder. Queue storage work off the
                 # synchronous engine record hook, preserving its no-I/O rule.
+                if semantic is not None:semantic.quarantine_maintenance(draft.page)
                 loop.call_soon_threadsafe(quarantine_late)
             def quarantine_late():
                 self._stop('late_usage')
@@ -143,6 +161,7 @@ class AsyncMaintenance(Maintenance):
                     db.execute('UPDATE usage SET tokens=max(tokens,?),settled=0 WHERE day=? AND job=?',
                         (self.maximum,day,ticket))
                 self.pages.invalidate(draft,'late_usage')
+                if semantic is not None:semantic.invalidate_maintenance(draft,ticket,'late_usage')
             capture.on_late=late_usage
             key = fingerprint([draft.client,draft.project,draft.page,job['rev'],draft.content,draft.references])
             result = 'interrupted';settled = False;scope_incident=False
@@ -168,7 +187,11 @@ class AsyncMaintenance(Maintenance):
                 if not current():result='unauthorized';return result
                 with self.db.connect() as db:
                     if reason := self._check(db,draft,job,ticket=ticket):result=reason;return result
-                result = self.pages.verify(written,readback,ticket=ticket,rechecked=rechecked)
+                if semantic is None:
+                    result = self.pages.verify(written,readback,ticket=ticket,rechecked=rechecked)
+                else:
+                    if self._semantic_host is not semantic:raise PermissionError('semantic maintenance host changed')
+                    result=await semantic.finalize_maintenance(draft,written,readback,ticket=ticket,is_authorized=current)
                 return result
             except BaseException as error:
                 result = type(error).__name__
@@ -185,11 +208,12 @@ class AsyncMaintenance(Maintenance):
                         try:self._settle(day,ticket,tokens)
                         except ValueError:pass  # _settle charged and latched over_budget.
                 with self.db.connect(write=True) as db:
-                    if result != 'verified':
+                    if result not in ('verified','semantic_verified'):
                         db.execute("UPDATE pages SET status='stale' WHERE page=?",(draft.page,))
                         db.execute("UPDATE jobs SET state='pending',reason=?,due=min(due,?) WHERE page=? "
                             "AND rev=(SELECT max(rev) FROM jobs WHERE page=?)",(result,self.db.clock(),draft.page,draft.page))
                     db.execute('DELETE FROM worker WHERE slot=1 AND ticket=?',(ticket,))
+                if semantic is not None and result!='semantic_verified':semantic.invalidate_maintenance(draft,ticket,result)
 
 
 class AsyncMaintenanceLoop:
@@ -231,7 +255,7 @@ class AsyncMaintenanceLoop:
                 if inspect.iscoroutine(callback):callback.close()
                 raise TypeError('expected synchronous bounded result observer')
             if self.closed:break
-            if result=='verified' or self.wake.is_set():
+            if result in ('verified','semantic_verified') or self.wake.is_set():
                 # Drain distinct ready pages without waiting a polling interval.
                 # A failed or budget-deferred page still waits for a new wake.
                 await asyncio.sleep(0)

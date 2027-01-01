@@ -47,6 +47,25 @@ python -B -X utf8 -m tests_guard.pg_semantic_pages --package $pkg --dsh-sdk-root
 
 临时真实引擎测试覆盖四类改写、候选拒绝、撤权、原件失效、重启回读、分支隔离、同事实多原件、回调对象替换和实际 SDK 输入交付。测试中的审核器、生成器及向量均为脚本夹具，真实模型调用次数为零。完整覆盖及精确引用只能证明协议检查完成，审核器仍可能错误判定语义支持。通用语义准确率、自然语言授权、正式双端部署和独立未见题验收仍保留缺口。
 
+### 将语义页面交给已有后台维护器
+
+可信启动方可用 `AsyncMaintenance(..., semantic_host=host)` 显式选择已登记的语义页面。维护器从 host 复制固定页面名称，复用原有单库预算预留、跨请求排他锁、当前许可及 `AsyncMaintenanceLoop`。发布回调使用 `host.publish_for_maintenance`，并固定实际写引擎、request_context 和当前许可查询。不得把该回调的返回值直接当作可交付上下文。
+
+取得预算票据时，同一账本写事务即创建 pending 语义维护记录，绑定页面、revision、day 和 ticket。生成、审核及独立回读结束后，维护器先完成共享用量结算，再调用 `finalize_maintenance` 复查实际页面、原件、当前许可及同 day/ticket 的 settled 记录。成功将任务标为 `semantic_verified`，原有 canonical Pages 和 `pages_verified` 保持原有判断。循环识别此结果后继续处理到期待办。每轮只复核本 host 已登记的完成页，来源变化时重新排队。
+
+审核器若使用模型，启动方还须提供同步 `reviewer_usage(request)`。返回值须精确包含 `input_binding`、布尔 `no_calls` 和数值 `calls` 清单。清单中每项包含 `call_id`、`bank`、`input_tokens`、`output_tokens`、`thoughts_tokens`、`cached_tokens`，计入同一 UsageCapture。审核确实未发生模型调用时，由可信适配器显式返回 `no_calls=True` 及空清单。缺少回调、异常、异步返回、错误绑定或无效数值都会保留预留并暂停维护，程序不会默认猜测零用量。失败审核尝试也须报告用量。
+
+pending 维护记录会阻止公开 `current()` 和 `reaudit=True` 返回上下文，重建 host 继续读取这一持久状态。缺失用量、超预算、撤权或发布失败保留待办。已完成维护也在每次读取时检查同 day/ticket 的 settled 状态。迟到用量先立即停用当前 host 的交付，再排入账本处理以恢复预留、暂停并重新排队。跨进程状态传递和排队落盘仍有窗口，未建立远端调用的原子取消或硬性总费用上限。
+
+可单独运行下面的报告组。
+
+~~~powershell
+python -B -X utf8 -m unittest tests_guard.test_semantic_maintenance
+python -B -X utf8 -m tests_guard.pg_semantic_maintenance --package $pkg --dsh-sdk-root $sdk --pg-bin $pg
+~~~
+
+`pg_semantic_maintenance` 使用真实临时引擎及数据库，审核、生成、向量和用量仍为合成依赖。它验证共享维护与交付检查，未验证真实审核准确率、服务商账单、长期公平性或正式服务安装。
+
 ## 先验证更正和恢复
 
 外部题源的本地准备与检索对照见[外部评测数据说明](BENCHMARKS.md)。该入口不安装插件、不调用模型，也不把公开数据自动记为独立盲测。

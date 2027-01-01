@@ -22,6 +22,7 @@ parser.add_argument('--expected-cli-version',required=True)
 parser.add_argument('--expected-cli-sha256',required=True)
 parser.add_argument('--repository',required=True,type=Path)
 parser.add_argument('--output-root',required=True,type=Path)
+parser.add_argument('--abrupt-prepare',action='store_true',help='terminate owned actual worker after durable prepare')
 args=parser.parse_args()
 ROOT=Path(__file__).resolve().parents[1]
 REPO=args.repository.resolve(strict=True)
@@ -134,6 +135,7 @@ return Reflect.apply(connect,this,args)};""",encoding='utf8')
                 kernel.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD];kernel.WaitForSingleObject.restype=wintypes.DWORD
                 kernel.CloseHandle.argtypes=[wintypes.HANDLE];kernel.CloseHandle.restype=wintypes.BOOL
                 kernel.TerminateProcess.argtypes=[wintypes.HANDLE,wintypes.UINT];kernel.TerminateProcess.restype=wintypes.BOOL
+                kernel.GetExitCodeProcess.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.DWORD)];kernel.GetExitCodeProcess.restype=wintypes.BOOL
                 app_handle=kernel.OpenProcess(0x100000|0x1000|1,False,ready['pid'])
                 assert app_handle and kernel.WaitForSingleObject(app_handle,0)==258
                 python_apps.append(ready['pid']);app_serial=0
@@ -187,13 +189,39 @@ return Reflect.apply(connect,this,args)};""",encoding='utf8')
                 finally:
                     if child.returncode is None:child.kill();await asyncio.wait_for(child.wait(),10)
                     if not stderr.done():await asyncio.wait_for(asyncio.shield(stderr),5)
-                    app_terminated=await close_application()
-                    closed=json.loads(await asyncio.wait_for(app.stdout.readline(),5));assert closed==dict(type='closed',pid=ready['pid'],engineClosed=True)
+                    if args.abrupt_prepare and phase=='prepare':
+                        self.assertIsNotNone(receipt)
+                        self.assertEqual(ops,['pending','prepare','evidence','current'])
+                        self.assertEqual(receipt['current']['value'],'6')
+                        self.assertFalse((root/(phase+'-worker-result.json')).exists())
+                        self.assertEqual(await self.db.fetchval('SELECT count(*) FROM documents WHERE bank_id=$1',self.bank),0)
+                        self.assertEqual(await self.db.fetchval('SELECT count(*) FROM memory_units WHERE bank_id=$1',self.bank),0)
+                        self.assertEqual(kernel.WaitForSingleObject(app_handle,0),258)
+                        self.assertTrue(kernel.TerminateProcess(app_handle,93))
+                        self.assertEqual(kernel.WaitForSingleObject(app_handle,10000),0)
+                        actual_exit=wintypes.DWORD()
+                        self.assertTrue(kernel.GetExitCodeProcess(app_handle,ctypes.byref(actual_exit)))
+                        self.assertEqual(actual_exit.value,93)
+                        await asyncio.wait_for(app.wait(),10)
+                        self.assertNotEqual(app.returncode,0)
+                        self.assertEqual(await asyncio.wait_for(app.stdout.read(),5),b'')
+                        self.assertFalse((root/(phase+'-worker-result.json')).exists())
+                        self.assertEqual(ledger.resolve(Claim('driver','version'))['value'],'6')
+                        state=dict(pid=ready['pid'],phase=phase,engineClosed=False,workerFinalReceiptAvailable=False,
+                            actualWorkerTerminated=True,terminationCode=actual_exit.value,terminationHandleWaitConfirmed=True,
+                            noGracefulShutdownRequested=True,extractionZeroFromNoDispatchAndSql=True,
+                            extraction_calls=[],ledger=ledger.resolve(Claim('driver','version')))
+                        app_terminated=await close_application()
+                    else:
+                        app_terminated=await close_application()
+                        closed=json.loads(await asyncio.wait_for(app.stdout.readline(),5));assert closed==dict(type='closed',pid=ready['pid'],engineClosed=True)
+                        self.assertEqual(app.returncode,0,(await app_stderr).decode('utf8',errors='replace'))
+                        state=json.loads((root/(phase+'-worker-result.json')).read_text(encoding='utf8'))
+                        self.assertTrue(state['engineClosed'])
+                    application_receipts.append(state)
                     self.assertTrue(app_terminated)
-                    self.assertEqual(app.returncode,0,(await app_stderr).decode('utf8',errors='replace'))
-                    state=json.loads((root/(phase+'-worker-result.json')).read_text(encoding='utf8'));application_receipts.append(state)
                     state['actualWorkerProcessExited']=app_terminated;state['launcherExitCode']=app.returncode
-                    self.assertTrue(state['engineClosed']);self.assertEqual(state['pid'],ready['pid'])
+                    self.assertEqual(state['pid'],ready['pid'])
                     cumulative=sum(len(item['extraction_calls']) for item in application_receipts)
                     receipt['extraction_calls_after']=cumulative
                     self.assertEqual(cumulative,0 if phase in ('prepare','denied','withheld') else 1)
@@ -208,7 +236,8 @@ return Reflect.apply(connect,this,args)};""",encoding='utf8')
             units=await self.db.fetch('SELECT document_id,text FROM memory_units WHERE bank_id=$1',self.bank)
             self.assertEqual([row['original_text'] for row in docs],self.script.lines)
             self.assertEqual(len(units),1);self.assertEqual(units[0]['document_id'],docs[0]['id'])
-            result=dict(stage='codex-native-full-application-restart',scenario='M017',synthetic=True,real_model_calls=0,
+            result=dict(stage='codex-native-full-application-abrupt-restart' if args.abrupt_prepare else 'codex-native-full-application-restart',scenario='M017',synthetic=True,real_model_calls=0,
+                actual_worker_termination_tested=args.abrupt_prepare,
                 committed_receipt_lost=lose_committed_receipt,
                 cli=wire.identity_receipt(identity,expected),receipts=receipts,sql_documents=[dict(row) for row in docs],sql_facts=[dict(row) for row in units],
                 extraction_calls=[call for app in application_receipts for call in app['extraction_calls']],ledger=application_receipts[-1]['ledger'],python_worker_restarted=True,

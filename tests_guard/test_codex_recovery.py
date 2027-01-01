@@ -190,7 +190,7 @@ class CodexRecoveryTests(unittest.TestCase):
 
     def test_unknown_records_and_events_are_review(self):
         self.review(self.mutate(20,lambda row:row.update(type='future_record')),reason='unknown_record_type')
-        self.review(self.mutate(21,lambda row:row['payload'].update(type='turn_aborted')),reason='unknown_event_type')
+        self.review(self.mutate(21,lambda row:row['payload'].update(type='turn_aborted')),reason='abort_without_active_primary_turn')
         self.review(self.mutate(20,lambda row:row['payload'].update(type='future_response_item')),reason='unknown_response_item')
 
     def test_foreign_session_in_prior_turn_invalidates_full_snapshot(self):

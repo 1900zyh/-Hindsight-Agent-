@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 from tests_guard import codex_wire as wire
 
 from tests_guard.report import (codex_boundary, codex_native_cancel, dsh_steps, run_suites, suite,
-                                task_selection_sdk, validate_task_selection_receipt)
+                                task_selection_sdk, validate_task_selection_receipt, owner_task_card_sdk, validate_task_card_receipt)
 
 
 class CodexBoundary(unittest.TestCase):
@@ -51,6 +51,12 @@ class CodexBoundary(unittest.TestCase):
             application,=[call for call in groups_mock.call_args_list if call.args[0]=='pg_codex_app_restart']
             self.assertIn('tests_guard.pg_codex_app_restart',application.args[1])
             self.assertEqual(application.args[1][application.args[1].index('--codex-cli')+1],str(self.executable))
+            abrupt,=[call for call in groups_mock.call_args_list if call.args[0]=='pg_codex_app_abrupt']
+            self.assertIn('tests_guard.pg_codex_app_restart',abrupt.args[1])
+            self.assertIn('--abrupt-prepare',abrupt.args[1])
+            interrupted,=[call for call in groups_mock.call_args_list if call.args[0]=='pg_codex_interrupted']
+            self.assertIn('tests_guard.pg_codex_interrupted',interrupted.args[1])
+            self.assertNotIn('--abrupt-prepare',interrupted.args[1])
             self.assertIn('tests_guard/test_codex_reference.mjs',
                           next(c.args[1] for c in groups_mock.call_args_list if c.args[0] == 'node'))
             self.assertEqual(result['count'], len(set(result['tests'])))
@@ -105,9 +111,12 @@ class NativeCancelReport(unittest.TestCase):
         identity = wire.CLIIdentity(version, self.digest)
         return dict(status='passed', actualCLI=True, actualOfficialNodeHooks=True, actualPrivateIPC=True,
             actualLocalStores=True, nativeInterrupted=True, preparedBeforeInterrupt=True, beforeReadBlocked=True,
-            signalAcknowledged=True, hostCancelCalled=False, hostCancelCalls=0, qualificationCalls=0, engineCalls=0,
-            realModelCalls=0, cliExitCode=1, operations=['prepare', 'readTranscript', 'foldTranscript'],
-            folds=[dict(state='review', reason='unsupported_user_source')],
+            signalAcknowledged=True, hostCancelCalled=False, hostCancelCalls=0, qualificationCalls=1, engineCalls=0,
+            realModelCalls=0, cliExitCode=1, operations=['prepare', 'readTranscript', 'foldTranscript', 'qualify'],
+            folds=[dict(state='consumed', terminal_kind='turn_aborted', terminal_reason='interrupted')],
+            currentStoragePermissionRevoked=True, qualifiedOriginals=0,
+            storageResults=[dict(operation='prepare', status='prepared', qualified=False),
+                            dict(operation='qualify', status='blocked', qualified=False)],
             host=dict(recoverRejected=True, readBlocked=True), ledger=dict(value='6', revision=1),
             nativeUserOrdinal=1, nativeNoticeOrdinal=2, nativeAbortOrdinal=3,
             native_interruption=dict(format='codex-native-interruption-v1',
@@ -178,6 +187,7 @@ class DshSteps(unittest.TestCase):
               patch('tests_guard.report.dsh_owner_intake', return_value={'count': 1}) as intake,
               patch('tests_guard.report.task_execution_sdk', return_value={'count': 2}) as task_sdk,
               patch('tests_guard.report.task_selection_sdk', return_value={'count': 1}) as selection_sdk,
+              patch('tests_guard.report.owner_task_card_sdk', return_value={'count': 1}) as card_sdk,
               redirect_stdout(StringIO())):
             plain = run_suites(root, root, skip_m099=True)
             run.assert_not_called()
@@ -189,8 +199,11 @@ class DshSteps(unittest.TestCase):
             intake.assert_not_called()
             task_sdk.assert_not_called()
             selection_sdk.assert_not_called()
+            card_sdk.assert_not_called()
+            self.assertNotIn('owner_task_card_sdk', plain)
             self.assertNotIn('task_selection_sdk', plain)
             self.assertNotIn('pg_semantic_pages', plain)
+            self.assertNotIn('pg_semantic_maintenance', plain)
             self.assertNotIn('codex_native_cancel', plain)
             self.assertIn('tests_guard/test_dsh_steps.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_intake.mjs', plain['node'])
@@ -201,11 +214,18 @@ class DshSteps(unittest.TestCase):
             intake.assert_called_once()
             task_sdk.assert_called_once()
             selection_sdk.assert_called_once()
+            card_sdk.assert_called_once()
+            self.assertEqual(card_sdk.call_args.args[:1], (root,))
+            self.assertEqual(card_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(root))
+            self.assertEqual(with_sdk['owner_task_card_sdk'], {'count': 1})
             self.assertEqual(selection_sdk.call_args.args[:1], (root,))
             self.assertEqual(selection_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(root))
             self.assertEqual(with_sdk['task_selection_sdk'], {'count': 1})
             self.assertEqual(with_sdk['pg_semantic_pages'], [sys.executable, '-B', '-X', 'utf8', '-m',
                 'tests_guard.pg_semantic_pages', '--pg-bin', str(root), '--package', str(root),
+                '--dsh-sdk-root', str(root)])
+            self.assertEqual(with_sdk['pg_semantic_maintenance'], [sys.executable, '-B', '-X', 'utf8', '-m',
+                'tests_guard.pg_semantic_maintenance', '--pg-bin', str(root), '--package', str(root),
                 '--dsh-sdk-root', str(root)])
             self.assertEqual(task_sdk.call_args.args[:2], (root, root))
             self.assertEqual(with_sdk['task_execution_sdk'], {'count': 2})
@@ -373,6 +393,143 @@ class TaskSelectionSDK(unittest.TestCase):
         error = subprocess.CalledProcessError(1, ['synthetic-sdk'])
         with patch('tests_guard.report.subprocess.run', side_effect=error), self.assertRaises(subprocess.CalledProcessError):
             task_selection_sdk(Path('.'), {})
+
+
+def task_card_receipt_fixture():
+    def message(identity, role, source, value):
+        return dict(id=identity, role=role, source=source, content=[dict(type='text', text=value)])
+    details = dict(task_id='UI-4', action='compute', version=1, revision=1)
+    card = dict(cardId='actual-card', turn=1, action='memory-task', title='确认 UI-4 计算',
+                brief='核验界面结果，保留接口任务原状', details=details)
+    shown = message('actual-card', 'assistant', dict(kind='model', provider='fixture', model='scripted'),
+                    '请核对当前任务计算方案后选择确认。\n' + chr(96) * 3 + 'action-card\n' +
+                    json.dumps({k: card[k] for k in ('action', 'title', 'brief', 'details')}, ensure_ascii=False) +
+                    '\n' + chr(96) * 3)
+    phases, prompts = ['select-task', 'execute-task', 'repeat-task'], ['继续 UI-4 任务', '继续', '继续']
+    users = [message('user-' + str(i), 'user', dict(kind='user', rpcId=phase), prompt)
+             for i, (phase, prompt) in enumerate(zip(phases, prompts, strict=True))]
+    notice = message('status-notice', 'user', dict(kind='action-cards', through=11, form='notice'),
+                     'Synthetic status notice\n' + json.dumps([dict(action='memory-task', title=card['title'], phase='approved')]))
+    base = dict(task_id='UI-4', title='界面校验', goal='界面校验', status='active', revision=1,
+                phase='准备', progress='待运行', next_step='计算', constraints=['不得发布'],
+                allowed_actions=['compute'], environment=dict(build='A', attempt=1))
+    running = dict(base, revision=2, phase='运行', progress='运行中',
+                   run=dict(build='A', attempt=1, id='owned-UI-4', status='started'))
+    selected = dict(base, revision=3, phase='复核', progress='通过', next_step='读取报告',
+                    evidence=['result.json'], run=dict(build='A', attempt=1, id='owned-UI-4',
+                                                      status='passed', evidence='result.json'))
+    other = dict(base, task_id='API-8', title='接口校验', goal='接口校验')
+    tools = [dict(operation='start', result=dict(status='unknown', executed=None,
+                    checkpoint=dict(status='saved', revision=2, task=deepcopy(running)))),
+             dict(operation='start', result=dict(status='track', executed=False,
+                    checkpoint=dict(status='duplicate', revision=2, applied_revision=2, conflicts=[], task=deepcopy(running))))]
+    inputs = [[deepcopy(users[0])], [deepcopy(users[0]), deepcopy(shown), deepcopy(users[1]), deepcopy(notice)]]
+    assistants = [shown]
+    for index in range(2):
+        call_id = 'approved-task-' + str(2 + index * 2)
+        call = dict(id='assistant-tool-' + str(index), role='assistant', source=dict(kind='model'),
+                    content=[dict(type='tool-call', id=call_id, name='task_run', arguments='{}')])
+        output = message('tool-result-' + str(index), 'tool', dict(kind='tool', callId=call_id), json.dumps(tools[index]['result']))
+        output.update(toolCallId=call_id, isError=False)
+        after_tool = deepcopy(inputs[-1]) + [call, output]
+        inputs.append(after_tool)
+        assistants.append(call)
+        if index == 0:
+            answer = message('assistant-progress', 'assistant', dict(kind='model'), 'scripted')
+            assistants.append(answer)
+            inputs.append(deepcopy(after_tool) + [answer, deepcopy(users[2])])
+    admissions = []
+    for index, user in enumerate(users):
+        admissions.append(dict(admission=dict(session_id='synthetic-session', message_id=user['id'],
+            request_id=phases[index], owner=True, primary_session=True, scope_identity='a' * 64),
+            input=dict(session='synthetic-session', turn=phases[index], source=user['id'], text=prompts[index]),
+            result=dict(status='track' if index == 2 else 'ready', task_id='UI-4', execute=False,
+                        view={'允许执行': False})))
+    return dict(status='passed', syntheticProvider=True, syntheticPeerScope=True, actualGateway=True,
+        actualCardProjection=True, actualControllerOwnerAdmission=True, exactCardBinding=True,
+        unmodifiedInstallation=True, realOwnedSubprocess=True, nonOwnerDenied=True,
+        liveRemoteLoginTested=False, actualHumanConsentCollected=False, formalDesktopLoaded=False,
+        realModelCalls=0, networkAttempts=0, nodeExit=0, processExit=0, errors=[], nodeStderr='',
+        cardId='actual-card', proposal=dict(details, status='pending', execute=False), publicCard=card,
+        assistantEvents=assistants, userEvents=[users[0], users[1], notice, users[2]], inputs=inputs,
+        cardCalls=[dict(details, id='card-call-' + str(i), peer_id='synthetic-local-owner',
+                        session='synthetic-session', card_id='actual-card') for i in range(2)],
+        approvals=[dict(status='approved', version=1, revision=1)],
+        approved=dict(status='settled', decision=dict(cardId='actual-card', action='memory-task', phase='approved')),
+        unknown=dict(status='refused', reason='unknown'), duplicate=dict(status='refused', reason='task-card-unconfirmed'),
+        admissions=admissions, toolResults=tools,
+        final=dict(processStarts=1, selectedTask=selected, otherTask=other,
+            operationReceipt=dict(operation='owned-UI-4', task='UI-4', action='compute', version=1,
+                                  status='succeeded', evidence='result.json')),
+        installedSourceHashes={'/synthetic-sdk/' + name: 'b' * 64 for name in (
+            'dsh-action-cards/lib/index.js', 'dsh-action-cards/lib/typert.host.js',
+            'dsh-api-gateway/lib/index.js', 'dsh-api-remote-access/lib/index.js', 'dsh-api-session-controller/lib/index.js')},
+        versions={name: '1.0.0' for name in ('cordis', 'dsh-api-gateway', 'dsh-action-cards',
+                                           'dsh-api-remote-access', 'dsh-api-session-controller')})
+
+
+class TaskCardReceiptTests(unittest.TestCase):
+    def test_owner_card_wrapper_uses_explicit_sdk_and_preserves_complete_receipt(self):
+        row = task_card_receipt_fixture()
+        root = Path('.').resolve()
+        with patch('tests_guard.report.subprocess.run', return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(row, ensure_ascii=False))) as run, redirect_stdout(StringIO()):
+            group = owner_task_card_sdk(root, {'SYNTHETIC': '1'})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], [sys.executable, '-B', '-X', 'utf8', '-m',
+                                               'tests_guard.task_card_host', str(root)])
+        self.assertEqual(run.call_args.kwargs['cwd'], Path(__file__).resolve().parents[1])
+        self.assertEqual(run.call_args.kwargs['env'], {'SYNTHETIC': '1'})
+        self.assertEqual(run.call_args.kwargs['timeout'], 60)
+        self.assertIs(run.call_args.kwargs['check'], True)
+        self.assertEqual(group['count'], 1)
+        self.assertEqual(len(group['tests']), 1)
+        self.assertEqual(group['diagnostics'], [dict(row, stage='synthetic-sdk-owner-task-card', suiteCounted=True)])
+
+    def test_failed_owner_card_process_is_never_counted(self):
+        error = subprocess.CalledProcessError(1, ['synthetic'])
+        with patch('tests_guard.report.subprocess.run', side_effect=error), self.assertRaises(subprocess.CalledProcessError):
+            owner_task_card_sdk(Path('.'), {})
+
+    def test_authored_card_receipt_correlates_actual_message_shapes(self):
+        validate_task_card_receipt(task_card_receipt_fixture())
+
+    def test_incomplete_card_receipts_and_unsupported_claims_are_rejected(self):
+        changes = [
+            lambda r: r.update(actualHumanConsentCollected=True),
+            lambda r: r.update(liveRemoteLoginTested=True),
+            lambda r: r.update(formalDesktopLoaded=True),
+            lambda r: r.update(realModelCalls=1),
+            lambda r: r.update(realModelCalls=False),
+            lambda r: r.update(processExit=True),
+            lambda r: r.update(nonOwnerDenied=False),
+            lambda r: r.update(unmodifiedInstallation=False),
+            lambda r: r['inputs'].pop(),
+            lambda r: r['userEvents'][0]['source'].update(rpcId='old-question'),
+            lambda r: r['admissions'][0]['admission'].update(owner=1),
+            lambda r: r['admissions'][1]['input'].update(session='sibling'),
+            lambda r: r['cardCalls'][0].update(card_id='old-card'),
+            lambda r: r['cardCalls'][1].update(id='card-call-0'),
+            lambda r: r['cardCalls'][0].update(version=True),
+            lambda r: r['cardCalls'][0].update(task_id='API-8'),
+            lambda r: r['proposal'].update(version=2),
+            lambda r: r['approvals'].append(dict(status='approved', version=1, revision=1)),
+            lambda r: r['approved']['decision'].update(cardId='other-card'),
+            lambda r: r['duplicate'].update(status='settled'),
+            lambda r: r['final'].update(processStarts=2),
+            lambda r: r['final']['otherTask'].update(revision=2),
+            lambda r: r['final']['operationReceipt'].update(task='API-8'),
+            lambda r: r['toolResults'][1]['result'].update(status='read_result'),
+            lambda r: r['installedSourceHashes'].pop(next(iter(r['installedSourceHashes']))),
+        ]
+        for index, change in enumerate(changes):
+            receipt = task_card_receipt_fixture()
+            change(receipt)
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                validate_task_card_receipt(receipt)
+        for receipt in (None, [], {}, dict(status='passed')):
+            with self.subTest(receipt=receipt), self.assertRaises(ValueError):
+                validate_task_card_receipt(receipt)
 
 
 class SuiteOutput(unittest.TestCase):

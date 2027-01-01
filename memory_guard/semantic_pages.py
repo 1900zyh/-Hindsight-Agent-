@@ -95,13 +95,14 @@ class SemanticPageHost:
     grant external actions. Every current() independently re-reads real sources.
     """
     def __init__(self,*,ledger,sources,validator,registrations,reviewer,reviewer_version,rules_version,
-                 is_authorized,timeout=15):
+                 is_authorized,timeout=15,reviewer_usage=None):
         if (type(ledger) is not Ledger or type(sources) is not HindsightSources or ledger.scope!=sources.scope or
             type(validator) is not SemanticCandidateValidator or not callable(reviewer) or
             not callable(is_authorized) or type(registrations) is not tuple or not registrations or
             any(type(p) is not SemanticPage for p in registrations) or
             len({p.page_id for p in registrations})!=len(registrations) or
-            type(timeout) not in (int,float) or not 0<timeout<=120):
+            type(timeout) not in (int,float) or not 0<timeout<=120 or
+            reviewer_usage is not None and not callable(reviewer_usage)):
             raise ValueError('expected explicit semantic host binding')
         for p in registrations:
             if any((s.scope,s.bank_id)!=(ledger.scope,sources.bank) for s in p.specs):
@@ -113,6 +114,8 @@ class SemanticPageHost:
         self._scope,self._bank,self._engine,self._request_context=ledger.scope,sources.bank,sources.engine,sources.request
         self.reviewer,self.reviewer_version,self.rules_version=reviewer,identifier(reviewer_version),identifier(rules_version)
         self.authorize,self.timeout=is_authorized,timeout
+        self.reviewer_usage=reviewer_usage
+        self._quarantined=set()
         self.closed=False
         with ledger.connect(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS semantic_page_proofs(
@@ -120,6 +123,9 @@ class SemanticPageHost:
                 PRIMARY KEY(page,binding))""")
             db.execute("""CREATE TABLE IF NOT EXISTS semantic_page_reads(
                 page TEXT PRIMARY KEY,binding TEXT NOT NULL,snapshot TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS semantic_page_maintenance(
+                page TEXT PRIMARY KEY,revision INTEGER NOT NULL,ticket TEXT NOT NULL,
+                status TEXT NOT NULL,binding TEXT NOT NULL,state INTEGER NOT NULL,day INTEGER NOT NULL)""")
         for p in registrations:self.pages.register(p.page_id,[s.claim for s in p.specs])
         validator.register_semantic_host(self)
 
@@ -203,10 +209,13 @@ class SemanticPageHost:
         request=await self._request(page_id,name,content)
         if self._has_proof(request):return request
         outgoing=clone(request)
-        async with asyncio.timeout(self.timeout):
-            response=self.reviewer(outgoing)
-            require(inspect.isawaitable(response),'semantic reviewer must be asynchronous')
-            response=await response
+        try:
+            async with asyncio.timeout(self.timeout):
+                response=self.reviewer(outgoing)
+                require(inspect.isawaitable(response),'semantic reviewer must be asynchronous')
+                response=await response
+        finally:
+            self._review_usage(request)
         self.check()
         require(outgoing==request,'reviewer mutated its evidence request')
         response=clone(response)
@@ -221,16 +230,64 @@ class SemanticPageHost:
                 (page_id,request['input_binding'],decision))
         return request
 
+    def _review_usage(self,request):
+        from .maintenance_usage import CURRENT_CAPTURE
+        capture=CURRENT_CAPTURE.get()
+        if capture is None:return
+        try:
+            require(callable(self.reviewer_usage),'reviewer usage missing')
+            usage=self.reviewer_usage(clone(request))
+            if inspect.isawaitable(usage):
+                if inspect.iscoroutine(usage):usage.close()
+                raise ValueError('reviewer usage must be synchronous')
+            require(type(usage) is dict and set(usage)=={'input_binding','no_calls','calls'} and
+                usage['input_binding']==request['input_binding'] and type(usage['no_calls']) is bool and
+                type(usage['calls']) is list and len(usage['calls'])<=100 and
+                usage['no_calls']==(not usage['calls']),'reviewer usage unverified')
+            operation='semantic-review-'+str(len(capture.operations))
+            capture.operations[operation]=(None,len(usage['calls']))
+            for row in usage['calls']:
+                require(type(row) is dict and set(row)=={'call_id','bank','input_tokens','output_tokens','thoughts_tokens','cached_tokens'},'reviewer usage schema')
+                require(isinstance(row['call_id'],str) and row['call_id'],'reviewer call identity')
+                require(all(type(row[k]) is int for k in ('input_tokens','output_tokens','thoughts_tokens','cached_tokens')) and
+                    row['input_tokens']+row['output_tokens']+row['thoughts_tokens']>0,'reviewer call usage missing')
+                call_id=operation+'-'+row['call_id']
+                require(call_id not in capture.calls,'duplicate reviewer call')
+                capture.record(**dict(row,call_id=call_id))
+                capture.call_operations[call_id]=operation
+        except Exception:
+            capture.invalid=True
+
+    def _maintenance_gate(self,page_id,ticket=None,*,binding=None):
+        require(page_id not in self._quarantined,'semantic maintenance quarantined')
+        with self.ledger.connect() as db:
+            row=db.execute('SELECT * FROM semantic_page_maintenance WHERE page=?',(page_id,)).fetchone()
+            if row is not None:require(not db.execute('SELECT 1 FROM worker WHERE slot=0').fetchone(),'semantic maintenance paused')
+            if row is None:return
+            if row['status']=='verified':
+                require(binding is None or row['binding']==binding,'semantic maintenance candidate unsettled')
+                require(db.execute('SELECT 1 FROM usage WHERE day=? AND job=? AND settled=1',
+                    (row['day'],row['ticket'])).fetchone(),'semantic verified usage unsettled')
+                return
+            require(ticket is not None and row['ticket']==ticket and
+                db.execute('SELECT 1 FROM usage WHERE day=? AND job=?',(row['day'],ticket)).fetchone() and
+                db.execute('SELECT 1 FROM worker WHERE slot=1 AND ticket=? AND expires>?',
+                    (ticket,self.ledger.clock())).fetchone(),'semantic maintenance unsettled')
+
     async def current(self,page_id,*,reaudit=False):
+        return await self._current(page_id,reaudit=reaudit)
+
+    async def _current(self,page_id,*,reaudit=False,ticket=None):
         """Only semantic-page delivery path, rechecks actual page and original lineage."""
         try:
-            self.check();page=self.registrations.get(page_id)
+            self.check();self._maintenance_gate(page_id,ticket);page=self.registrations.get(page_id)
             require(page is not None,'unregistered semantic page')
             revision=self.ledger.revision
             model=await self.sources.engine.get_mental_model(self.sources.bank,page_id,detail='full',request_context=self.sources.request)
             self.check()
             written=self.sources.snapshot(model,revision=revision)
             request=await self._request(page_id,written.name,written.content)
+            self._maintenance_gate(page_id,ticket,binding=request['input_binding'])
             if not self._has_proof(request):
                 require(reaudit is True,'semantic proof unavailable')
                 request=await self.audit(page_id,written.name,written.content)
@@ -243,14 +300,17 @@ class SemanticPageHost:
             self.check()
             require(self.sources.snapshot(final_model,revision=revision)==written,'semantic page changed after source recheck')
             require(_state(self.ledger)==request['state'],'semantic state changed at delivery')
+            self._maintenance_gate(page_id,ticket,binding=request['input_binding'])
             with self.ledger.connect(write=True) as db:
                 require(self.ledger._revision(db)==request['revision'],'semantic delivery revision changed')
                 self.check()
                 db.execute('INSERT OR REPLACE INTO semantic_page_reads VALUES(?,?,?)',
                     (page_id,request['input_binding'],fingerprint(asdict(written))))
             self.check()
+            self._maintenance_gate(page_id,ticket,binding=request['input_binding'])
             return dict(status='verified',context=written.content,revision=request['revision'],
                 semantic_binding=request['input_binding'],candidate_digest=request['candidate_digest'],branch=page.branch,
+                snapshot_digest=fingerprint(asdict(observed[0])),
                 sources=[e['source'] for e in request['evidence']],reviewer_version=self.reviewer_version,rules_version=self.rules_version)
         except (PermissionError,ValueError,TypeError,KeyError,_Unverified,OSError,sqlite3.Error,TimeoutError):
             return dict(status='unavailable',context='')
@@ -261,6 +321,120 @@ class SemanticPageHost:
         await engine.refresh_mental_model(self.sources.bank,page_id,mode='full',request_context=request_context)
         self.check()
         return await self.current(page_id)
+
+    def quarantine_maintenance(self,page_id):
+        # The numerical recorder can call this before its queued SQLite work.
+        self._quarantined.add(page_id)
+
+    def begin_maintenance(self,db,draft,ticket,day):
+        self.check()
+        page=self.registrations.get(draft.page)
+        require(page is not None and page.name==draft.name and
+            (draft.client,draft.project)==(self.ledger.scope.client,self.ledger.scope.project),
+            'semantic maintenance registration changed')
+        require(db.execute('SELECT 1 FROM worker WHERE slot=1 AND ticket=? AND expires>?',
+            (ticket,self.ledger.clock())).fetchone() and
+            db.execute('SELECT 1 FROM usage WHERE day=? AND job=? AND settled=0',(day,ticket)).fetchone(),
+            'semantic maintenance reservation missing')
+        db.execute('INSERT OR REPLACE INTO semantic_page_maintenance VALUES(?,?,?,?,?,?,?)',
+            (draft.page,draft.revision,ticket,'pending','',_state(self.ledger),day))
+
+    def invalidate_maintenance(self,draft,ticket,reason):
+        self.quarantine_maintenance(draft.page)
+        with self.ledger.connect(write=True) as db:
+            db.execute("UPDATE semantic_page_maintenance SET status='pending',binding='' WHERE page=? AND ticket=?",
+                (draft.page,ticket))
+
+    async def reconcile_maintenance(self):
+        self.check()
+        with self.ledger.connect() as db:
+            rows=[dict(r) for r in db.execute("SELECT m.* FROM semantic_page_maintenance m JOIN jobs j ON m.page=j.page WHERE m.status='verified' AND j.state='semantic_verified' AND j.rev=(SELECT max(rev) FROM jobs WHERE page=j.page)")]
+        for row in rows:
+            if row['page'] not in self.registrations:continue
+            observed=await self.current(row['page'])
+            self.check()
+            if observed['status']=='verified' and observed['semantic_binding']==row['binding']:continue
+            with self.ledger.connect(write=True) as db:
+                db.execute("UPDATE jobs SET state='pending',reason='semantic_changed',due=min(due,?) WHERE page=? AND state='semantic_verified' AND rev=(SELECT max(rev) FROM jobs WHERE page=?)",
+                    (self.ledger.clock(),row['page'],row['page']))
+                db.execute("UPDATE semantic_page_maintenance SET status='pending',binding='' WHERE page=? AND binding=?",
+                    (row['page'],row['binding']))
+
+    async def publish_for_maintenance(self,draft,maximum_tokens,key,capture,*,engine,request_context,is_authorized):
+        from .maintenance_usage import capture_engine_usage
+        self.check()
+        require(type(maximum_tokens) is int and maximum_tokens>0 and callable(is_authorized) and
+            engine is not self.sources.engine and getattr(engine,'_operation_validator',None) is self.validator,
+            'semantic maintenance writer binding mismatch')
+        page=self.registrations.get(draft.page)
+        require(page is not None and page.name==draft.name and
+            (draft.client,draft.project)==(self.ledger.scope.client,self.ledger.scope.project) and
+            capture.bank==self.sources.bank,'semantic maintenance page binding mismatch')
+        def check():
+            self.check()
+            require(_permitted(is_authorized),'semantic maintenance unauthorized')
+            self.check()
+            self._maintenance_gate(draft.page,capture.ticket)
+            return True
+        with self.ledger.connect() as db:
+            require(db.execute('SELECT 1 FROM worker WHERE slot=1 AND ticket=? AND expires>?',
+                (capture.ticket,self.ledger.clock())).fetchone(),'semantic maintenance ticket unavailable')
+            require(self.ledger._revision(db)==draft.revision,'semantic maintenance revision changed')
+            require(db.execute("SELECT 1 FROM semantic_page_maintenance m JOIN usage u ON m.day=u.day AND m.ticket=u.job WHERE m.page=? AND m.revision=? AND m.ticket=? AND m.status='pending' AND u.settled=0",
+                (draft.page,draft.revision,capture.ticket)).fetchone(),'semantic maintenance reservation unavailable')
+        self._quarantined.discard(draft.page)
+        check()
+        fresh=await asyncio.to_thread(self.pages.draft,draft.page,page.name)
+        check();require(fresh==draft,'semantic maintenance draft changed')
+        await self._request(draft.page,page.name,draft.content)
+        check()
+        model=await self.sources.engine.get_mental_model(self.sources.bank,draft.page,detail='full',request_context=self.sources.request)
+        check();cap=model.get('max_tokens') if model else None
+        require(type(cap) is int and 0<cap<=maximum_tokens,'semantic page output cap exceeds reservation')
+        with capture_engine_usage(capture):
+            written=await engine.refresh_mental_model(self.sources.bank,draft.page,mode='full',request_context=request_context)
+            check()
+            snapshot=self.sources.snapshot(written,revision=draft.revision)
+            receipt=await self.sources.publication_receipt(snapshot,page.specs,recheck=check)
+            check()
+            return receipt
+
+    async def finalize_maintenance(self,draft,written,readback,*,ticket,is_authorized):
+        self.check()
+        require(_permitted(is_authorized),'semantic maintenance unauthorized')
+        require(written==readback,'semantic maintenance publication mismatch')
+        with self.ledger.connect() as db:
+            require(db.execute('SELECT 1 FROM usage u JOIN semantic_page_maintenance m ON u.day=m.day AND u.job=m.ticket WHERE m.page=? AND m.ticket=? AND u.settled=1',(draft.page,ticket)).fetchone(),
+                'semantic maintenance usage unsettled')
+        state=_state(self.ledger)
+        observed=await self._current(draft.page,ticket=ticket)
+        self.check()
+        require(observed['status']=='verified' and
+            observed['snapshot_digest']==fingerprint(asdict(written)) and
+            observed['candidate_digest']==fingerprint([written.name,written.content]),'semantic maintenance final proof unavailable')
+        require(_permitted(is_authorized) and _state(self.ledger)==state,'semantic maintenance changed before commit')
+        self._maintenance_gate(draft.page,ticket)
+        with self.ledger.connect(write=True) as db:
+            require(db.execute('SELECT 1 FROM worker WHERE slot=1 AND ticket=? AND expires>?',
+                (ticket,self.ledger.clock())).fetchone(),'semantic maintenance ticket expired')
+            latest=db.execute('SELECT max(rev) FROM jobs WHERE page=?',(draft.page,)).fetchone()[0]
+            require(self.ledger._revision(db)==draft.revision and latest is not None and latest<=draft.revision and
+                db.execute("SELECT 1 FROM jobs WHERE page=? AND rev=? AND state='pending'",(draft.page,latest)).fetchone(),
+                'semantic maintenance job superseded')
+            require(db.execute("SELECT 1 FROM semantic_page_maintenance WHERE page=? AND ticket=? AND status='pending'",
+                (draft.page,ticket)).fetchone(),'semantic maintenance receipt changed')
+            require(self.pages.draft(draft.page,draft.name)==draft and _permitted(is_authorized) and
+                _state(self.ledger)==state,'semantic maintenance evidence changed')
+            self.check();self._maintenance_gate(draft.page,ticket)
+            require(db.execute('SELECT 1 FROM worker WHERE slot=1 AND ticket=? AND expires>?',
+                (ticket,self.ledger.clock())).fetchone() and
+                db.execute('SELECT 1 FROM usage u JOIN semantic_page_maintenance m ON u.day=m.day AND u.job=m.ticket WHERE m.page=? AND m.ticket=? AND u.settled=1',(draft.page,ticket)).fetchone() and
+                db.execute("SELECT 1 FROM semantic_page_maintenance WHERE page=? AND ticket=? AND status='pending'",
+                (draft.page,ticket)).fetchone(),'semantic maintenance final ticket changed')
+            db.execute("UPDATE semantic_page_maintenance SET status='verified',binding=?,state=? WHERE page=? AND ticket=?",
+                (observed['semantic_binding'],state,draft.page,ticket))
+            db.execute("UPDATE jobs SET state='semantic_verified',reason='' WHERE page=? AND rev=?",(draft.page,latest))
+        return 'semantic_verified'
 
     def close(self):
         self.closed=True

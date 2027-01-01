@@ -27,7 +27,8 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
                 patch.object(reports, 'dsh_steps', return_value=placeholder), \
                 patch.object(reports, 'dsh_owner_intake', return_value=placeholder), \
                 patch.object(reports, 'task_execution_sdk', return_value=placeholder) as task_sdk, \
-                patch.object(reports, 'task_selection_sdk', return_value=placeholder) as selection_sdk:
+                patch.object(reports, 'task_selection_sdk', return_value=placeholder) as selection_sdk, \
+                patch.object(reports, 'owner_task_card_sdk', return_value=placeholder) as card_sdk:
             results = reports.run_suites(package, binaries, dsh_sdk_root=sdk_root if sdk else None,
                                          skip_m099=skip_m099)
             if sdk:
@@ -37,9 +38,15 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
                 self.assertEqual(selection_sdk.call_args.args[:1], (sdk_root,))
                 self.assertEqual(selection_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
                 self.assertEqual(results['task_selection_sdk'], placeholder)
+                card_sdk.assert_called_once()
+                self.assertEqual(card_sdk.call_args.args[:1], (sdk_root,))
+                self.assertEqual(card_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
+                self.assertEqual(results['owner_task_card_sdk'], placeholder)
             else:
                 task_sdk.assert_not_called()
                 selection_sdk.assert_not_called()
+                card_sdk.assert_not_called()
+                self.assertNotIn('owner_task_card_sdk', results)
                 self.assertNotIn('task_selection_sdk', results)
         return calls, results, package, binaries, sdk_root
 
@@ -129,6 +136,24 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertTrue(all('test_dsh_storage.' in item.id() and 'M020' in item.id() for item in tests))
         self.assertFalse(any(reports.erasure_only(item.id()) for item in tests))
 
+    def test_semantic_maintenance_receives_fixed_dependency_paths_and_remains_optional(self):
+        calls, results, package, binaries, sdk_root = self.run_registered()
+        self.assertEqual(calls['pg_semantic_maintenance']['command'][5:], [
+            'tests_guard.pg_semantic_maintenance', '--pg-bin', str(binaries.resolve()),
+            '--package', str(package.resolve()), '--dsh-sdk-root', str(sdk_root.resolve())])
+        self.assertEqual(calls['pg_semantic_maintenance']['env']['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
+        self.assertIn('pg_semantic_maintenance', results)
+        self.assertNotIn('pg_semantic_maintenance', reports.ERASURE_SUITES)
+        plain, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_semantic_maintenance', plain)
+        self.assertNotIn('pg_semantic_maintenance', results)
+
+    def test_task_card_action_nodes_remain_registered_without_optional_sdk(self):
+        for use_sdk in (False, True):
+            with self.subTest(sdk=use_sdk):
+                calls, _, *_ = self.run_registered(sdk=use_sdk)
+                self.assertEqual(calls['node']['command'].count('tests_guard/test_task_card_actions.mjs'), 1)
+
     def test_M017_M020_native_cli_group_receives_reviewed_executable_identity(self):
         from tests_guard.codex_wire import CLIIdentity
         home = Path(self.enterContext(TemporaryDirectory(prefix='native-registration-')))
@@ -163,11 +188,24 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
             self.assertEqual(command[command.index('--expected-cli-sha256')+1],expected.sha256)
             self.assertEqual(command[command.index('--repository')+1],str(reports.ROOT))
             self.assertFalse(Path(command[command.index('--output-root')+1]).exists())
+        for options,group,module,count in (
+                (dict(abrupt=True),'pg_codex_app_abrupt','pg_codex_app_restart',2),
+                (dict(interrupted=True),'pg_codex_interrupted','pg_codex_interrupted',1)):
+            with self.subTest(group=group),patch.object(reports,'suite',return_value={'count':count}) as exercise:
+                result=reports.codex_original('explicit-cli',package,binaries,{},expected,**options)
+            name,command,_=exercise.call_args.args
+            self.assertEqual(name,group);self.assertEqual(result,{'count':count})
+            self.assertIn('tests_guard.'+module,command)
+            self.assertEqual('--abrupt-prepare' in command,options.get('abrupt',False))
+            self.assertEqual(command[command.index('--expected-cli-sha256')+1],expected.sha256)
+            self.assertFalse(Path(command[command.index('--output-root')+1]).exists())
 
     def test_M017_M020_native_cli_group_is_optional_and_both_node_checks_are_registered(self):
         calls, results, *_ = self.run_registered(sdk=False)
         self.assertNotIn('pg_codex_original', results)
         self.assertNotIn('pg_codex_app_restart', results)
+        self.assertNotIn('pg_codex_app_abrupt', results)
+        self.assertNotIn('pg_codex_interrupted', results)
         self.assertNotIn('codex_native_cancel', results)
         self.assertIn('pg_service_integration', calls)
         self.assertIn('pg_async_maintenance', calls)

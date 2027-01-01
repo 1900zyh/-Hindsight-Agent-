@@ -75,8 +75,12 @@ def fold_codex_original(rows, *, session_id, cwd, turn_id, prompt_digest, owner_
 
     rows must contain the whole ordinal-zero log snapshot. The caller's parser
     must reject duplicate JSON members before calling this function. Later
-    unfinished turns do not invalidate an earlier completed target, while any
+    unfinished turns do not invalidate an earlier terminal target, while any
     contradictory lifecycle or attribution anywhere in the snapshot does.
+    An interrupted assistant turn may contain a fully consumed user original.
+    Only a matching native harness notice followed by interrupted termination
+    qualifies that branch. complete_ordinal is the lifecycle terminal ordinal,
+    never a claim that tools or the assistant task succeeded.
     Path equality is exact. Filesystem canonicalization belongs to the trusted
     opener, which must bind the actual log handle before decoding it.
     """
@@ -137,7 +141,7 @@ def fold_codex_original(rows, *, session_id, cwd, turn_id, prompt_digest, owner_
                          'initiating_agent_path' in attribution and attribution['initiating_agent_path'] is None,
                          'task_not_primary_exec')
                 _identity(attribution, session_id)
-                turns[current] = dict(start=ordinal, context=None, retained=None, user=None, complete=None)
+                turns[current] = dict(start=ordinal, context=None, retained=None, user=None, complete=None, abort_notice=None, terminal_kind=None)
                 active = current
                 continue
             if kind == 'event_msg' and event == 'task_complete':
@@ -147,7 +151,22 @@ def fold_codex_original(rows, *, session_id, cwd, turn_id, prompt_digest, owner_
                 turn = turns[current]
                 _require(turn['complete'] is None and turn['context'] is not None and
                          turn['user'] is not None and turn['retained'] is not None, 'incomplete_completed_turn')
+                _require(turn['abort_notice'] is None, 'completion_after_abort_notice')
                 turn['complete'] = ordinal
+                turn['terminal_kind'] = 'task_complete'
+                active = None
+                continue
+            if kind == 'event_msg' and event == 'turn_aborted':
+                current = payload.get('turn_id')
+                _require(active == current and current in turns and payload.get('root_turn_id') == current,
+                         'abort_without_active_primary_turn')
+                turn = turns[current]
+                _require(payload.get('reason') == 'interrupted' and turn['complete'] is None and
+                         turn['context'] is not None and turn['retained'] is not None and
+                         turn['user'] is not None and turn['abort_notice'] is not None, 'incomplete_interrupted_turn')
+                _require(turn['user']['ordinal'] < turn['abort_notice']['ordinal'] < ordinal, 'interrupted_event_order')
+                turn['complete'] = ordinal
+                turn['terminal_kind'] = 'turn_aborted'
                 active = None
                 continue
             if kind == 'event_msg':
@@ -192,6 +211,21 @@ def fold_codex_original(rows, *, session_id, cwd, turn_id, prompt_digest, owner_
                          turn['context'] is None and turn['retained'] is None and turn['user'] is None,
                          'unsupported_startup_user_source')
                 continue
+            if kinds == ['generic.turn_aborted']:
+                _require(sources == [{'provenance': {'type': 'harness', 'hook': False}}] and
+                         turn['context'] is not None and turn['retained'] is not None and
+                         turn['user'] is not None and turn['abort_notice'] is None and turn['complete'] is None,
+                         'unsupported_abort_notice_source_or_order')
+                envelope = row.get('metadata')
+                _require(type(envelope) is dict and envelope.get('client_authored') is False and
+                         'retained_source' not in envelope, 'invalid_abort_notice_metadata')
+                identifier = payload.get('id')
+                _require(type(identifier) is str and identifier.startswith('msg_') and _uuid(identifier[4:]) and
+                         identifier not in retained_ids, 'invalid_abort_notice_id')
+                _single_text(payload.get('content'), 'input_text', 'unsupported_abort_notice_content')
+                retained_ids.add(identifier)
+                turn['abort_notice'] = dict(message_id=identifier, ordinal=ordinal)
+                continue
             _require(kinds == ['user.text'] and sources == [{'provenance': {'type': 'user'}}],
                      'unsupported_user_source')
             _require(turn['context'] is not None and turn['retained'] is None and turn['user'] is None,
@@ -222,10 +256,14 @@ def fold_codex_original(rows, *, session_id, cwd, turn_id, prompt_digest, owner_
         _require(actual_digest == prompt_digest, 'prompt_digest_mismatch')
         _require(target['start'] < target['context'] < retained['ordinal'] < user['ordinal'] < target['complete'],
                  'target_event_order')
-        return dict(state='consumed', session_id=session_id, turn_id=turn_id, cwd=cwd,
+        result = dict(state='consumed', session_id=session_id, turn_id=turn_id, cwd=cwd,
                     message_id=user['message_id'], retained_message_id=retained['message_id'],
                     source_version=retained['revision'], text=user['text'], prompt_digest=actual_digest,
                     ordinal=user['ordinal'], start_ordinal=target['start'], context_ordinal=target['context'],
                     retained_ordinal=retained['ordinal'], complete_ordinal=target['complete'], event_count=len(log))
+        if target['terminal_kind'] == 'turn_aborted':
+            result.update(terminal_kind='turn_aborted', terminal_reason='interrupted',
+                          abort_notice_ordinal=target['abort_notice']['ordinal'])
+        return result
     except _Review as error:
         return dict(state='review', reason=str(error))

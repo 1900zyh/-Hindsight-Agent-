@@ -32,6 +32,7 @@ _ADMISSION = {'client', 'project', 'bank', 'scope_identity', 'submission_id', 's
 _OBSERVATION = {'state', 'session_id', 'turn_id', 'cwd', 'message_id', 'retained_message_id',
                 'source_version', 'text', 'prompt_digest', 'ordinal', 'start_ordinal',
                 'context_ordinal', 'retained_ordinal', 'complete_ordinal', 'event_count'}
+_ABORT_OBSERVATION = _OBSERVATION | {'terminal_kind', 'terminal_reason', 'abort_notice_ordinal'}
 
 
 def _uuid(value):
@@ -221,7 +222,7 @@ class CodexHostStorage:
     def _confirmed(self, payload, admission, check):
         observation = payload['observation']
         ref, prepared, previous = self._row(admission)
-        if (not isinstance(observation, dict) or set(observation) != _OBSERVATION or
+        if (not isinstance(observation, dict) or set(observation) not in (_OBSERVATION, _ABORT_OBSERVATION) or
                 observation['state'] != 'consumed' or observation['session_id'] != admission['session_id'] or
                 observation['turn_id'] != admission['native_turn_id'] or observation['cwd'] != self.cwd or
                 observation['prompt_digest'] != admission['prompt_digest'] or not _uuid(observation['message_id']) or
@@ -235,6 +236,11 @@ class CodexHostStorage:
             'ordinal', 'complete_ordinal', 'event_count')]
         if any(type(value) is not int or value < 0 for value in order) or any(a >= b for a, b in zip(order, order[1:])):
             raise PermissionError('native event order unavailable')
+        if set(observation) == _ABORT_OBSERVATION:
+            notice = observation['abort_notice_ordinal']
+            if (observation['terminal_kind'] != 'turn_aborted' or observation['terminal_reason'] != 'interrupted' or
+                    type(notice) is not int or not observation['ordinal'] < notice < observation['complete_ordinal']):
+                raise PermissionError('native interruption binding unavailable')
         turn = self.outbox.lookup('codex', self.scope.project, _turn_id(admission), recheck=check)
         fields = dict(prepared['source'])
         for name in ('sources', 'sensitive'):

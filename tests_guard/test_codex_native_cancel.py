@@ -19,15 +19,15 @@ def rows():
 def receipt():
     return dict(status='passed', actualCLI=True, actualOfficialNodeHooks=True, actualPrivateIPC=True,
         actualLocalStores=True, nativeInterrupted=True, preparedBeforeInterrupt=True, beforeReadBlocked=True,
-        signalAcknowledged=True, hostCancelCalled=False, hostCancelCalls=0, qualificationCalls=0, engineCalls=0,
-        realModelCalls=0, cliExitCode=1, operations=['prepare', 'readTranscript', 'foldTranscript'],
-        folds=[dict(state='review', reason='unsupported_user_source')],
+        signalAcknowledged=True, hostCancelCalled=False, hostCancelCalls=0, qualificationCalls=1, engineCalls=0,
+        realModelCalls=0, cliExitCode=1, operations=['prepare', 'readTranscript', 'foldTranscript', 'qualify'],
+        storageResults=[dict(operation='prepare',status='prepared',qualified=False),dict(operation='qualify',status='blocked',qualified=False)],folds=[dict(state='consumed',terminal_kind='turn_aborted',terminal_reason='interrupted')],currentStoragePermissionRevoked=True,qualifiedOriginals=0,
         host=dict(recoverRejected=True, readBlocked=True), ledger=dict(value='6', revision=1),
         nativeUserOrdinal=1, nativeNoticeOrdinal=2, nativeAbortOrdinal=3,native_interruption=interruption_binding(rows(),prompt=PROMPT)['native_interruption'])
 
 
 class NativeCancelReceiptTests(unittest.TestCase):
-    def test_synthetic_protocol_preserves_review_without_creating_completed_consumption(self):
+    def test_synthetic_protocol_preserves_read_barrier_without_fresh_recovery_permission(self):
         original=rows();before=deepcopy(original)
         self.assertEqual({k:v for k,v in interruption_binding(original,prompt=PROMPT).items() if k!='native_interruption'},dict(
             turn_id='synthetic-turn',user_ordinal=1,notice_ordinal=2,abort_ordinal=3))
@@ -39,8 +39,8 @@ class NativeCancelReceiptTests(unittest.TestCase):
                        dict(cliExitCode=3221225786),dict(cliExitCode=True),dict(signalAcknowledged=False),dict(nativeInterrupted=False)]:
             with self.subTest(change=change),self.assertRaises(ValueError):validate_receipt({**receipt(),**change})
 
-    def test_consumed_fold_handoff_or_unblocked_read_cannot_be_claimed(self):
-        for change in [dict(folds=[dict(state='consumed')]),dict(beforeReadBlocked=False),dict(qualificationCalls=1),
+    def test_unsupported_terminal_handoff_or_unblocked_read_cannot_be_claimed(self):
+        for change in [dict(currentStoragePermissionRevoked=False),dict(folds=[dict(state='consumed')]),dict(beforeReadBlocked=False),dict(qualifiedOriginals=1),
                        dict(engineCalls=1),dict(realModelCalls=1),dict(operations=['prepare','qualify','observe']),
                        dict(host=dict(recoverRejected=True,readBlocked=False)),dict(ledger=dict(value='7',revision=2))]:
             with self.subTest(change=change),self.assertRaises(ValueError):validate_receipt({**receipt(),**change})

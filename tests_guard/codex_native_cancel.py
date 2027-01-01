@@ -3,7 +3,7 @@
 The CLI consumes a synthetic correction while its loopback request waits.
 Actual Node hooks persist preparation. Ctrl+C targets only the new hidden
 console. Recovery must keep the abort notice in review and block beforeRead.
-This establishes no automatic recovery, model accuracy or engine integration.
+This revokes actual storage permission before recovery even when original consumption is confirmed. No model accuracy claim.
 """
 from pathlib import Path
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
@@ -31,9 +31,11 @@ def validate_receipt(value):
  for flag in ['actualCLI','actualOfficialNodeHooks','actualPrivateIPC','actualLocalStores','nativeInterrupted','preparedBeforeInterrupt','beforeReadBlocked','signalAcknowledged']:
   if value.get(flag)is not True:raise ValueError('incomplete native chain')
  if(value.get('status')!='passed'or value.get('hostCancelCalled')is not False or type(value.get('cliExitCode'))is not int or value.get('cliExitCode')!=1 or
-    any(type(value.get(key))is not int or value[key]!=0 for key in ['hostCancelCalls','qualificationCalls','engineCalls','realModelCalls'])or
-    value.get('operations')!=['prepare','readTranscript','foldTranscript']or
-    value.get('folds')!=[dict(state='review',reason='unsupported_user_source')]or
+    any(type(value.get(key))is not int or value[key]!=0 for key in ['hostCancelCalls','qualifiedOriginals','engineCalls','realModelCalls'])or
+    value.get('operations')!=['prepare','readTranscript','foldTranscript','qualify']or not(type(value.get('qualificationCalls'))is int and value['qualificationCalls']==1)or
+    type(value.get('folds'))is not list or len(value['folds'])!=1 or
+    value['folds'][0].get('state')!='consumed' or value['folds'][0].get('terminal_kind')!='turn_aborted' or value['folds'][0].get('terminal_reason')!='interrupted' or
+    value.get('currentStoragePermissionRevoked')is not True or value.get('storageResults')!=[dict(operation='prepare',status='prepared',qualified=False),dict(operation='qualify',status='blocked',qualified=False)]or
     value.get('host',{}).get('recoverRejected')is not True or value.get('host',{}).get('readBlocked')is not True or
     value.get('ledger',{}).get('value')!='6'or value.get('ledger',{}).get('revision')!=1):raise ValueError('unsafe native receipt')
  orders=[value.get(k)for k in ['nativeUserOrdinal','nativeNoticeOrdinal','nativeAbortOrdinal']]
@@ -53,7 +55,7 @@ class Handler(BaseHTTPRequestHandler):
   requests.append(dict(headers=list(self.headers.raw_items()),body=json.loads(self.rfile.read(size))));entered.set();release.wait(20)
   try:self.send_error(499)
   except OSError:pass
-async def run_native_cancel(*,repository,cli,package,output_root,expected_cli_version,expected_cli_sha256):
+async def run_native_cancel(*,repository,cli,package,output_root,expected_cli_version,expected_cli_sha256,project_id='synthetic-native-cancel',preparation_only=False):
  if os.name!='nt':raise RuntimeError('explicit Windows console probe required')
  REPO,CLI,package,output_root=(Path(p).resolve(strict=True)for p in [repository,cli,package,output_root])
  sys.path.insert(0,str(REPO))
@@ -73,22 +75,22 @@ async def run_native_cancel(*,repository,cli,package,output_root,expected_cli_ve
   if not server_closed:
    server_closed=True;release.set();server.shutdown();thread.join();server.server_close()
  try:
-  node=Path(shutil.which('node')).resolve();env=wire.isolated_env(root,node)
+  node=Path(shutil.which('node')).resolve();env=wire.isolated_env(root,node);env.setdefault('PATHEXT','.COM;.EXE;.BAT;.CMD')
   wire.configure(root,work,env,node,package,server.server_port)
   (work/'offline.mjs').write_text('import {Socket}from"node:net";const connect=Socket.prototype.connect;globalThis.fetch=()=>process.exit(89);Socket.prototype.connect=function(...args){const value=Array.isArray(args[0])?args[0][0]:args[0],path=typeof value==="string"?value:value?.path;if(path!==process.env.MEMORY_GUARD_CODEX_PIPE)process.exit(89);return Reflect.apply(connect,this,args)}',encoding='utf8')
-  scope=Scope('codex','synthetic-native-cancel');ledger=Ledger(root/'guard',scope,create=True)
+  scope=Scope('codex',project_id);ledger=Ledger(root/'guard',scope,create=True)
   ledger.record(Claim('driver','version'),event_id='seed',source='initial',kind='world',value='6')
   sources=SimpleNamespace(scope=scope,bank=scope.project,engine=None,request=None)
   stamp=hashlib.sha256(str(work).encode()).hexdigest();active=True;reviewed=[]
   storage=CodexHostStorage(ledger,sources,bank_id=scope.project,scope_identity=stamp,cwd=work,is_authorized=lambda admission:active,
    review_correction=lambda *args:reviewed.append(1))
   config=dict(repository=str(REPO),package=str(package),work=str(work),home=str(root),prompt=PROMPT,
-   binding=dict(client='codex',project=scope.project,bank=scope.project,cwd=str(work),scopeStamp=stamp))
+   preparationOnly=preparation_only,binding=dict(client='codex',project=scope.project,bank=scope.project,cwd=str(work),scopeStamp=stamp))
   path=root/'config.json';path.write_text(json.dumps(config),encoding='utf8')
   identity=wire.verify_cli(CLI,work,env,EXPECTED)
   host=await asyncio.create_subprocess_exec(node,ROOT/'codex_native_cancel_host.mjs',path,cwd=work,env=env,
    stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,limit=8388608,creationflags=subprocess.CREATE_NO_WINDOW)
-  trace=[];folds=[];ready=asyncio.get_running_loop().create_future();done=asyncio.get_running_loop().create_future();reader=None;cli=None
+  trace=[];folds=[];storage_results=[];ready=asyncio.get_running_loop().create_future();done=asyncio.get_running_loop().create_future();reader=None;cli=None
   async def service():
    nonlocal reader
    while raw:=await host.stdout.readline():
@@ -105,8 +107,9 @@ async def run_native_cancel(*,repository,cli,package,output_root,expected_cli_ve
      elif op=='foldTranscript':result=fold_codex_original(payload['rows'],**payload['expected']);folds.append(result)
      else:
       result=await storage.dispatch(op,payload,recheck=lambda:active)
+      storage_results.append(dict(operation=op,status=result.get('status'),qualified=result.get('qualified')is True))
       assert storage.check_delivery(op,payload,result,recheck=lambda:active)
-      assert op=='prepare'and result['status']=='prepared'
+      assert (op=='prepare'and result['status']=='prepared')or(op=='qualify'and result['status']=='blocked')
      response=dict(id=value['id'],result=result)
     except Exception as error:response=dict(id=value['id'],failed=True);(root/'parent-error.txt').write_text(repr(error))
     host.stdin.write((json.dumps(response,ensure_ascii=False)+chr(10)).encode());await host.stdin.drain()
@@ -143,19 +146,20 @@ async def run_native_cancel(*,repository,cli,package,output_root,expected_cli_ve
   assert native[0]['payload']['turn_id']==aborted[0]['payload']['turn_id']
   assert native[0]['ordinal']<aborted[0]['ordinal']
   orders=interruption_binding(after,prompt=PROMPT)
+  if not preparation_only:active=False
   host.stdin.write(b'{"type":"finish"}\n');await host.stdin.drain();receipt=await asyncio.wait_for(done,10)
   await asyncio.wait_for(host.wait(),10);await task
   host_error=(await host.stderr.read()).decode('utf8',errors='replace');assert host.returncode==0,host_error
-  assert trace==['prepare','readTranscript','foldTranscript']and not reviewed
-  assert len(folds)==1 and folds[0]['state']=='review' and folds[0]['reason']=='unsupported_user_source'
+  assert trace==(['prepare'] if preparation_only else ['prepare','readTranscript','foldTranscript','qualify'])and not reviewed
+  assert folds==[] if preparation_only else len(folds)==1 and folds[0]['state']=='consumed' and folds[0]['terminal_kind']=='turn_aborted'
   result=dict(status='passed',actualCLI=True,actualOfficialNodeHooks=True,actualPrivateIPC=True,actualLocalStores=True,
    nativeInterrupted=True,native_interruption=orders['native_interruption'],nativeUserOrdinal=orders['user_ordinal'],nativeNoticeOrdinal=orders['notice_ordinal'],nativeAbortOrdinal=orders['abort_ordinal'],preparedBeforeInterrupt=True,
    hostCancelCalled=False,hostCancelCalls=receipt['hostCancelCalls'],operations=trace,cliExitCode=cli.returncode,signalAcknowledged=True,
-   beforeReadBlocked=receipt['readBlocked'],qualificationCalls=0,engineCalls=0,realModelCalls=0,
-   ledger=ledger.resolve(Claim('driver','version')),folds=folds,host=receipt,cli=wire.identity_receipt(identity,EXPECTED),
+   beforeReadBlocked=receipt['readBlocked'],qualificationCalls=trace.count('qualify'),qualifiedOriginals=0,engineCalls=0,realModelCalls=0,
+   ledger=ledger.resolve(Claim('driver','version')),folds=folds,storageResults=storage_results,host=receipt,cli=wire.identity_receipt(identity,EXPECTED),
    automaticRecoveryEstablished=False,formalDeployment=False,
-   limitation='Native abort remains review. Existing ledger value6 is not delivered. No engine or model used.')
-  validate_receipt(result)
+   limitation=('Preparation-only capture awaits separately authorized new host.' if preparation_only else 'Actual storage permission revoked before recovery. Existing value6 is not delivered. No engine or model used.'),currentStoragePermissionRevoked=not preparation_only,preparationOnly=preparation_only,binding=config['binding'])
+  if not preparation_only:validate_receipt(result)
   (root/'receipt.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
   return result
  finally:
