@@ -35,7 +35,7 @@ const intake = bindDshOwnerIntake({
 try {
   // Place this command branch in the existing host, without replacing its
   // queue or request-id policy. Message creation belongs to that host.
-  function acceptOwnerInput(request, source) {
+  async function acceptOwnerInput(request, source) {
     const message = createUserMessage({ content: request.content, source })
     let tracked = false
     const approval = host.reviewOriginal(request, message)
@@ -45,7 +45,8 @@ try {
         tracked = true
       } catch { host.reportMemoryFailure('admission_rejected') }
     } else {
-      host.applyExcludedOriginal(request, message, approval)
+      await host.applyExcludedOriginal(request, message, approval)
+      intake.skip(request, message)
     }
     try { agent.followup(message) }
     catch (error) {
@@ -65,7 +66,9 @@ try {
 }
 ~~~
 
-原件登记失败只报告记忆处理失败，普通提问沿用宿主原有规则。禁记输入跳过此登记器，同时由宿主执行既有的禁记限制和派生追踪，不能只跳过登记而遗漏撤回约束。SDK 的事件观察器不会等待异步存储，`whenIdle()` 也不代表原件已保存；开始后续学习前必须 `await intake.flush()`。保存异常、回执不符、原件事件未到或取消的排队任务会使 `flush()` 拒绝，不得向用户报保存成功。
+原件登记失败只报告记忆处理失败，普通提问沿用宿主原有规则。禁记输入先由宿主完成既有的禁记限制和派生追踪，再调用 `skip(request, message)` 登记即将出现的用户事件。此方法核对当前 owner、会话、请求及完整消息的一致性，只保留身份摘要，不持有正文、候选或存储回调。对应事件被过滤，后续获准输入仍可正常登记。它不会写入禁记限制，不能用它替代 `PrivacyStore.guard` 或宿主撤回流程。
+
+只省略 `admit` 会让实际事件缺少独立登记，`flush()` 将拒绝本次处理。`skip` 还占用本绑定的消息和请求编号，不能将同一输入再次登记为可学习原件。它不授予存储权限，因此不会调用 `isAuthorized` 或 `storeOriginal`；owner 与目录核对仍必须通过。SDK 的事件观察器不会等待异步存储，`whenIdle()` 也不代表原件已保存；开始后续学习前必须 `await intake.flush()`。保存异常、回执不符、原件事件未到或取消的排队任务会使 `flush()` 拒绝，不得向用户报保存成功。
 
 `cancel(messageId)` 支持尚未收到事件、排队和正在保存的登记，对在途回调发送独立取消信号。已确认保存的原件须走宿主撤回流程。`dispose()` 移除监听并立即删除排队正文，向在途回调发送取消。宿主 Promise 尚未结束时 `pending` 仍大于零，模块不会为了表示取消而假报回调已经停止。回调不结束可能使 `flush()` 持续等待，宿主应使用自身的限时和退出管理。
 
@@ -80,6 +83,10 @@ node tests_guard/dsh_owner_intake_sdk.mjs $repo $sdk $package $python $output
 ~~~
 
 此检查使用真实 `SessionController.prompt`、内存 session 事件、`PreferenceBatch`、`PrivacyStore` 和官方 staged DSH 入口，固定脚本响应及偏好判断。三次 owner 输入保存各一次，重复事件不重复保存，goal 与插件召回不登记；自动偏好在学习后出现、原件撤回后消失，手动偏好始终保留。测试只用临时 JSON 索引和 SQLite，完成后清理。它没有验证正式网络授权网关、生产 SessionCommands 的完整队列、持久恢复、正式安装或真实模型答案。
+
+指定 SDK 的报告还执行 `pg_dsh_owner_retain`，把真实 SDK 用户事件交给父进程固定的 `GuardedRetain` 与临时 Hindsight 1.4.1 引擎。父子通道仅有测试宿主持有的标准输入输出，库、客户端和引擎请求上下文由父宿主固定。两份获准原件经实际引擎提交后用独立只读 SQL 核对，重复原件返回 `duplicate`，版本冲突返回 `conflict`，不会覆盖原文。禁记轮先持久登记限制再 `skip`，禁记原件、同轮重放及派生原件都不触发提取，后继普通轮仍能保存。此测试不执行删除，也不把保存原件或脚本提取结果直接登记为已核验项目事实。
+
+该组合使用新建临时 PostgreSQL 集群和元数据级追踪，语言与向量响应固定为脚本。`GuardedRetain` 的 `retained` 或精确 `duplicate` 才能映射为登记器的保存成功回执，`conflict`、`review`、`blocked` 和 `excluded` 均不能伪报成功。完整生产队列、崩溃恢复、正式接线及真实模型能力仍需分别核验。
 
 ## 在隔离宿主中回查原件
 

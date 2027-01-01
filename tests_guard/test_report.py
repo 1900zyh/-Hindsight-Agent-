@@ -4,6 +4,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -73,12 +74,17 @@ class DshSteps(unittest.TestCase):
             plain = run_suites(root, root, skip_m099=True)
             run.assert_not_called()
             self.assertNotIn('dsh_steps', plain)
+            self.assertNotIn('pg_dsh_owner_retain', plain)
             intake.assert_not_called()
             self.assertIn('tests_guard/test_dsh_steps.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_intake.mjs', plain['node'])
+            self.assertIn('tests_guard/test_dsh_owner_skip.mjs', plain['node'])
             with_sdk = run_suites(root, root, skip_m099=True, dsh_sdk_root=root)
             intake.assert_called_once()
             self.assertEqual(intake.call_args.args[:2], (root, root))
+            self.assertEqual(with_sdk['pg_dsh_owner_retain'], [
+                sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_dsh_owner_retain',
+                '--pg-bin', str(root), '--package', str(root), '--dsh-sdk-root', str(root)])
         self.assertEqual(with_sdk['node'], plain['node'])
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], ['node', 'tests_guard/dsh_steps.mjs', str(root)])

@@ -60,7 +60,7 @@ export function bindDshOwnerIntake({
   try { matched = scopeMatches() } catch {}
   if (!matched) throw new Error('Unverified scope')
   const entries = new Map(), requests = new Set(), pending = new Set(), failures = []
-  const counts = { admitted: 0, stored: 0, duplicate: 0, filtered: 0, rejected: 0, cancelled: 0 }
+  const counts = { admitted: 0, skipped: 0, stored: 0, duplicate: 0, filtered: 0, rejected: 0, cancelled: 0 }
   let disposed = false, offEvent, offDispose, writeTail = Promise.resolve()
   const fail = code => {
     counts.rejected++
@@ -79,16 +79,32 @@ export function bindDshOwnerIntake({
     if (allowed && typeof allowed.then === 'function') Promise.resolve(allowed).catch(() => {})
     if (allowed !== true) throw new Error('Host authorization changed')
   }
+  function checkedInput(request, message) {
+    activeScope()
+    if (ownerContext.invocation?.peer?.principal?.kind !== 'owner' || request?.sessionId !== sessionId) throw new Error()
+    const requestId = required(request.requestId), messageId = required(message?.id)
+    const text = originalText(request.content)
+    if (message.role !== 'user' || message.source?.kind !== 'user' || message.source.principal !== undefined ||
+        message.source.rpcId !== requestId || !isDeepStrictEqual(message.content, request.content) ||
+        entries.has(messageId) || requests.has(requestId)) throw new Error()
+    return { requestId, messageId, text }
+  }
+  // Call only after the host has applied its no-record or revocation controls.
+  // This records an expected event's identity, never a source or permission.
+  function skip(request, message) {
+    try {
+      const { requestId, messageId } = checkedInput(request, message)
+      entries.set(messageId, { state: 'skipped', requestId, digest: digest(message) })
+      requests.add(requestId)
+      counts.skipped++
+      return JSON.stringify([sessionId, messageId])
+    } catch { throw fail('Skip registration rejected') }
+  }
   function admit(request, message, options) {
     try {
       const { policy, provenance, topic } = options
-      activeScope()
-      if (ownerContext.invocation?.peer?.principal?.kind !== 'owner' || request?.sessionId !== sessionId) throw new Error()
-      const requestId = required(request.requestId), messageId = required(message?.id)
-      const text = originalText(request.content)
-      if (message.role !== 'user' || message.source?.kind !== 'user' || message.source.principal !== undefined ||
-          message.source.rpcId !== requestId || !isDeepStrictEqual(message.content, request.content) ||
-          entries.has(messageId) || requests.has(requestId) || !policy || !provenance) throw new Error()
+      const { requestId, messageId, text } = checkedInput(request, message)
+      if (!policy || !provenance) throw new Error()
       for (const flag of ['record', 'withdrawn', 'subagent', 'temporary', 'project_only', 'quoted', 'chunked']) {
         if (typeof policy[flag] !== 'boolean') throw new TypeError()
       }
@@ -129,6 +145,7 @@ export function bindDshOwnerIntake({
       entry = entries.get(required(message.id))
       if (!entry || message.source.rpcId !== entry.requestId || digest(message) !== entry.digest ||
           entry.state === 'cancelled') throw new Error()
+      if (entry.state === 'skipped') { counts.filtered++; return }
       authorized(entry.admission)
       if (entry.state !== 'admitted') { counts.duplicate++; return }
       entry.state = 'queued'
@@ -197,7 +214,7 @@ export function bindDshOwnerIntake({
     disposed = true
     // A queued Promise can wait forever behind a host callback. Remove its
     // body now, without waiting for that callback to release the queue.
-    for (const entry of entries.values()) { delete entry.payload; entry.abort.abort() }
+    for (const entry of entries.values()) { delete entry.payload; entry.abort?.abort() }
     entries.clear()
     requests.clear()
     for (const detach of [offEvent, offDispose]) {
@@ -209,5 +226,5 @@ export function bindDshOwnerIntake({
     offDispose = ctx.on('agent/disposed', disposedAgent => { if (disposedAgent === agent) dispose() })
     if (typeof offEvent !== 'function' || typeof offDispose !== 'function') throw new Error('Expected removable SDK subscriptions')
   } catch (error) { dispose(); throw error }
-  return Object.freeze({ admit, cancel, flush, status, dispose })
+  return Object.freeze({ admit, skip, cancel, flush, status, dispose })
 }

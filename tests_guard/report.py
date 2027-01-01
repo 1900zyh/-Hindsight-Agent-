@@ -233,7 +233,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
     with ThreadPoolExecutor(max_workers=3) as pool:
         node = ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs',
                 'tests_guard/test_dsh_steps.mjs', 'tests_guard/test_codex_reference.mjs',
-                'tests_guard/test_dsh_owner_intake.mjs']
+                'tests_guard/test_dsh_owner_intake.mjs', 'tests_guard/test_dsh_owner_skip.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
         if skip_m099:
@@ -262,6 +262,9 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
     if dsh_sdk_root:
         results['dsh_steps'] = dsh_steps(dsh_sdk_root, env)
         results['dsh_owner_intake'] = dsh_owner_intake(dsh_sdk_root, package, env)
+        results['pg_dsh_owner_retain'] = suite('pg_dsh_owner_retain', args +
+            ['tests_guard.pg_dsh_owner_retain', '--pg-bin', str(binaries.resolve()),
+             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
     if codex_cli:
         results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)
     if ui_root is not None:
