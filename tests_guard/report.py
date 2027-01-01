@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from .chains import run_drills, validate_drills
 from memory_guard.cycle_evidence import validate_client_cycles, validate_host_dispatch
@@ -95,6 +96,69 @@ def dsh_steps(sdk, env):
     return dict(count=len(tests), tests=tests, diagnostics=[receipt])
 
 
+def dsh_owner_intake(sdk, package, env):
+    """Real SDK owner events to a real temporary preference store, without generation."""
+    with TemporaryDirectory(prefix='guard-intake-report-') as tmp:
+        output = Path(tmp) / 'receipt.json'
+        subprocess.run(['node', str(ROOT / 'tests_guard/dsh_owner_intake_sdk.mjs'), str(ROOT),
+                        str(sdk.resolve(strict=True)), str(package.resolve(strict=True)),
+                        sys.executable, str(output)], cwd=ROOT, env=env,
+                       stdout=subprocess.PIPE, encoding='utf-8', check=True, timeout=60)
+        receipt = json.loads(output.read_bytes())
+    validate_dsh_owner_intake(receipt)
+    print('dsh_owner_intake', 1, flush=True)
+    return dict(count=1, tests=['DSH SDK owner admission and preference source retirement'],
+                diagnostics=[dict(receipt, stage='synthetic-dsh-owner-intake', synthetic=True,
+                                  providers='scripted', suiteCounted=True, standalone=False)])
+
+
+def validate_dsh_owner_intake(receipt):
+    if not isinstance(receipt, dict) or not isinstance(receipt.get('intakeStatus'), dict):
+        raise ValueError('invalid DSH owner intake receipt')
+    expected = [dict(phase=n, manual=True, automatic=automatic)
+                for n, automatic in enumerate((False, True, False), 1)]
+    state = receipt.get('intakeStatus', {})
+    kinds = receipt.get('sourceKinds')
+    versions = receipt.get('versions', {})
+    if (not isinstance(kinds, list) or 'goal' not in kinds or kinds.count('plugin:hindsight') < 3 or
+            not all(isinstance(versions.get(key), str) and versions[key].strip()
+                    for key in ('cordis', 'dsh-agent-loop'))):
+        raise ValueError('incomplete DSH SDK event receipt')
+    samples = receipt.get('modelInputChecks')
+    if (not isinstance(samples, list) or len(samples) != 3 or any(
+            not isinstance(row, dict) or type(row.get('phase')) is not int or
+            type(row.get('manual')) is not bool or type(row.get('automatic')) is not bool for row in samples)):
+        raise ValueError('invalid DSH owner intake model input checks')
+    integers = {'realModelCalls': 0, 'networkAttempts': 0, 'scriptedCalls': 3, 'admissionCount': 3}
+    if any(type(receipt.get(key)) is not int or receipt[key] != value for key, value in integers.items()):
+        raise ValueError('invalid DSH owner intake counts')
+    counters = dict(admitted=3, stored=3, duplicate=1, rejected=0, cancelled=0, pending=0,
+                    retainedPayloads=0, awaitingEvent=0)
+    if any(type(state.get(key)) is not int or state[key] != value for key, value in counters.items()):
+        raise ValueError('invalid DSH owner intake state')
+    if (receipt.get('status') != 'passed' or receipt.get('production') is not False or
+            receipt.get('realModelCalls') != 0 or receipt.get('networkAttempts') != 0 or
+            receipt.get('scriptedCalls') != 3 or receipt.get('admissionCount') != 3 or
+            receipt.get('temporaryDirectoryRemoved') is not True or
+            receipt.get('duplicateEventChecked') is not True or
+            receipt.get('modelInputChecks') != expected or receipt.get('streamErrors') != [] or
+            receipt.get('turnOutcomes') != [] or
+            any(state.get(key) != value for key, value in
+                dict(admitted=3, stored=3, duplicate=1, rejected=0, cancelled=0, pending=0,
+                     retainedPayloads=0, awaitingEvent=0, errors=[]).items()) or
+            type(state.get('filtered')) is not int or state['filtered'] < 4 or
+            type(receipt.get('authorizationChecks')) is not int or receipt['authorizationChecks'] < 12):
+        raise ValueError('incomplete DSH owner intake receipt')
+    rows = receipt.get('helperReceipts', [])
+    if (not isinstance(rows, list) or any(not isinstance(row, dict) or
+            type(row.get('syntheticInferCalls', 0)) is not int for row in rows) or
+            sum(row.get('syntheticInferCalls', 0) for row in rows) != 2 or
+            sum(row.get('stored') is True for row in rows) != 3 or
+            not any(row.get('action') == 'withdraw-during-infer' and row.get('outcomes') == ['stale']
+                    and row.get('preferences') == {'format': 'MANUAL_KEEP'} for row in rows)):
+        raise ValueError('incomplete DSH preference transition receipt')
+
+
 def cli_preflight(executable, expected_cli=None):
     """Reject an unintended executable before any regression group starts."""
     from tempfile import TemporaryDirectory
@@ -168,7 +232,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
     args = [sys.executable, '-B', '-X', 'utf8', '-m']
     with ThreadPoolExecutor(max_workers=3) as pool:
         node = ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs',
-                'tests_guard/test_dsh_steps.mjs', 'tests_guard/test_codex_reference.mjs']
+                'tests_guard/test_dsh_steps.mjs', 'tests_guard/test_codex_reference.mjs',
+                'tests_guard/test_dsh_owner_intake.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
         if skip_m099:
@@ -196,6 +261,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['node'] = client.result()
     if dsh_sdk_root:
         results['dsh_steps'] = dsh_steps(dsh_sdk_root, env)
+        results['dsh_owner_intake'] = dsh_owner_intake(dsh_sdk_root, package, env)
     if codex_cli:
         results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)
     if ui_root is not None:

@@ -68,12 +68,17 @@ class DshSteps(unittest.TestCase):
         root = Path('.').resolve()
         with (patch('tests_guard.report.suite', side_effect=lambda name, args, env, **kwargs: args),
               patch('tests_guard.report.subprocess.run', return_value=self.output(self.samples)) as run,
+              patch('tests_guard.report.dsh_owner_intake', return_value={'count': 1}) as intake,
               redirect_stdout(StringIO())):
             plain = run_suites(root, root, skip_m099=True)
             run.assert_not_called()
             self.assertNotIn('dsh_steps', plain)
+            intake.assert_not_called()
             self.assertIn('tests_guard/test_dsh_steps.mjs', plain['node'])
+            self.assertIn('tests_guard/test_dsh_owner_intake.mjs', plain['node'])
             with_sdk = run_suites(root, root, skip_m099=True, dsh_sdk_root=root)
+            intake.assert_called_once()
+            self.assertEqual(intake.call_args.args[:2], (root, root))
         self.assertEqual(with_sdk['node'], plain['node'])
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], ['node', 'tests_guard/dsh_steps.mjs', str(root)])

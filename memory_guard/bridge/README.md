@@ -2,6 +2,85 @@
 
 适配器只为本地验证生成六个入口副本。它不注册钩子，不替换原安装，也不接管项目中单独存在的 Python Codex 钩子或 DSH 偏好插件。副本引用当前源码树，移动源码后请重新生成。第三方文件留在仓库外。写入、修订、任务、偏好、后台维护和恢复由[可信宿主](../README.md)负责。
 
+## 显式登记 DSH 用户原件
+
+`dsh_owner_intake.mjs` 提供给已有 DSH 宿主的可选事件接入。导入模块不会注册监听器，既有 `stage`、`stageHostCopy`、live/stop 和读取 IPC 行为保持不变。本模块不安装插件，不开启自动上传，不创建网络客户端或偏好调度器。
+
+已在 DSH SDK `0.4.0-rc.2`、Cordis `4.3.0` 的隔离内存会话中验证。宿主在原有 `SessionController.prompt` 接收 owner 请求时持有调用方身份，在创建真实用户消息后登记候选；随后匹配同一 session 对象发出的 `user/message` 事件。SDK 有意省略 owner principal，事件中缺少 principal 不能证明权限。子会话归属、项目、原件版本、隐私限制、父来源与主题均由宿主独立提供。
+
+创建 `bindDshOwnerIntake` 时显式传入 `ctx`、`ownerContext`、`agent`、`ownerPrimarySession=true`、已批准的 `project`、`cwd`、`scopeStamp`、已有的 `identity` 函数，以及 `isAuthorized`、`storeOriginal` 两个宿主函数。文件系统身份一致只证明目录绑定仍匹配，不授予项目权限。
+
+- `ownerContext` 必须是实际 endpoint 上下文，每次 `admit` 重新检查当前 owner invocation。`isAuthorized(admission)` 则同步查询宿主自己维护的当前许可，只有严格返回 `true` 才继续。异步返回值被拒绝，异步阶段无需把已经结束的 invocation 当作授权。
+- `admit(request, message, approval)` 只登记完整文本消息。`approval.policy` 显式提供 `record`、`withdrawn`、`subagent`、`temporary`、`project_only`、`quoted`、`chunked` 七个布尔值与 `sensitive` 数组。`approval.provenance` 提供 `version`、`context` 和父原件编号数组 `sources`。`topic` 为 `null` 或宿主审核的 `{ key, value }`。候选与模型输出不能自行授予许可。
+- 实际事件必须与登记的 session 对象、消息编号、请求编号及完整消息摘要一致。goal、插件召回、助手和工具消息被过滤。相同文本的两次独立提交仍是两个原件，重复同一消息事件只存一次。
+- `storeOriginal(payload, { signal })` 接收不可变的 `source`、可选 `candidate` 和 `admission`。`source` 对应 Python `HostTurn`，JSON 数组须由宿主转为 `sources`、`sensitive` 所需的元组。回执须为 `{ stored: true, turn_id, source_version }` 且与原件相符。这里只确认保存了原件，不能证明任何助手说法已经成为事实。
+
+宿主保存原件时还须通过已有 `PrivacyStore` 或 `GuardedRetain` 限制，并在实际提交时核对实时权限、作用域和取消信号。模块在排队执行前与回执后复查授权和目录，但不能撤销一个忽略信号的回调已经提交的内容。接收原件、学习偏好、判断项目事实是独立步骤。实际偏好学习使用已有 `PreferenceBatch`，继续核对完整原话、版本与预算。
+
+### 保留宿主原有提问流程
+
+以下片段展示接线位置，`host` 代表已经授权并拥有原件索引的宿主。宿主继续负责原有队列、requestId 去重、持久恢复、禁记及撤回流程。它需要在已接收的单条 owner 请求上执行登记，不能仅凭工具参数或历史记录调用。
+
+~~~javascript
+import { bindDshOwnerIntake } from './dsh_owner_intake.mjs'
+import { identity } from './identity.mjs'
+
+const intake = bindDshOwnerIntake({
+  ctx, ownerContext: endpoint.ctx, agent, ownerPrimarySession: true,
+  project: host.project, cwd: host.cwd, scopeStamp: host.scopeStamp, identity,
+  isAuthorized: admission => host.isCurrentGrant(admission),
+  storeOriginal: (payload, options) => host.storeOriginal(payload, options),
+})
+
+try {
+  // Place this command branch in the existing host, without replacing its
+  // queue or request-id policy. Message creation belongs to that host.
+  function acceptOwnerInput(request, source) {
+    const message = createUserMessage({ content: request.content, source })
+    let tracked = false
+    const approval = host.reviewOriginal(request, message)
+    if (approval.policy.record && !approval.policy.withdrawn && !approval.policy.subagent) {
+      try {
+        intake.admit(request, message, approval)
+        tracked = true
+      } catch { host.reportMemoryFailure('admission_rejected') }
+    } else {
+      host.applyExcludedOriginal(request, message, approval)
+    }
+    try { agent.followup(message) }
+    catch (error) {
+      if (tracked) {
+        try { intake.cancel(message.id) } catch {}
+      }
+      throw error
+    }
+    return { accepted: true }
+  }
+  await host.runSession()
+  await agent.whenIdle()
+  await intake.flush()
+} finally {
+  // Also detach the host endpoint when its session lifetime ends.
+  intake.dispose()
+}
+~~~
+
+原件登记失败只报告记忆处理失败，普通提问沿用宿主原有规则。禁记输入跳过此登记器，同时由宿主执行既有的禁记限制和派生追踪，不能只跳过登记而遗漏撤回约束。SDK 的事件观察器不会等待异步存储，`whenIdle()` 也不代表原件已保存；开始后续学习前必须 `await intake.flush()`。保存异常、回执不符、原件事件未到或取消的排队任务会使 `flush()` 拒绝，不得向用户报保存成功。
+
+`cancel(messageId)` 支持尚未收到事件、排队和正在保存的登记，对在途回调发送独立取消信号。已确认保存的原件须走宿主撤回流程。`dispose()` 移除监听并立即删除排队正文，向在途回调发送取消。宿主 Promise 尚未结束时 `pending` 仍大于零，模块不会为了表示取消而假报回调已经停止。回调不结束可能使 `flush()` 持续等待，宿主应使用自身的限时和退出管理。
+
+模块在交给存储回调后释放自身正文引用，`retainedPayloads` 仅统计尚未交付的正文。消息身份和摘要保留到本次绑定销毁，用于事件去重。宿主索引、SDK 会话及存储回调自行持有的内容不在此计数内。固定错误码不包含原始异常，完整异常诊断由可信宿主另行管理。新实例不恢复旧许可或消息索引，原件存储必须自己提供单调变更序号、幂等和崩溃恢复。
+
+### 核对实际 SDK 连接
+
+`node --test tests_guard/test_dsh_owner_intake.mjs` 检查身份、授权变化、事件去重、内容释放、取消及错误回执。指定 `--dsh-sdk-root` 的完整隔离报告还运行 `dsh_owner_intake` 组。也可从仓库根目录单独执行，最后一个路径须为新的输出文件。
+
+~~~powershell
+node tests_guard/dsh_owner_intake_sdk.mjs $repo $sdk $package $python $output
+~~~
+
+此检查使用真实 `SessionController.prompt`、内存 session 事件、`PreferenceBatch`、`PrivacyStore` 和官方 staged DSH 入口，固定脚本响应及偏好判断。三次 owner 输入保存各一次，重复事件不重复保存，goal 与插件召回不登记；自动偏好在学习后出现、原件撤回后消失，手动偏好始终保留。测试只用临时 JSON 索引和 SQLite，完成后清理。它没有验证正式网络授权网关、生产 SessionCommands 的完整队列、持久恢复、正式安装或真实模型答案。
+
 ## 在隔离宿主中回查原件
 
 默认本地网关每次查询启动一个短时 Python 进程。`checked_context` 先读取上下文，再重新打开账本核对修订，任一步失败都不输出候选。网关接收两份回执后另核对修订和项目映射。一次调用共用 4 秒时限，不跨请求保留进程或缓存。绑定宿主的副本仍分两次请求，以便复查外部原件。
