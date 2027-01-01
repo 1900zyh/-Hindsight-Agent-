@@ -27,7 +27,7 @@ function synchronous(callback) {
 }
 
 export function createCodexOriginalHost({ binding, isCurrent, approveSession, readTranscript,
-  foldTranscript, request, reviewOriginal, onFailure = () => {} }) {
+  foldTranscript, request, reviewOriginal, onFailure = () => {}, recoverySession, approveRecovery }) {
   if (!binding || Object.keys(binding).sort().join(',') !== 'bank,client,cwd,project,scopeStamp' ||
       binding.client !== 'codex' || !isAbsolute(binding.cwd) ||
       ['bank','project','cwd','scopeStamp'].some(key => !string(binding[key])) ||
@@ -35,8 +35,12 @@ export function createCodexOriginalHost({ binding, isCurrent, approveSession, re
       [isCurrent,approveSession,readTranscript,foldTranscript,request,reviewOriginal,onFailure].some(value => typeof value !== 'function')) {
     throw new TypeError('Expected explicit Codex supervisor bindings')
   }
+  if((recoverySession!==undefined||approveRecovery!==undefined)&&
+      (typeof recoverySession!=='function'||typeof approveRecovery!=='function'))throw new TypeError('Expected both trusted startup recovery policies')
   const fixed = Object.freeze(clone(binding)), submissions = new Map(), turns = new Map(), active = new Set()
   let closed = false, generation = 0
+  let recoveryFlight, recoveryAbort
+  let recoveryRequired = typeof recoverySession==='function'||typeof approveRecovery==='function'
   const report = code => { try { synchronous(() => onFailure(code)) } catch {} }
   function current(row, signal) {
     const local=()=>!closed&&!signal?.aborted&&!row?.abort.signal.aborted&&(!row||row.generation===generation)
@@ -157,6 +161,7 @@ export function createCodexOriginalHost({ binding, isCurrent, approveSession, re
   }
   async function beforeRead({ signal,currentSubmission } = {}) {
     current(null,signal)
+    if(recoveryRequired)throw new Error('Codex startup recovery remains unconfirmed')
     if(currentSubmission!==undefined)get(currentSubmission,signal)
     // A submitted prompt need not have a hook yet. Once preparation begins,
     // local qualification must complete before current evidence can be read.
@@ -177,14 +182,93 @@ export function createCodexOriginalHost({ binding, isCurrent, approveSession, re
     row.abort.abort();row.release()
     if(!['stored','excluded'].includes(row.state))row.state='cancelled'
   }
+  function recoverPending({ signal } = {}) {
+    current(null,signal)
+    if(typeof recoverySession!=='function'||typeof approveRecovery!=='function')throw new TypeError('Expected trusted startup recovery registry')
+    if(recoveryFlight)throw new Error('Codex startup recovery already active')
+    recoveryRequired=true
+    const abort=new AbortController(),cancel=()=>abort.abort()
+    recoveryAbort=abort
+    signal?.addEventListener('abort',cancel,{once:true})
+    const live=()=>current(null,abort.signal)
+    const work=Promise.resolve().then(async()=>{
+      live()
+      const discovered=await rpc(null,'pending',{},abort.signal)
+      if(discovered?.status!=='ok'||!Array.isArray(discovered.items))throw new Error('Codex preparation discovery unconfirmed')
+      const ids=new Set(),keys=new Set(),items=clone(discovered.items)
+      for(const admission of items){
+        if(!admission||Object.keys(admission).sort().join(',')!=='bank,client,native_turn_id,project,prompt_digest,scope_identity,session_id,submission_id'||
+            admission.client!=='codex'||admission.project!==fixed.project||admission.bank!==fixed.bank||admission.scope_identity!==fixed.scopeStamp||
+            !uuid(admission.submission_id)||!uuid(admission.session_id)||!uuid(admission.native_turn_id)||!/^[0-9a-f]{64}$/.test(admission.prompt_digest))throw new Error('Codex recovery descriptor mismatch')
+        const key=JSON.stringify([admission.session_id,admission.native_turn_id])
+        if(ids.has(admission.submission_id)||keys.has(key))throw new Error('Duplicate Codex recovery descriptor')
+        ids.add(admission.submission_id);keys.add(key)
+      }
+      const outcomes=[]
+      for(const admission of items){
+        live()
+        const session=synchronous(()=>recoverySession(Object.freeze(clone(admission)),fixed))
+        if(!session||Object.keys(session).sort().join(',')!=='cwd,session_id,transcript_path'||session.session_id!==admission.session_id||
+            session.cwd!==fixed.cwd||!string(session.transcript_path)||!isAbsolute(session.transcript_path))throw new Error('Trusted Codex recovery session unavailable')
+        const registration=Object.freeze(clone(session))
+        const authorized=()=>{
+          live()
+          if(synchronous(()=>approveRecovery(Object.freeze(clone(admission)),registration,fixed))!==true)throw new Error('Codex recovery authorization unavailable')
+          live()
+        }
+        authorized()
+        const key=JSON.stringify([admission.session_id,admission.native_turn_id]),previous=turns.get(key)
+        if(previous){
+          if(previous.id!==admission.submission_id||previous.digest!==admission.prompt_digest)throw new Error('Conflicting Codex recovery admission')
+          // Existing live submissions keep their original cancellation state.
+          // Only a newly constructed host can re-admit a cancelled preparation.
+          current(previous,abort.signal)
+        }
+        const rows=await readTranscript(registration.transcript_path,{signal:abort.signal,binding:fixed,sessionId:admission.session_id})
+        authorized()
+        const folded=await foldTranscript(rows,{session_id:admission.session_id,cwd:fixed.cwd,turn_id:admission.native_turn_id,
+          prompt_digest:admission.prompt_digest,owner_primary:true},{signal:abort.signal})
+        authorized()
+        if(folded?.state!=='consumed'||typeof folded.text!=='string'||sha(folded.text)!==admission.prompt_digest||!uuid(folded.message_id))throw new Error('Recovered Codex consumption unconfirmed')
+        const token=Object.freeze({}),row=previous??{id:admission.submission_id,prompt:folded.text,digest:admission.prompt_digest,generation,
+          abort:new AbortController(),token,state:'recovered',release(){},sessionId:admission.session_id,turnId:admission.native_turn_id,
+          transcript:registration.transcript_path,prepared:Promise.resolve({status:'recovered'}),qualification:null,observation:null}
+        if(!previous){submissions.set(token,row);turns.set(key,row)}
+        const check=()=>{authorized();current(row,abort.signal)}
+        check()
+        const qualifyWork=(async()=>{
+          const result=await rpc(row,'qualify',{...admission,observation:clone(folded)},abort.signal)
+          check()
+          if(result?.qualified!==true||result.submission_id!==row.id)throw new Error('Recovered Codex qualification unconfirmed')
+          row.state='qualified';return folded
+        })()
+        row.qualification=qualifyWork;void qualifyWork.catch(()=>{})
+        await qualifyWork;check()
+        // Observe delegates to the existing durable outbox. Its review/stored
+        // states reconcile independently and never opt into retry_absent.
+        const result=await rpc(row,'observe',{...admission,observation:clone(folded)},abort.signal)
+        check()
+        if(result?.stored!==true||result.submission_id!==row.id)throw new Error('Recovered Codex handoff unconfirmed')
+        row.state='stored';row.observation=Promise.resolve(clone(result))
+        outcomes.push({submission_id:row.id,session_id:row.sessionId,native_turn_id:row.turnId,status:result.status,stored:true})
+      }
+      live();recoveryRequired=false
+      return outcomes
+    })
+    recoveryFlight=work;active.add(work)
+    void work.finally(()=>{active.delete(work);signal?.removeEventListener('abort',cancel);if(recoveryFlight===work){recoveryFlight=null;recoveryAbort=null}})
+      .catch(()=>report('codex_startup_recovery_unconfirmed'))
+    return work
+  }
   async function close() {
     if (!closed) {
       closed=true;generation++
+      recoveryAbort?.abort()
       for (const row of submissions.values()) { row.abort.abort();row.release() }
     }
     await Promise.allSettled([...active])
   }
-  return Object.freeze({ begin,acceptHook,observe,beforeRead,cancel,close,
-    status:() => Object.freeze({ closed,pending:active.size,submissions:[...submissions.values()].map(row=>
+  return Object.freeze({ begin,acceptHook,observe,beforeRead,cancel,close,recoverPending,
+    status:() => Object.freeze({ closed,pending:active.size,recoveryRequired,submissions:[...submissions.values()].map(row=>
       Object.freeze({ submissionId:row.id,sessionId:row.sessionId,turnId:row.turnId,state:row.state })) }) })
 }

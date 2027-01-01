@@ -13,7 +13,7 @@ or authorization override here. Calling code must perform privacy checks first.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from uuid import UUID
 
 from .ledger import REQUIRED, SOURCES, Claim, Scope, fingerprint, identifier, instant
@@ -259,6 +259,30 @@ class HindsightSources:
         resolved = {ref: await self._trace(ref, originals, expected_type=kind)
                     for ref, kind in self._references(model).items()}
         return readback, resolved
+
+    async def publication_receipt(self, written: Snapshot, specs, *, recheck):
+        """Read real page and original lineage without mutating local page status.
+
+        Used by the async maintenance owner, which holds the budget lease and
+        performs the single final Pages.verify. References are normalized only
+        after tracing each actual fact back to the reviewed source manifests.
+        """
+        if not callable(recheck):raise TypeError('expected live receipt check')
+        def check():
+            if recheck() is not True:raise PermissionError('publication receipt unavailable')
+        check();specs=tuple(specs);sources={s.source for s in specs}
+        _require(0<len(specs)<=100 and len(sources)==len(specs),'ambiguous_source')
+        _require((written.client,written.project)==(self.scope.client,self.scope.project),'scope_mismatch')
+        async with asyncio.timeout(self.timeout):
+            originals=await self._originals(specs);check()
+            observed,resolved=await self._readback(written,originals);check()
+            found={source for origins in resolved.values() for source in origins}
+            _require(found==sources,'missing_evidence')
+            _require(await self._originals(specs)==originals,'source_changed');check()
+        def normalize(snapshot):
+            refs=tuple(sorted({source for ref in snapshot.references for source in resolved[ref]}))
+            return replace(snapshot,references=refs)
+        return normalize(written),normalize(observed),tuple(sorted(sources))
 
     async def verify_page(self, pages: Pages, written: Snapshot, specs):
         """Re-read a written model. A failed source check quarantines its ledger evidence.

@@ -8,6 +8,7 @@ import {createInterface} from 'node:readline'
 import {bind} from '../memory_guard/bridge/host.mjs'
 import {identity} from '../memory_guard/bridge/identity.mjs'
 import {stageHostCopy} from '../memory_guard/bridge/stage.mjs'
+import {registerTaskExecutionTools} from '../memory_guard/bridge/task_execution_tools.mjs'
 const [root,sdk,upstream,scenario='success']=process.argv.slice(2)
 const lines=createInterface({input:process.stdin}),pending=new Map()
 let serial=0,ctx
@@ -46,21 +47,25 @@ try{
    yield {type:'block-end',index:0,block:text('scripted')[0]};yield {type:'finish',reason:{kind:'stop'}}}
  }}}})
  for(const name of names.filter(name=>!['cordis','dsh-llm'].includes(name))){const mod=modules[name];await ctx.plugin(mod.default??mod,name==='dsh-tool-registry-native'?{allow:['task_run','task_continue']}:{}).await()}
- for(const name of ['task_run','task_continue'])ctx.tools.register({name,description:'Fixed trusted task execution fixture',parameters:{type:'object',properties:{}},output:{schema:{type:'string'},render:(_args,result)=>text(result)},
-  async execute(args,execution){
-   assert.deepEqual(args,{})
-   assert.equal(execution.agent.id,execution.agent.session.header.id)
-   assert.equal(execution.agent.session.header.cwd,cwd)
-   receipt.toolExecutionBindings??=[];receipt.toolExecutionBindings.push({tool:name,sessionId:execution.agent.id,turn:execution.turn,step:execution.step})
-   receipt.tools.push(name)
-   if(name==='task_run')await request('start')
-   const result=await request('continue')
-   assert.equal(result.status,'read_result')
-   return 'owned computation observed'
-  }})
  const {apply}=await import(pathToFileURL(join(plugin,'dist/dsh.js')).href)
  await ctx.plugin({name:'hindsight',apply}).await()
  const {agent}=await ctx.agents.create({meta:{cwd},agentOptions:{provider:'fixture',model:'scripted'}})
+ const original=value=>value?.[Symbol.for('cordis.original')]??value
+ const taskTools=registerTaskExecutionTools({ctx,agent,project:'synthetic-task',cwd,
+  scopeStamp:identity('dsh','synthetic-task',cwd),identity,
+  isAuthorized:({call})=>original(ctx.agents.get(agent.id))===original(agent)&&original(call.agent)===original(agent),
+  async request(operation,{call:execution,signal,recheck}){
+   assert.equal(recheck(),true);signal.throwIfAborted()
+   const name=operation==='start'?'task_run':'task_continue'
+   receipt.toolExecutionBindings??=[];receipt.toolExecutionBindings.push({tool:name,sessionId:execution.agent.id,turn:execution.turn,step:execution.step})
+   receipt.tools.push(name)
+   if(operation==='start')await request('start')
+   assert.equal(recheck(),true)
+   const result=await request('continue')
+   assert.equal(recheck(),true);signal.throwIfAborted()
+   assert.equal(result.status,'read_result')
+   return result
+  },formatResult:()=> 'owned computation observed'})
  const query='继续任务verify，当前进度是什么？只返回进度'
  for(const rpcId of ['start-task','continue-task']){agent.followup(modules['dsh-llm'].createUserMessage({source:{kind:'user',rpcId},content:text(query)}));await agent.whenIdle()}
  assert.equal(receipt.inputs.length,4)
@@ -86,6 +91,9 @@ try{
   assert.equal(checkpoint['允许执行'],false)
  }
  assert.equal(receipt.networkAttempts,0)
+ receipt.productTaskTools=true
+ taskTools.close();await taskTools.whenIdle()
+ receipt.taskToolsClosed=taskTools.status()
  receipt.status='passed'
 }catch(error){receipt.status='failed';receipt.error=String(error?.stack??error);process.exitCode=1}
 finally{if(ctx)await ctx.fiber.dispose();lines.close();process.stdin.pause();emit({type:'done',receipt})}

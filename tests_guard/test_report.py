@@ -32,10 +32,14 @@ class CodexBoundary(unittest.TestCase):
                      expected_cli_version=wire.VERSION, expected_cli_sha256=None, sha256_pinned=False)
         with (patch('tests_guard.report.suite') as groups_mock, patch('tests_guard.report.subprocess.run') as run,
               patch('tests_guard.codex_wire.run', return_value='codex-cli ' + wire.VERSION),
+              patch('tests_guard.report.codex_native_child', return_value={'count': 2}) as native_child,
               redirect_stdout(StringIO())):
             run.return_value.stdout = json.dumps(valid)
             groups = run_suites(root, root, skip_m099=True, codex_cli=self.executable)
             result = groups['codex_boundary']
+            native_child.assert_called_once()
+            self.assertEqual(native_child.call_args.args[:2], (self.executable, root))
+            self.assertEqual(groups['codex_native_child'], {'count': 2})
             self.assertIn('tests_guard/test_codex_reference.mjs',
                           next(c.args[1] for c in groups_mock.call_args_list if c.args[0] == 'node'))
             self.assertEqual(result['count'], len(set(result['tests'])))

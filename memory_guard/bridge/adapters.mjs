@@ -18,6 +18,7 @@ function hookFailure(error) {
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const digest = text => createHash('sha256').update(text, 'utf8').digest('hex')
+const codexNativeChild = value => value && ['agent_id', 'agent_type'].some(key => value[key] !== undefined)
 
 function submitReference(input, query, marker, file) {
   const { session_id: thread, turn_id: turn, cwd } = input
@@ -37,6 +38,9 @@ function submitReference(input, query, marker, file) {
 // Keep the native hook wire format. Nothing is read from a .pending file, the
 // session root cache, the old page roster, or the previous injected answer.
 export async function codex(event, input, read = readContext) {
+  // The reviewed native hook schema marks child calls with these optional
+  // fields. An unfamiliar child role cannot acquire the parent read path.
+  if (codexNativeChild(input) || codexNativeChild(input?._meta)) return
   if (process.env.HINDSIGHT_DISABLE_HOOKS || !input || subagent(input) || subagent(input._meta) ||
       (input.hook_event_name && input.hook_event_name !== event)) return
   const start = event === 'SessionStart'
@@ -54,7 +58,8 @@ export async function codex(event, input, read = readContext) {
   } else {
     result = await read('codex', input.cwd, start ? 'start' : 'prompt', query).catch(hookFailure)
   }
-  if (process.env.HINDSIGHT_DISABLE_HOOKS) return
+  if (process.env.HINDSIGHT_DISABLE_HOOKS || codexNativeChild(input) || codexNativeChild(input?._meta) ||
+      subagent(input) || subagent(input?._meta)) return
   if (result?.context) process.stdout.write(JSON.stringify({
     hookSpecificOutput: { hookEventName: event, additionalContext: result.context },
   }))
@@ -80,6 +85,7 @@ export function readTools(zod, client, directory, read = readContext) {
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     async handler(args = {}, exec) {
       try {
+        if (client === 'codex' && (codexNativeChild(exec) || codexNativeChild(exec?._meta))) throw new Error()
         if (subagent(exec) || subagent(exec?._meta) || (field === 'page_id' && args.page_id !== page.id)) throw new Error()
         const query = field === 'query' ? args.query : ''
         if (field === 'query' && (typeof query !== 'string' || !query.trim())) throw new Error()
@@ -90,7 +96,7 @@ export function readTools(zod, client, directory, read = readContext) {
         const data = await read(client, cwd, 'tool', query, read === readContext ? undefined : exec)
         if (signal?.aborted || exec?.signal !== signal || exec?.agent !== agent || agent?.session !== session ||
             session?.header !== header || header?.id !== sid || subagent(exec) || subagent(exec?._meta) ||
-            directory(exec) !== cwd) throw new Error()
+            directory(exec) !== cwd || client === 'codex' && (codexNativeChild(exec) || codexNativeChild(exec?._meta))) throw new Error()
         return { content: [{ type: 'text', text: JSON.stringify(format(data)) }] }
       } catch (error) {
         const text = error instanceof QueryFailure ? error.notice : 'Verified project memory is unavailable.'

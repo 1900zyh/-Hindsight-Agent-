@@ -1198,6 +1198,25 @@ test('M078 copied entry points exclude child sessions from preferences, facts an
     unchangedDatabases: before.size, priorInjectionStripped: true })
 })
 
+test('M078 staged Codex hooks and MCP exclude native child identity fields', { skip: !upstream }, async t => {
+  const {home,event,hook,ingest,mcp}=await isolated(t)
+  ingest('codex','alpha','PARENT_NATIVE_ONLY')
+  const file=dbFile(home,'codex','ledger.sqlite3'),before=readFileSync(file)
+  const call=await mcp()
+  assert.match(hook('codex-hook'),/PARENT_NATIVE_ONLY/)
+  const markers=[{agent_id:'synthetic-native-child',agent_type:'explorer'},
+    {agent_type:'worker'},{agent_id:null},{_meta:{agent_id:'synthetic-native-child',agent_type:'unknown'}}]
+  for(const fields of markers){
+    for(const name of ['codex-hook','codex-sessionstart-hook'])assert.equal(hook(name,{...event,...fields}),'')
+    // The MCP transport already places its third argument in request _meta.
+    const result=await call('recall',{query:'测试'},fields._meta??fields)
+    assert.equal(result.isError,true,JSON.stringify(fields))
+    assert.doesNotMatch(JSON.stringify(result),/PARENT_NATIVE_ONLY/)
+  }
+  assert.deepEqual(readFileSync(file),before)
+  report(t,'M078',{nativeChildMarkers:markers.length,stagedHooks:true,mcp:true,unchangedLedger:true})
+})
+
 test('copied readers never use upstream or replay prior context when disabled', { skip: !upstream }, async t => {
   const { a, config, save, event, hook, step, agent, specs, exec, ingest, mcp } = await isolated(t)
   const args = { query: '测试' }

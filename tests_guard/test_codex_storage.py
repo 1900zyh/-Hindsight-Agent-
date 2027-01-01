@@ -150,10 +150,29 @@ class CodexStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.call('prepare')
         reopened = self.make_storage()
         self.authorized = False
-        self.assertEqual((await self.call('pending', storage=reopened))['items'], [])
+        pending = await self.call('pending', storage=reopened)
+        self.assertEqual(pending['items'], [])
+        self.assertEqual(pending['status'], 'blocked')
         self.assertEqual((await self.call('qualify', storage=reopened))['status'], 'blocked')
         self.authorized = True
         self.assertTrue((await self.call('qualify', storage=reopened))['qualified'])
+
+    async def test_M017_unavailable_original_cannot_disappear_from_startup_discovery(self):
+        await self.call('prepare')
+        with closing(sqlite3.connect(self.storage.outbox.path)) as db, db:
+            db.execute('DELETE FROM originals')
+        pending = await self.call('pending')
+        self.assertEqual(pending['status'], 'blocked')
+        self.assertEqual(pending['reason'], 'unresolved_preparation')
+        self.assertEqual(pending['items'], [])
+
+    async def test_M020_explicitly_excluded_pending_source_does_not_block_startup(self):
+        await self.call('prepare')
+        self.approval['policy']['record'] = False
+        await self.call('excluded',dict(self.admission,text=self.text,approval=self.approval))
+        self.authorized = False
+        pending = await self.call('pending')
+        self.assertEqual(pending, {'status':'ok','items':[]})
 
     async def test_M020_no_record_never_releases_plaintext_or_original(self):
         self.approval['policy']['record'] = False

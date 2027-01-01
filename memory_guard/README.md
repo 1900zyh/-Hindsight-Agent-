@@ -16,7 +16,13 @@
 
 refresh 显式刷新登记页，step 处理已到期登记页。并发 step 在锁内复查任务，避免重复刷新。关闭或观察到撤权后拒绝继续生成或交付。原件可能在候选通过后失效，页面写入也可能已经完成，之后独立回读会拒绝使用并保留 pending。校验钩子无法提供跨服务原子提交。
 
-该入口没有自动启动维护调度器。现有 Maintenance 的预算协议尚未与长时间异步刷新和真实用量回执连接，正式服务安装、自由摘要校验、定时调度和真实成本对照继续保留为待办。pg_service_integration 使用真实初始化引擎与临时数据库验证，语言和向量回复为脚本依赖。
+该入口不会隐式启动调度器。AsyncMaintenance 与显式启动的 AsyncMaintenanceLoop 可在自有异步任务中处理到期页面，复用原有预算预留、跨请求 SQLite 排他锁、活跃任务更正优先排序和 jobs 合并。锁在 await 期间保留，账本写事务保持短小。每次请求复查当前许可，缺少用量或超预算时暂停，旧稿因更正失效时保持最新任务待办。
+
+启动方在专用写引擎构造前，通过官方 HINDSIGHT_API_MODEL_CALL_EXTENSION 加载 memory_guard.maintenance_usage:MaintenanceUsageExtension。已有扩展应转交给同一数值收集器，避免重复 ModelCallRecorder。GuardedPageService.publish_for_maintenance 使用真实引擎刷新，再独立回读同版正文和原件 lineage，仅返回写入与回读快照。AsyncMaintenance 持自身 ticket 执行唯一一次本地 Pages.verify，来源清单与页面名称仍由可信启动方固定。
+
+用量记录包括失败尝试、重写及向量请求，核对实际 operation 树、调用数量、bank 与数值收据。缓存输入属于 input 子集。这里统计引擎报告的 token，不等于服务商精确账单。per_refresh 是整次预留和事后核算门槛，页面 max_tokens 仅限制单次生成输出，无法保证包含输入与重试的总费用从不超限。迟到的继承任务报告用量时会重新保留预留、标为未知、暂停并隔离页面，但无法收回已经交付的内容。停止事件循环前需停止并等待其自有任务，loop.close 依赖发布方配合取消。
+
+调度实例使用固定页面名称，多个不同名称的登记页需由可信宿主分别分派。正式服务安装、通用自由摘要核验、真实成本对照、长期公平性及整个服务进程崩溃恢复仍需验证。pg_async_maintenance 用真实初始化引擎、官方扩展加载和临时数据库测试，生成、向量及其用量数值为明确合成依赖。
 
 ## 先验证更正和恢复
 

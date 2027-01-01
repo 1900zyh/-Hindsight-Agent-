@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { codex } from '../memory_guard/bridge/adapters.mjs'
+import { codex, readTools } from '../memory_guard/bridge/adapters.mjs'
 import { readContext } from '../memory_guard/bridge/gateway.mjs'
 import { identity } from '../memory_guard/bridge/identity.mjs'
 
@@ -190,4 +190,74 @@ test('M017 Codex deferred mode rejects invalid bindings, disabled hooks, subagen
     assert.equal(await f.hook(), undefined)
   }
   assert.deepEqual(f.dispatched, [])
+})
+
+test('M078 native child metadata cannot create reference receipts or perform deferred reads', async t => {
+  const f = fixture(t)
+  const children = [{agent_id:'synthetic-native-child'}, {agent_type:'explorer'},
+    {agent_type:'worker'}, {agent_id:null}, {agent_type:''}]
+  for (const child of children) {
+    for (const fields of [child, {_meta:child}]) {
+      assert.equal(await f.hook(fields), undefined)
+      assert.equal(existsSync(f.file), false)
+    }
+  }
+  assert.deepEqual(await f.hook(), output(marker))
+  const { binding } = JSON.parse(readFileSync(f.file, 'utf8'))
+  f.defer(binding)
+  for (const child of children) {
+    for (const fields of [child, {_meta:child}]) assert.equal(await f.hook(fields), undefined)
+  }
+  assert.deepEqual(f.calls, [])
+  assert.deepEqual(f.dispatched, [])
+})
+
+test('M078 direct Codex reads exclude native child roles while preserving ordinary primary input', async t => {
+  const f = fixture(t)
+  delete process.env.MEMORY_GUARD_CODEX_REFERENCE
+  delete process.env.MEMORY_GUARD_CODEX_RECEIPT
+  for (const child of [{agent_id:'synthetic-child',agent_type:'explorer'}, {agent_type:'worker'},
+      {_meta:{agent_id:'synthetic-child',agent_type:'unknown'}}]) {
+    assert.equal(await f.hook(child), undefined)
+    assert.equal(await f.hook(child, 'SessionStart'), undefined)
+  }
+  assert.deepEqual(f.calls, [])
+  assert.deepEqual(await f.hook(), output('verified-first'))
+  assert.equal(f.calls.length, 1)
+})
+
+test('M078 native child tool execution metadata blocks before and after the actual read', async () => {
+  let calls = 0
+  const exec = {}
+  const tool = readTools({string:()=>({})}, 'codex', ()=>'fixed-synthetic', async () => {
+    calls++
+    exec.agent_id='late-synthetic-child'
+    return {context:'synthetic-current',revision:1}
+  }).find(row=>row.name==='hindsight_recall')
+  for (const value of [{agent_type:'explorer'},{agent_id:'child'},{_meta:{agent_type:'worker'}}]) {
+    assert.equal((await tool.handler({query:'question'},value)).isError,true)
+  }
+  assert.equal(calls,0)
+  const result=await tool.handler({query:'question'},exec)
+  assert.equal(result.isError,true)
+  assert.equal(calls,1)
+  assert.equal(JSON.stringify(result).includes('synthetic-current'),false)
+})
+
+test('M078 Codex hook discards evidence if child identity appears while the reader waits', async () => {
+  for(const metadata of [false,true]){
+    const previous=process.env,write=process.stdout.write,input={cwd:'fixed-synthetic',prompt:'question'}
+    let output='',calls=0
+    process.env={}
+    process.stdout.write=chunk=>{output+=chunk;return true}
+    try{
+      await codex('UserPromptSubmit',input,async()=>{
+        calls++
+        if(metadata)input._meta={agent_type:'explorer'}
+        else input.agent_id='late-native-child'
+        return{context:'DO-NOT-DELIVER'}
+      })
+      assert.equal(calls,1);assert.equal(output,'')
+    }finally{process.env=previous;process.stdout.write=write}
+  }
 })

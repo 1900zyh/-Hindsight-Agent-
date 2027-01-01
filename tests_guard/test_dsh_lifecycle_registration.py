@@ -140,11 +140,20 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertEqual(command[command.index('--expected-cli-sha256') + 1], expected.sha256)
         self.assertEqual(command[command.index('--package') + 1], str(package.resolve()))
         self.assertFalse(Path(command[command.index('--output-root') + 1]).exists())
+        with patch.object(reports, 'suite', return_value={'count': 2}) as restart:
+            reports.codex_original('explicit-cli', package, binaries, {}, expected, restart=True)
+        group, command, _ = restart.call_args.args
+        self.assertEqual(group, 'pg_codex_restart')
+        self.assertIn('tests_guard.pg_codex_restart', command)
+        self.assertEqual(command[command.index('--repository') + 1], str(reports.ROOT))
 
     def test_M017_M020_native_cli_group_is_optional_and_both_node_checks_are_registered(self):
         calls, results, *_ = self.run_registered(sdk=False)
         self.assertNotIn('pg_codex_original', results)
         self.assertIn('pg_service_integration', calls)
+        self.assertIn('pg_async_maintenance', calls)
+        self.assertIn('tests_guard/test_task_execution_tools.mjs', calls['node']['command'])
+        self.assertIn('tests_guard/test_codex_restart.mjs', calls['node']['command'])
         self.assertIn('tests_guard/test_codex_original_host.mjs', calls['node']['command'])
         self.assertIn('tests_guard/test_codex_hook_ipc.mjs', calls['node']['command'])
 

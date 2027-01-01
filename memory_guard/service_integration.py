@@ -179,6 +179,46 @@ class GuardedPageService:
                 await asyncio.to_thread(self.pages.invalidate, draft, 'refresh_unconfirmed')
                 raise
 
+    async def publish_for_maintenance(self, draft, maximum_tokens, key, capture, *, is_authorized):
+        """Actual engine publication receipt for the async budget owner.
+
+        Does not call Pages.verify or invalidate jobs. The maintenance owner
+        performs the only local publication verification with its own ticket.
+        Model calls are attributed through the startup's existing unique usage
+        extension. maximum_tokens is also checked against the persisted model's
+        per-generation output cap, not asserted as a hard total-token limit.
+        """
+        from .maintenance_usage import capture_engine_usage
+        if type(maximum_tokens) is not int or maximum_tokens<=0 or not callable(is_authorized):
+            raise ValueError('expected maintenance output cap and policy')
+        async with self._lock:
+            denied=False
+            def current():
+                nonlocal denied
+                if self._closed or denied:return False
+                try:value=is_authorized()
+                except Exception:value=False
+                if asyncio.iscoroutine(value):value.close();value=False
+                denied=value is not True or self._closed
+                return not denied
+            if not current():raise PermissionError('maintenance publication unavailable')
+            page=self.registrations.get(draft.page)
+            if page is None or draft.name!=page.name or (draft.client,draft.project)!=(self.pages.ledger.scope.client,self.pages.ledger.scope.project):
+                raise PermissionError('maintenance page binding mismatch')
+            fresh=await self.validator.check_sources(self.sources.bank,page.page_id,
+                recheck=lambda: None if current() else (_ for _ in ()).throw(PermissionError('permission changed')))
+            if fresh!=draft:raise PermissionError('maintenance draft superseded')
+            model=await self.sources.engine.get_mental_model(self.sources.bank,page.page_id,detail='full',request_context=self.sources.request)
+            cap=model.get('max_tokens') if model else None
+            if type(cap) is not int or not 0<cap<=maximum_tokens:
+                raise ValueError('page output cap exceeds maintenance reservation')
+            if not current():raise PermissionError('maintenance permission changed')
+            with capture_engine_usage(capture):
+                written=await self.engine.refresh_mental_model(self.sources.bank,page.page_id,mode='full',request_context=self.request)
+                if not current():raise PermissionError('maintenance permission changed')
+                snapshot=self.sources.snapshot(written,revision=draft.revision)
+                return await self.sources.publication_receipt(snapshot,page.specs,recheck=current)
+
     async def step(self, *, is_authorized):
         """Refresh the first due registered page. No task starts implicitly."""
         if self._closed:

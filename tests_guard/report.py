@@ -174,6 +174,7 @@ def task_execution_sdk(sdk, package, env):
         if (row.get('status') != 'passed' or row.get('processStarts') != 1 or row.get('processExit') != code or
                 row.get('tools') != ['task_run', 'task_continue'] or len(row.get('inputs', [])) != 4 or
                 row.get('networkAttempts') != 0 or row.get('realModelCalls') != 0 or
+                row.get('productTaskTools') is not True or row.get('taskToolsClosed') != dict(closed=True,pending=0) or
                 any(row.get(flag) is not True for flag in ('actualSdkToolEvents', 'realTaskStore', 'actualOwnedSubprocess',
                                                           'parentAttestedAuthorization')) or
                 row.get('liveUserAuthorizationCollected') is not False or row.get('formalDesktopLoaded') is not False):
@@ -189,16 +190,33 @@ def task_execution_sdk(sdk, package, env):
                 diagnostics=rows)
 
 
-def codex_original(codex, package, binaries, env, expected_cli=None):
+def codex_original(codex, package, binaries, env, expected_cli=None, *, restart=False):
     """Native CLI hooks and consumed originals reach a disposable real engine."""
     from .codex_wire import CLIIdentity, executable_sha256
     expected = expected_cli or CLIIdentity()
+    group = 'pg_codex_restart' if restart else 'pg_codex_original'
     with TemporaryDirectory(prefix='guard-native-original-report-') as output:
-        return suite('pg_codex_original', [sys.executable, '-B', '-X', 'utf8', '-m',
-            'tests_guard.pg_codex_original', '--pg-bin', str(binaries.resolve(strict=True)),
+        return suite(group, [sys.executable, '-B', '-X', 'utf8', '-m',
+            'tests_guard.' + group, '--pg-bin', str(binaries.resolve(strict=True)),
             '--package', str(package.resolve(strict=True)), '--codex-cli', str(codex),
             '--expected-cli-version', expected.version, '--expected-cli-sha256',
-            expected.sha256 or executable_sha256(codex), '--output-root', output], env)
+            expected.sha256 or executable_sha256(codex), '--output-root', output, '--repository', str(ROOT)], env)
+
+
+def codex_native_child(codex, package, env, expected_cli=None):
+    """Actual child creation, fixed historical negative control and current adapter."""
+    from .codex_native_child import run_native_child_ab
+    from .codex_wire import CLIIdentity, executable_sha256
+    expected = expected_cli or CLIIdentity()
+    with TemporaryDirectory(prefix='guard-native-child-report-') as output:
+        receipt = run_native_child_ab(repository=ROOT, cli=codex, package=package, output_root=output,
+            expected_cli_version=expected.version, expected_cli_sha256=expected.sha256 or executable_sha256(codex))
+    if receipt['status'] != 'passed' or receipt['tests'] != 2 or receipt['real_model_calls'] != 0:
+        raise ValueError('incomplete native child A/B receipt')
+    print('codex_native_child', 2, flush=True)
+    return dict(count=2, tests=['M078 actual CLI native child historical negative control',
+                              'M078 actual CLI native child current adapter excludes parent memory'],
+        diagnostics=[dict(receipt, stage='codex-native-child-ab', synthetic=True, formal_deployment=False)])
 
 
 def cli_preflight(executable, expected_cli=None):
@@ -290,14 +308,15 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
                 'tests_guard/test_dsh_controller_multi.mjs', 'tests_guard/test_dsh_session_reads.mjs',
                 'tests_guard/test_dsh_project_worker.mjs', 'tests_guard/test_dsh_project_host.mjs',
                 'tests_guard/test_dsh_recall_retirement.mjs', 'tests_guard/test_codex_original_host.mjs',
-                'tests_guard/test_codex_hook_ipc.mjs']
+                'tests_guard/test_codex_hook_ipc.mjs', 'tests_guard/test_task_execution_tools.mjs',
+                'tests_guard/test_codex_restart.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
         if skip_m099:
             unit.append('--skip-m099')
         results = {'python': suite('python', unit, env)}
         modules = ('pg_refresh', 'pg_cost', 'pg_sources', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
-                   'pg_service_integration',
+                   'pg_service_integration', 'pg_async_maintenance',
                    'pg_retain_host_recheck', 'pg_original_outbox',
                    'pg_host_send', 'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
                    'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
@@ -349,6 +368,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
     if codex_cli:
         results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)
         results['pg_codex_original'] = codex_original(codex_cli, package, binaries, env, expected_cli)
+        results['pg_codex_restart'] = codex_original(codex_cli, package, binaries, env, expected_cli, restart=True)
+        results['codex_native_child'] = codex_native_child(codex_cli, package, env, expected_cli)
     if ui_root is not None:
         env['HS_WEB_ROOT'] = str(ui_root.resolve(strict=True))
         for module in ('recent_ui', 'privacy_ui'):

@@ -308,7 +308,8 @@ class CodexHostStorage:
         try:
             payload = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
             if operation in ('pending', 'status'):
-                if payload or not self._check(recheck)():
+                outer = self._check(recheck)
+                if payload or not outer():
                     raise PermissionError('discovery unavailable')
                 if operation == 'status':
                     return dict(status='ok', counts=self.outbox.status())
@@ -320,11 +321,23 @@ class CodexHostStorage:
                     admission = self._admission(value['admission'])
                     if fingerprint(value) != digest:
                         raise ValueError('preparation changed')
-                    if self._check(recheck, admission)() and self.outbox.lookup('codex', self.scope.project,
-                            _turn_id(admission), recheck=self._check(recheck, admission)) is not None:
-                        items.append(admission)
-                return dict(status='ok', items=items) if self._check(recheck)() and all(
-                    self._check(recheck, admission)() for admission in items) else dict(status='blocked', items=[])
+                    fields = value['source']
+                    with PrivacyStore(self.policy, 'codex', readonly=True) as policy:
+                        allowed = policy.allowed(turn_key(self.scope.project, _turn_id(admission)),
+                            sources=tuple(turn_key(self.scope.project, parent) for parent in fields['sources']),
+                            subagent=fields['subagent'], source_client=fields['source_client'],
+                            session_client=fields['session_client'])
+                    if not allowed:
+                        continue
+                    permission = self._check(outer, admission)
+                    # An inaccessible prepared turn may contain an unreviewed
+                    # correction. Omission must never clear the startup barrier.
+                    if not permission() or self.outbox.lookup('codex', self.scope.project,
+                            _turn_id(admission), recheck=permission) is None:
+                        return dict(status='blocked', reason='unresolved_preparation', items=[])
+                    items.append(admission)
+                return dict(status='ok', items=items) if outer() and all(
+                    self._check(outer, admission)() for admission in items) else dict(status='blocked', items=[])
             admission = self._admission(payload)
             # The independently bound supervisor may tighten privacy after
             # recording permission was withdrawn. Its live outer recheck still
