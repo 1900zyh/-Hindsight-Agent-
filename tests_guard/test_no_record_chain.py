@@ -68,7 +68,9 @@ def _learn(path, proposals):
             _require(report['outcomes'] == ['excluded', expected, 'excluded'], 'unexpected learning decision')
             _require(report['cursor'] == 3 and not report['paused'], 'incomplete batch')
             scans[mode] = report['calls']
-    _require(lookups == ['ordinary'] * 3, 'excluded original reached lookup')
+    # New judgments recheck before/after analysis and before return. Reuse
+    # checks intake and return. Excluded originals must never reach lookup.
+    _require(lookups == ['ordinary'] * 10, 'excluded original reached lookup')
     _require(len(calls) == 2 and all(route == 'preference' and req['original'] == ALLOWED
                                      for route, req in calls), 'unexpected inference input')
     return scans, calls

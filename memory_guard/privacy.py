@@ -224,19 +224,22 @@ class PrivacyStore:
         turn = self.turn_ref(turn_id)
         parents = tuple(map(self.turn_ref, _strings(sources)))
         with self._write():
-            reason = self._deny_reason(turn, parents, source_client, session_client, subagent)
-            if reason == 'client_mismatch':
-                self._count(reason)
-                return None
-            self._db.executemany('INSERT OR IGNORE INTO lineage VALUES(?,?)', ((p, turn) for p in parents))
-            if record is not True or reason:
-                self._exclude(turn)
-                self._count(reason or 'no_record')
-                return None
-            if channel.lower() in {'log', 'logs', 'diagnostic', 'diagnostics'}:
-                category = payload.get('category') if isinstance(payload, Mapping) else None
-                return {'category': category if isinstance(category, str) and category in _LOG_CATEGORIES else 'error'}
-            return _clean(payload, _strings(sensitive))
+            return self._guard(turn, parents, payload, channel, record, source_client, session_client, subagent, sensitive)
+
+    def _guard(self, turn, parents, payload, channel, record, source_client, session_client, subagent, sensitive):
+        reason = self._deny_reason(turn, parents, source_client, session_client, subagent)
+        if reason == 'client_mismatch':
+            self._count(reason)
+            return None
+        self._db.executemany('INSERT OR IGNORE INTO lineage VALUES(?,?)', ((p, turn) for p in parents))
+        if record is not True or reason:
+            self._exclude(turn)
+            self._count(reason or 'no_record')
+            return None
+        if channel.lower() in {'log', 'logs', 'diagnostic', 'diagnostics'}:
+            category = payload.get('category') if isinstance(payload, Mapping) else None
+            return {'category': category if isinstance(category, str) and category in _LOG_CATEGORIES else 'error'}
+        return _clean(payload, _strings(sensitive))
 
     def handoff(self, task: Mapping) -> dict:
         """Build a minimal technical envelope. Never pass the full task or transcript."""
@@ -404,6 +407,15 @@ class PrivacyStore:
         ''')]
 
     def _prepare(self, record: Mapping, preview: bool) -> tuple[str, dict | None]:
+        # Classification may exclude a turn or remove an old verdict. Bind
+        # these writes to the same source snapshot as the later model commit.
+        with nullcontext() if preview else self._write():
+            if not preview and '_revision' in record and self._current_revision(
+                    self.turn_ref(record['turn_id'])) != record['_revision']:
+                return 'stale', None
+            return self._prepare_record(record, preview)
+
+    def _prepare_record(self, record: Mapping, preview: bool) -> tuple[str, dict | None]:
         turn_id = _required(record['turn_id'])
         parents = _strings(record.get('sources', ()))
         owner = dict(sources=parents, source_client=record.get('source_client'),
@@ -412,7 +424,8 @@ class PrivacyStore:
         if preview:
             if not permitted or not self.allowed(turn_id, **owner):
                 return 'excluded', None
-        elif self.guard(turn_id, True, channel='learning', record=permitted, **owner) is None:
+        elif self._guard(self.turn_ref(turn_id), tuple(map(self.turn_ref, parents)), True, 'learning',
+                         permitted, owner['source_client'], owner['session_client'], owner['subagent'], ()) is None:
             return 'excluded', None
         name, scope = _required(record['key']), record.get('context', '').strip()
         pref = self._pref(name, scope)
@@ -447,9 +460,21 @@ class PrivacyStore:
                                name=name, scope=scope, value=value, direct=direct,
                                quote_digest=quote_digest, source_version=version, fingerprint=identity,
                                old=old[0] if old else None, original=original, sensitive=sensitive,
-                               revision=record.get('_revision'))
+                               revision=record.get('_revision'), check_revision='_revision' in record)
 
-    def _save(self, item: dict, route: dict, analyze: Callable | None) -> str:
+    def _retire_turn_revision(self, turn: str, expected, *, reason: str | None = None) -> bool:
+        """Retire automatic evidence only if the checked source revision is current."""
+        if reason is not None and reason not in ('stale', 'lookup_failed', 'source_mismatch'):
+            raise ValueError('Invalid source recheck reason')
+        with self._write():
+            if reason is not None:
+                self._count(reason)
+            if self._current_revision(turn) != expected:
+                return False
+            self._db.execute('DELETE FROM evidence WHERE turn=?', (turn,))
+        return True
+
+    def _save(self, item: dict, route: dict, analyze: Callable | None, recheck=None) -> str:
         decision = 'accepted' if item['quote_digest'] else 'unverified'
         if decision == 'accepted' and analyze is not None:
             # Pass a new, minimal envelope. No database or personal identifiers.
@@ -458,6 +483,8 @@ class PrivacyStore:
                                        context=item['scope'], model=route['model'], rules=route['rules']))
             except Exception:
                 self._count('analysis_failed')
+                if recheck is not None and (reason := recheck(item['turn'])):
+                    return reason
                 return 'analysis_failed'
             if isinstance(verdict, str) and verdict.strip() and _clean(verdict, item['sensitive']) == verdict:
                 item['value'] = verdict.strip()
@@ -465,12 +492,14 @@ class PrivacyStore:
                 decision = 'rejected'
         if decision != 'accepted':
             item['value'] = ''
+        if recheck is not None and (reason := recheck(item['turn'])):
+            return reason
         with self._write():
             # A callback may take long enough for the user to withdraw or change routes.
             if self.settings() != route or self._withdrawn(item['pref']) or self._deny_reason(
                     item['turn'], (), None, None, False):
                 return 'excluded'
-            if item['revision'] and self._current_revision(item['turn']) != item['revision']:
+            if item['check_revision'] and self._current_revision(item['turn']) != item['revision']:
                 return 'stale'
             current = self._db.execute('SELECT fingerprint FROM evidence WHERE source=?', (item['source'],)).fetchone()
             if (current[0] if current else None) != item['old']:
@@ -495,13 +524,16 @@ class PrivacyStore:
         return self.scan([record])['outcomes'][0]
 
     def scan(self, records: Iterable[Mapping], *, mode: str = 'incremental',
-             budget: int | None = None, dry_run: bool = False, analyze: Callable | None = None) -> dict:
+             budget: int | None = None, dry_run: bool = False, analyze: Callable | None = None,
+             recheck: Callable | None = None) -> dict:
         """Plan or run a supplied batch. Budget is a maximum number of source judgments.
 
         Full scans may reuse unchanged decisions. Only reanalyze forces fresh judgments.
         The optional analyzer accepts a filtered mapping and returns True, a replacement
         value, or False. No model calls are made implicitly.
         """
+        if recheck is not None and not callable(recheck):
+            raise ValueError('Expected a trusted source recheck')
         if mode not in {'incremental', 'full', 'reanalyze'}:
             raise ValueError('Unknown scan mode')
         if budget is not None and (type(budget) is not int or budget < 0):
@@ -553,17 +585,20 @@ class PrivacyStore:
         processed = calls = 0
         if not dry_run and not paused:
             for index, item in pending.values():
-                if item['revision'] and self._current_revision(item['turn']) != item['revision']:
+                if item['check_revision'] and self._current_revision(item['turn']) != item['revision']:
                     outcomes[index] = 'stale'
                     continue
                 if self.settings() != route or self._withdrawn(item['pref']) or self._deny_reason(
                         item['turn'], (), None, None, False):
                     outcomes[index] = 'excluded'
                     continue
+                if recheck is not None and (reason := recheck(item['turn'])):
+                    outcomes[index] = reason
+                    continue
                 if analyze is not None and item['quote_digest']:
                     calls += 1
-                outcomes[index] = self._save(item, route, analyze)
-                if outcomes[index] not in {'excluded', 'stale', 'analysis_failed'}:
+                outcomes[index] = self._save(item, route, analyze, recheck)
+                if outcomes[index] not in {'excluded', 'stale', 'analysis_failed', 'lookup_failed', 'source_mismatch'}:
                     processed += 1
         return dict(mode=mode, inspected=len(outcomes), estimated=estimated, processed=processed,
                     reused=reused, calls=calls, paused=paused, outcomes=outcomes,

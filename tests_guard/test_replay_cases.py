@@ -99,7 +99,7 @@ class ReplayCases(unittest.TestCase):
         with PrivacyStore(self.home / 'codex' / 'privacy.sqlite3', 'codex') as store:
             batch = PreferenceBatch(store, history.changes, history.lookup, self.fail, 'unused', 64)
             result = batch.run(mode='full')
-            self.assertEqual(history.lookups, [('codex', 'alpha', 'latest')])
+            self.assertEqual(history.lookups, [('codex', 'alpha', 'latest')] * 2)
             self.assertEqual((result['outcomes'], result['calls'], result['cursor']), (['not_user'], 0, 1))
             self.assertEqual((store.preferences(), store.reviews(), store.trace('构建发布')), ({}, [], []))
         # Decision ingestion is a separate typed boundary. The scanned text

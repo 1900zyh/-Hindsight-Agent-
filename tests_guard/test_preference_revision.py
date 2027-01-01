@@ -1,5 +1,6 @@
 """Original-turn revision tests with local synthetic decisions and no provider."""
 from dataclasses import replace
+from itertools import chain, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -91,7 +92,7 @@ class PreferenceRevisionTests(unittest.TestCase):
         a = replace(self.old, key='主题', text='以后用蓝色。')
         b = replace(a, key='背景')
         first, second = [replace(self.candidate(row), key=row.key) for row in (a, b)]
-        original = Mock(side_effect=[a, b])
+        original = Mock(side_effect=chain([a, b], repeat(a)))
         result = scan_turns(self.store, [first, second], original)
         self.assertEqual(result['outcomes'], ['active', 'active'])
         self.store.configure(model='changed', rules='2')
@@ -179,7 +180,7 @@ class PreferenceRevisionTests(unittest.TestCase):
         a = replace(self.old, key='主题', text='以后用蓝色。')
         b = replace(a, key='背景')
         first, second = [replace(self.candidate(row), key=row.key) for row in (a, b)]
-        scan_turns(self.store, [first, second], Mock(side_effect=[a, b]))
+        scan_turns(self.store, [first, second], Mock(side_effect=chain([a, b], repeat(a))))
         self.store._db.execute('DROP TABLE preference_revisions')
         with PrivacyStore(self.path, 'codex') as migrated:
             self.assertEqual(scan_turns(migrated, [first], lambda *_: a)['outcomes'], ['reused'])

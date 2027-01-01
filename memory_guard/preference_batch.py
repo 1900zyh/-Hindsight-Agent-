@@ -128,7 +128,10 @@ class PreferenceBatch:
         if not self.store.allowed(turn):
             return None
         client = self.store.client
-        source = self.lookup(client, project, turn_id)
+        try:
+            source = self.lookup(client, project, turn_id)
+        except Exception:
+            return None
         if not isinstance(source, HostTurn) or (source.source_client, source.session_client,
                 source.project, source.turn_id) != (client, client, project, turn_id):
             return None
@@ -142,6 +145,12 @@ class PreferenceBatch:
         fragment = result.get('fragment')
         if used > self.max_total_tokens:
             raise ValueError('Model exceeded its token cap')
+        try:
+            current = self.lookup(client, project, turn_id)
+        except Exception:
+            return None
+        if not isinstance(current, HostTurn) or current != source:
+            return None
         if isinstance(fragment, str) and fragment.strip() and fragment in cleaned and self.store.allowed(turn):
             return fragment
         return None

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 
 from .ledger import encode, identifier
 from .privacy import PrivacyStore, _clean, _digest
@@ -159,7 +159,7 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
             budget is not None and (type(budget) is not int or budget < 0)):
         raise ValueError('Invalid scan options')
     rows, positions, outcomes = [], [], []
-    previous, snapshots = {}, {}
+    previous, snapshots, originals, failures = {}, {}, {}, {}
     for candidate in candidates:
         if not isinstance(candidate, PreferenceCandidate):
             raise TypeError('Expected a PreferenceCandidate')
@@ -176,21 +176,30 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
             previous[ref] = store._current_revision(ref)
         try:
             source = lookup(store.client, candidate.project, candidate.turn_id)
-        except (OSError, LookupError):
+        except Exception:
             if not dry_run:
-                store.retire_source(turn, candidate.key, candidate.context, 'lookup_failed')
+                store._retire_turn_revision(ref, previous[ref], reason='lookup_failed')
+                failures[ref] = 'lookup_failed'
             outcomes.append('lookup_failed')
             continue
         if source is not None and (not isinstance(source, HostTurn) or
                 (source.source_client, source.session_client, source.project, source.turn_id) !=
                 (store.client, store.client, candidate.project, candidate.turn_id)):
             if not dry_run:
-                store.retire_source(turn, candidate.key, candidate.context, 'source_mismatch')
+                store._retire_turn_revision(ref, previous[ref], reason='source_mismatch')
+                failures[ref] = 'source_mismatch'
             outcomes.append('source_mismatch')
             continue
         row = dict(turn_id=turn, project_id=candidate.project, key=candidate.key, context=candidate.context,
-                   source_client=store.client, session_client=store.client, value='unverified')
+                   source_client=store.client, session_client=store.client, value='unverified', _revision=previous[ref])
+        if source is None and not dry_run:
+            store._retire_turn_revision(ref, previous[ref])
+        if source is None:
+            # Missing originals still produce an unverified result, but must
+            # never overwrite a newer source published during this lookup.
+            row['_revision'] = previous[ref]
         if source is not None:
+            originals.setdefault(ref, []).append(source)
             parents = tuple(turn_key(source.project, ref) for ref in source.sources)
             row.update(sources=parents, record=source.record and not source.withdrawn,
                        subagent=source.subagent, source_version=identifier(source.version),
@@ -226,6 +235,24 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
         result = analyze(envelope)
         return result is True or (isinstance(result, str) and result == expected)
 
+    # Topic annotations may vary within one original. A changed privacy or
+    # content snapshot cannot attest to any sibling from the older source.
+    conflicts = {ref for ref, sources in originals.items()
+                 if any(replace(source, key='') != replace(sources[0], key='') for source in sources[1:])}
+    if conflicts:
+        for ref in conflicts:
+            snapshots.pop(ref, None)
+            if not dry_run:
+                store._retire_turn_revision(ref, previous[ref])
+        selected, indices = [], []
+        for index, row in zip(positions, rows, strict=True):
+            if store.turn_ref(row['turn_id']) in conflicts:
+                outcomes[index] = 'conflict'
+            else:
+                selected.append(row)
+                indices.append(index)
+        rows, positions = selected, indices
+
     # Only host-verified originals can supersede a previous version. An
     # unchanged partial snapshot does not retire omitted keys or turns.
     if snapshots and store.settings()['learning']:
@@ -241,8 +268,53 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
                 indices.append(index)
         rows, positions = selected, indices
 
+    # Only trusted host originals are captured here. A source can have several
+    # independently reviewed topic labels in one batch, so accept any exact
+    # captured HostTurn while checking every other field, including privacy flags.
+    # Bind retirement to this batch's selected original. Reading the current
+    # revision here could capture and later erase a newer scanner's evidence.
+    checked = {store.turn_ref(row['turn_id']): row.get('_revision', previous[store.turn_ref(row['turn_id'])])
+               for row in rows if store.turn_ref(row['turn_id']) in originals}
+
+    def recheck(ref):
+        if ref in failures:
+            return failures[ref]
+        expected = originals.get(ref)
+        if not expected:
+            return None
+        source = expected[0]
+        reason = None
+        try:
+            current = lookup(store.client, source.project, source.turn_id)
+        except Exception:
+            reason = 'lookup_failed'
+        else:
+            if current is not None and (not isinstance(current, HostTurn) or
+                    (current.source_client, current.session_client, current.project, current.turn_id) !=
+                    (store.client, store.client, source.project, source.turn_id)):
+                reason = 'source_mismatch'
+            elif current not in expected:
+                reason = 'stale'
+        if reason:
+            failures[ref] = reason
+            # Never erase manual preferences or a newer scanner's revision.
+            store._retire_turn_revision(ref, checked[ref], reason=reason)
+        return reason
+
     result = store.scan(rows, mode=mode, budget=budget, dry_run=dry_run,
-                        analyze=judge if analyze is not None else None)
+                        analyze=judge if analyze is not None else None,
+                        recheck=None if dry_run else recheck)
     for index, status in zip(positions, result['outcomes'], strict=True):
         outcomes[index] = status
+    if not dry_run:
+        # Also covers reused evidence and an earlier item changed by a later
+        # callback, including callbacks which fail or exceed their usage cap.
+        for ref in checked:
+            recheck(ref)
+        for index, row in zip(positions, rows, strict=True):
+            reason = failures.get(store.turn_ref(row['turn_id']))
+            if reason:
+                outcomes[index] = reason
+        result['reused'] = outcomes.count('reused')
+        result['processed'] = sum(s in ('active', 'candidate', 'review', 'rejected', 'unverified') for s in outcomes)
     return dict(result, inspected=len(outcomes), outcomes=outcomes)

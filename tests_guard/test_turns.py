@@ -50,7 +50,8 @@ class TurnTests(unittest.TestCase):
             self.assertEqual(record['direct'], 1)
             self.assertNotIn(candidate.quote, json.dumps(result, ensure_ascii=False))
             self.assertNotIn(candidate.quote.encode(), (self.home / client / 'privacy.sqlite3').read_bytes())
-        self.assertEqual(self.lookups, [('codex', 'alpha', 's1/t1'), ('dsh', 'alpha', 's1/t1')])
+        # Intake, before judgment, after judgment and before batch completion.
+        self.assertEqual(self.lookups, [('codex', 'alpha', 's1/t1')] * 4 + [('dsh', 'alpha', 's1/t1')] * 4)
 
     def test_M054_separate_sessions_do_not_make_independent_projects(self):
         candidates = [self.example('我习惯用公制单位。', turn=f's{n}/1') for n in range(3)]
