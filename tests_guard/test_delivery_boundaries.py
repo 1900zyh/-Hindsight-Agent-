@@ -48,12 +48,12 @@ class DeliveryBoundaryTests(unittest.TestCase):
             with self.subTest(live=live):
                 resumed = self.store.resume(task_id='cache', environment=live)
                 self.assertEqual(resumed['status'], 'verify')
-                self.assert_blocked(resumed, hint, '重新核验当前环境并复测')
+                self.assert_blocked(resumed, hint, '先核对当前环境', '原任务运行状态及回执', '请勿重复启动')
 
     def test_partial_safety_projections_suppress_the_draft_and_ready_experience(self):
         for row, required in ((dict(status='degraded'), ('只读', '不能操作')),
                               (dict(status='verify'), ('待核验', '勿重复启动')),
-                              (dict(test='recheck'), ('待核验', '并复测')),
+                              (dict(test='recheck'), ('待核验', '复测前', '另查授权', '勿重复启动')),
                               (dict(status='track'), ('只读跟踪', '不能重复启动')),
                               (dict(status='read_result', execute=False, run={'id': 'run-18'},
                                     probe={'evidence': 'unknown'}), ('run-18', '待核验', '不重复启动')),

@@ -21,6 +21,20 @@ def fixture():
 
 
 class ResumeReceipts(unittest.TestCase):
+    def test_M035_changed_environment_requires_current_read_only_run_checks(self):
+        for phase in ('branch', 'build', 'retry', 'unknown'):
+            with self.subTest(phase=phase):
+                _, answer = _expected(phase)
+                for text in ('结果待核验', '当前只读', '先核对当前环境', '重新核验原任务运行状态及回执', '请勿重复启动'):
+                    self.assertIn(text, answer)
+                self.assertNotIn('并复测', answer)
+        for phase in ('branch', 'build', 'retry', 'unknown'):
+            results = fixture()
+            index = _PHASES.index(phase) * 2
+            row = results['pg_cycle']['diagnostics'][0]['readings'][index]
+            row['answer'] = row['answer'].split('，原测试')[0] + '，原测试不能证明当前构建通过。请重新核验当前环境并复测。请勿重复启动。'
+            self.assertFalse(validate_task_reads(results))
+
     def test_reject_missing_client_or_misreported_probe(self):
         results = fixture()
         self.assertTrue(validate_task_reads(results))

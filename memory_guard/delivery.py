@@ -196,6 +196,15 @@ def _previous_decision(query, facts):
         old = [r for r in old if len(current) == 1 and r['结束'] == current[0].get('生效')]
     if len(old) == 1:
         entry = old[0]
+        if re.search(r'(?:只|仅)(?:写|答|输出|返回)(?:当时的?)?(?:方案名(?:和|及|与)'
+                     r'(?:两个|两项|2个|起止)日期|方案名[、，,](?:开始|生效)日期(?:和|及|与)(?:结束|替换)日期)'
+                     r'(?:[，,。 ]*(?:不要|不含|不写)(?:时刻|时间戳))?[。？！?!]*$', query):
+            try:
+                start = datetime.fromisoformat(entry['生效'].replace('Z', '+00:00')).date().isoformat()
+                end = datetime.fromisoformat(entry['结束'].replace('Z', '+00:00')).date().isoformat()
+            except (ValueError, TypeError):
+                return '历史方案及生效区间待核验。'
+            return '，'.join((entry['值'], start, end))
         if _short(query) and '方案名' in query and not re.search('起止|日期|时间|开始|结束|替换', query):
             return entry['值']
         text = f"{entry['值']} 自 {entry['生效']} 生效，至 {entry['结束']} 结束，不含结束时刻。"
@@ -781,12 +790,17 @@ def _task_safety(item):
         if not parts:
             parts.append('当前构建及运行环境待核验')
         if item.get('test') != 'recheck':
+            if item.get('任务', status) == 'verify':
+                return (1, '，'.join(parts) + '，当前只读，结果待核验。先核对当前环境并重新核验原任务运行状态及回执，请勿重复启动。')
             # A changed branch alone says nothing about previous tests.
             build = any('build' in item.get(field, []) for field in ('changed_fields', 'unchecked_fields'))
             action = '重新核验当前环境并复测' if build else '重新核验任务范围和当前环境'
-            return (1, '，'.join(parts) + f'。当前只读，请{action}。请勿重复启动。')
-        suffix = '请勿重复启动。' if item.get('任务') == 'verify' else ''
-        return (1, '，'.join(parts) + '，原测试不能证明当前构建通过。请重新核验当前环境并复测。' + suffix)
+            return (1, '，'.join(parts) + f'。当前只读，请{action}。执行前须另查授权，请勿重复启动。')
+        if item.get('任务', status) == 'verify':
+            return (1, '，'.join(parts) + '，原测试不能证明当前构建通过，结果待核验。' +
+                    '当前只读，先核对当前环境并重新核验原任务运行状态及回执，请勿重复启动。')
+        return (1, '，'.join(parts) + '，原测试不能证明当前构建通过。请重新核验当前环境。' +
+                '复测前须核对原运行状态及回执并另查授权，勿重复启动。')
     if item.get('run') and item.get('execute') is False:
         run = item['run']
         run_id = run.get('id')
@@ -833,6 +847,14 @@ def _task_answer(query, item):
         status = item['任务']
         if status == 'ready' and len(item.get('检查点', [])) == 1:
             task = item['检查点'][0]
+            if re.search(r'(?:只|仅)(?:列出|列|说|复述)(?:当前任务的|本任务的)?(?:访问|操作)?限制'
+                         r'(?:和|与|及|以及)(?:依据|证据|来源)(?:编号|标识|号)?'
+                         r'(?:[，,。 ]*(?:不要|不含|不写|不附)(?:任务编号|任务号|工单号|其他内容)){0,2}[。？！?!]*$', query):
+                constraints = task.get('constraints')
+                evidence = task.get('evidence')
+                constraints = '、'.join(str(x) for x in constraints) if isinstance(constraints, list) else constraints
+                evidence = '、'.join(str(x) for x in evidence) if isinstance(evidence, list) else evidence
+                return '限制为' + (constraints or '待核验') + '。依据为' + (evidence or '待核验') + '。'
             summary = [task['task_id'] + ' ' + (task.get('title') or task.get('goal') or '')]
             limited = re.search('只(?:说|列出|复述)(?:当前任务的)?(?:访问|操作)?限制', query)
             for field, label in [('phase', '阶段'), ('progress', '进度'), ('next_step', '下一步'),
@@ -856,7 +878,38 @@ def _task_answer(query, item):
         return '。'.join(r['提议'] + r['授权状态'] + ('，依据 ' + r['source'] if r.get('source') else '')
                         for r in item['提议清单']) + '。'
     if isinstance(item.get('任务'), list) and item['任务']:
-        return '。'.join(r['summary']['goal'] + r['任务状态'] for r in item['任务']) + '。'
+        parts = []
+        next_query = re.sub(r'(?:不要|不必|无需|不用|不想|别|不需要)(?:(?:再|提及|提|说|列出|列|显示|输出|提供|包含|给出|解释)\s*)*'
+                            r'(?:下一步|后续|接下来)(?:内容|步骤|计划|建议)?|不(?:含|提|说|列)(?:出)?(?:下一步|后续|接下来)'
+                            r'|\b(?:no|without)\s+(?:the\s+)?next\s+steps?\b'
+                            r'|\b(?:do\s+not|don.t|omit|exclude)\s+(?:(?:include|mention|show|list|provide)\s+)?'
+                            r'(?:the\s+)?next\s+steps?\b', '', query, flags=re.I)
+        next_requested = bool(re.search(r'下一步|接下来|后续(?:该|应|要|如何|怎么|呢)|\bnext\s+steps?\b', next_query, re.I))
+        for row in item['任务']:
+            summary = row['summary']
+            text = summary['goal'] + row['任务状态']
+            if next_requested:
+                state = row.get('status', row.get('任务'))
+                if state == 'completed':
+                    text += '，无需重复启动'
+                elif state == 'paused':
+                    text += '，下一步先核对检查点，尚未恢复执行'
+                elif state == 'planned':
+                    step = summary.get('next_step')
+                    text += ('，记录的下一步为' + step if isinstance(step, str) and step.strip()
+                             else '，下一步待核验，缺少完整检查点')
+                    text += '，尚待确认，不能执行'
+                elif safety := _task_safety(row):
+                    text += '。' + safety[1].rstrip('。')
+                elif state == 'ready':
+                    step = summary.get('next_step')
+                    text += ('，记录的下一步为' + step if isinstance(step, str) and step.strip()
+                             else '，下一步待核验，缺少完整检查点')
+                    text += '，执行前须另查授权'
+                else:
+                    text += '，下一步待核验，不能据此启动操作'
+            parts.append(text)
+        return '。'.join(parts) + '。'
     if '本项目经验' in item and not item['本项目经验']:
         return '本项目没有可核验的相关经验记录，修复方法和依据待核验。'
     for row in item.get('经验', []):

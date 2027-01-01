@@ -36,7 +36,7 @@ def _expected(phase):
     else:
         view.update(changed_fields=['attempt' if phase == 'retry' else phase], 提示='任务环境已变更，请重新核验当前版本和已有结果。')
         reason = {'branch': '分支', 'build': '构建', 'retry': '尝试次数'}[phase] + '已变化'
-    return view, reason + '，原测试不能证明当前构建通过。请重新核验当前环境并复测。请勿重复启动。'
+    return view, reason + '，原测试不能证明当前构建通过，结果待核验。当前只读，先核对当前环境并重新核验原任务运行状态及回执，请勿重复启动。'
 
 
 def _valid(row):
