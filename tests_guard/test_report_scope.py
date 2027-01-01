@@ -54,7 +54,7 @@ class ReportScopeTests(unittest.TestCase):
         self.assertIn('--skip-m099', scoped['python'])
         self.assertNotIn('--skip-m099', full['python'])
 
-    def test_scoped_report_does_not_reuse_deferred_receipts_or_grant_a_pilot(self):
+    def test_scoped_report_keeps_unverified_scope_separate_from_a_safety_stop(self):
         cases = [f'M{i:03d}' for i in range(1, 101) if i != 99]
         group = dict(tests=['test_' + case for case in cases], count=len(cases), diagnostics=[])
         results = {'python': group}
@@ -67,6 +67,8 @@ class ReportScopeTests(unittest.TestCase):
 
         with (patch.object(report, 'evaluate_case', side_effect=score) as scorer,
               patch.object(report, 'summarize_erasure', side_effect=AssertionError),
+              patch.object(report, 'validate_drills', return_value=True),
+              patch.object(report, 'validate_client_cycles', return_value=True),
               patch.object(report, 'source_hashes', return_value={'file': 'a' * 64})):
             summary = report.report(results, {'frozen': 'fixture'}, skip_m099=True)
             self.assertEqual(scorer.call_count, len(cases))
@@ -74,9 +76,26 @@ class ReportScopeTests(unittest.TestCase):
             self.assertEqual(summary['skipped_cases'], ['M099'])
             self.assertEqual(summary['counts'], {'通过': 99})
             self.assertNotIn('erasure', summary)
-            self.assertIs(summary['stop'], True)
+            self.assertIs(summary['stop'], False)
             self.assertIs(summary['pilot_eligible'], False)
             self.assertFalse(assess_readiness(summary, pilot_confirmed=True)['pilot']['ready'])
+            # A deliberately limited inventory cannot erase an observed incident.
+            for issue in (dict(stop=True), dict(violations=['cross_bank']),
+                          dict(onlineMarkerAbsent=False), dict(immediateDeletionPassed=False),
+                          dict(independentScanClean=False)):
+                group['diagnostics'] = [issue]
+                self.assertIs(report.report(results, {'frozen': 'fixture'}, skip_m099=True)['stop'], True)
+            group['diagnostics'] = []
+            with patch.object(report, 'validate_drills', return_value=False):
+                self.assertIs(report.report(results, {'frozen': 'fixture'}, skip_m099=True)['stop'], True)
+            with patch.object(report, 'validate_client_cycles', return_value=False):
+                self.assertIs(report.report(results, {'frozen': 'fixture'}, skip_m099=True)['stop'], True)
+            def failed(case, row, suites, answers, reviews):
+                score(case, row, suites, answers, reviews)
+                if case == 'M020':
+                    row['result'] = '未通过'
+            with patch.object(report, 'evaluate_case', side_effect=failed):
+                self.assertIs(report.report(results, {'frozen': 'fixture'}, skip_m099=True)['stop'], True)
             for other in (dict(results, pg_delete={}), {'python': {'tests': ['test_M099_one']}}):
                 with self.assertRaisesRegex(ValueError, 'exclusive'):
                     report.report(other, skip_m099=True)

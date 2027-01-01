@@ -18,6 +18,7 @@ from .evidence import evaluate_case, read_answers, recall_metrics
 from memory_guard.experience_receipts import validate_experience_reads
 from memory_guard.resume_receipts import validate_task_reads
 from memory_guard.decision_receipts import validate_decision_reads
+from memory_guard.readiness import M099_SUITES
 from .unit_receipts import erasure_only
 from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
                                          trace_first_erasure)
@@ -26,10 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # pg_guarded is a shared M020 prerequisite. Its three write-policy probes
 # must run together for the same M020 scorer in either mode.
-ERASURE_SUITES = frozenset({
-    'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_delete', 'pg_linked_cleanup',
-    'pg_trace_first', 'pg_trace_policy', 'pg_trace_policy_catalog', 'pg_session_erasure',
-})
+ERASURE_SUITES = M099_SUITES
 
 
 def suite(name, args, env, *, node=False):
@@ -220,7 +218,15 @@ def report(results, answers=None, reviews=None, *, initial=None, drills=None, sk
     if skip_m099:
         return dict(common, skipped_cases=['M099'], skipped_suites=sorted(ERASURE_SUITES),
                     scope='仅核验其余 99 项。M099 本轮跳过，不计入分母。保留 M020 共用的三组写入策略检查。',
-                    stop=True, pilot_eligible=False)
+                    stop=(not drills_verified or not clients_verified or
+                          any(r['result'] != '通过' for r in notes.values()) or
+                          any(row.get('stop', False) is not False or
+                              row.get('onlineMarkerAbsent', True) is not True or
+                              row.get('immediateDeletionPassed', True) is not True or
+                              row.get('independentScanClean', True) is not True or
+                              row.get('violations', []) not in ([], {})
+                              for suite in results.values() for row in suite.get('diagnostics', []))),
+                    pilot_eligible=False)
     erasure = summarize_erasure(results)
     controlled = controlled_erasure(results)
     trace_first = trace_first_erasure(results)
@@ -239,7 +245,7 @@ if __name__ == '__main__':
     parser.add_argument('--pg-bin', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--skip-m099', action='store_true',
-                        help='run 99 cases without M099-only tests, always ineligible for a pilot')
+                        help='run 99 cases without M099-only tests; full-scope eligibility remains false')
     parser.add_argument('--ui-root', type=Path)
     parser.add_argument('--ui-python', type=Path)
     parser.add_argument('--dsh-sdk-root', type=Path, help='reviewed local @deepseek-ai SDK directory (offline tests)')

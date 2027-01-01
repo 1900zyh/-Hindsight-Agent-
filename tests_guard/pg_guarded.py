@@ -28,7 +28,7 @@ class Guarded(pg_erasure.OnlineErasure):
     def turn(self, key, text, **kw):
         return HostTurn(self.scope.client, self.scope.client, self.scope.project, key, 'user', text, **kw)
 
-    async def test_M099_default(self):
+    async def test_M020_M099_default(self):
         from hindsight_api.config import get_config
         self.assertEqual(get_config().llm_trace_detail, 'full')
         self.assertTrue(self.engine._llm_recorder._enabled)

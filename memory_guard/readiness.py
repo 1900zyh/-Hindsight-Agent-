@@ -16,6 +16,7 @@ from .experience_receipts import validate_experience_reads
 from .host_timing import _attempt, _opaque
 from .resume_receipts import validate_task_reads
 from .ledger import fingerprint
+from .scope_policy import M099_SUITES, erasure_only
 
 
 _TARGETS = {'top5': .95, 'current': .98, 'task': .95}
@@ -28,6 +29,39 @@ def _full_scope(report):
     # flag must never upgrade a scoped run, even with a malformed inventory.
     return (isinstance(report, dict) and report.get('pilot_eligible', True) is True
             and 'skipped_cases' not in report and 'skipped_suites' not in report)
+
+
+def _without_erasure_scope(report):
+    """Recognize the one explicit exclusion. This never certifies safe results.
+
+    The trusted host selects trial_scope independently of the report. A scoped
+    report stays ineligible for the full trial and for rollout. The shared
+    M020 write-policy checks, including pg_guarded, remain in scope.
+    """
+    valid = (isinstance(report, dict) and report.get('pilot_eligible') is False
+            and type(report.get('skipped_cases')) is list and report['skipped_cases'] == ['M099']
+            and type(report.get('skipped_suites')) is list
+            and report['skipped_suites'] == sorted(M099_SUITES)
+            and isinstance(report.get('scenarios'), dict)
+            and set(report['scenarios']) == _CASES - {'M099'}
+            and isinstance(report.get('results'), dict)
+            and not M099_SUITES.intersection(report['results']))
+    if not valid:
+        return False
+    # A consumer checks executed method names independently of the producer.
+    # Reject malformed inventories before calling the shared classifier.
+    for suite in report['results'].values():
+        if not isinstance(suite, dict):
+            return False
+        if 'tests' not in suite:
+            if 'count' in suite:
+                return False
+            continue  # Standalone diagnostics can only veto readiness.
+        tests = suite['tests']
+        if not isinstance(tests, list) or any(
+                not isinstance(uid, str) or not uid.strip() or erasure_only(uid) for uid in tests):
+            return False
+    return True
 
 
 def _choice_receipt(receipt):
@@ -127,9 +161,13 @@ def _test_index(suites, reasons):
     return index
 
 
-def _regression(report, reasons):
-    if not _full_scope(report):
+def _regression(report, reasons, *, trial_scope='full'):
+    scoped = trial_scope == 'without-erasure' and _without_erasure_scope(report)
+    if trial_scope not in ('full', 'without-erasure') or trial_scope == 'without-erasure' and not scoped:
+        reasons.append('invalid_trial_scope')
+    if not _full_scope(report) and not scoped:
         reasons.append('scoped_report')
+    expected = _CASES - {'M099'} if scoped else _CASES
     scenarios, suites = report.get('scenarios', {}), report.get('results', {})
     if report.get('host_dispatch_verified') is not True or not validate_host_dispatch(suites):
         reasons.append('host_dispatch_incomplete')
@@ -147,7 +185,8 @@ def _regression(report, reasons):
     for case in sorted(_CASES):
         row = scenarios.get(case, {})
         status = row.get('result')
-        counts[status] += 1
+        if case in expected:
+            counts[status] += 1
         if status == '未通过':
             failed.append(case)
         groups = row.get('requires', [])
@@ -174,10 +213,11 @@ def _regression(report, reasons):
     if failed:
         reasons.append('regression_failed')
     totals = report.get('counts', {})
-    if (missing or set(scenarios) != _CASES or dict(counts) != totals
+    pending = set(missing) - ({'M099'} if scoped else set())
+    if (pending or set(scenarios) != expected or dict(counts) != totals
             or any(type(value) is not int for value in totals.values())):
         reasons.append('regression_incomplete')
-    if not missing and not failed and (diagnostic.get('candidate') or any(r['answer'] for r in scenarios.values())):
+    if not pending and not failed and (diagnostic.get('candidate') or any(r['answer'] for r in scenarios.values())):
         batches = [r['responses'] for r in scenarios.values() if r['answer']]
         candidate = diagnostic.get('candidate', {})
         joined = {name: tuple(sum(b[name][field] for b in batches) for field in ('numerator', 'denominator'))
@@ -535,7 +575,7 @@ def _timing(data, pilot, reasons, *, review=None, files=None):
 
 
 def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=False, manifest=None, timing_review=None,
-                     blind_review=None):
+                     blind_review=None, trial_scope='full'):
     """Assess evidence only. No authorization, writes, model calls or deployment.
 
     report is tests_guard.report output. Supply one original checked score_run
@@ -549,6 +589,9 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
     with run_id, candidate, complete and samples. Each timed sample has the
     four planned fields id/client/project/phase, ms and outcome. Ordinary
     attempts include failures. Generation is outside this timing boundary.
+    The trusted host may select trial_scope='without-erasure' for the exact
+    M099 exclusion. This preserves its missing result and blocks rollout.
+    It grants no permission and never overrides a safety stop.
     """
     pilot, rollout = [], []
     if pilot_confirmed is not True:
@@ -558,7 +601,7 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
     files = report.get('files') if isinstance(report, dict) else None
     invalid = (KeyError, AttributeError, TypeError, ValueError, OverflowError)
     try:
-        regression = _regression(report, pilot)
+        regression = _regression(report, pilot, trial_scope=trial_scope)
     except invalid:
         pilot.append('invalid_regression')
     if holdout is None:
@@ -589,6 +632,10 @@ def assess_readiness(report, holdout=None, latency=None, *, pilot_confirmed=Fals
         rollout.append('invalid_timing')
     if pilot:
         rollout.append('pilot_prerequisites_unmet')
-    return dict(regression=regression, ratios=rates, sampling=sampling, latency=timing,
+    unverified = ['M099'] if trial_scope == 'without-erasure' else []
+    if unverified:
+        rollout.append('m099_unverified')
+    return dict(scope=trial_scope if trial_scope in ('full', 'without-erasure') else 'invalid',
+                unverified=unverified, regression=regression, ratios=rates, sampling=sampling, latency=timing,
                 pilot=dict(confirmed=pilot_confirmed is True, ready=not pilot, reasons=sorted(set(pilot))),
                 rollout=dict(ready=not rollout, reasons=sorted(set(rollout))))

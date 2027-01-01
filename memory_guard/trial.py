@@ -36,7 +36,7 @@ from .maintenance import CrossProjectPublication, Maintenance
 from .pages import Pages
 from .privacy import PrivacyStore
 from .reader import _state, stream_verified
-from .readiness import _full_scope, assess_readiness
+from .readiness import _full_scope, _without_erasure_scope, assess_readiness
 from .recovery import _SAFETY_MARKER, _check_safety, _publication_lock, recover_project
 from .retrieval import RecallGate
 
@@ -104,29 +104,38 @@ def _file_set():
             for p in package.rglob('*') if p.suffix in ('.py', '.mjs') and p.is_file()}
 
 
-def _require_evidence(report):
+def _trial_scope(value):
+    if type(value) is not str or value not in ('full', 'without-erasure'):
+        raise ValueError('unknown trial scope')
+    return value
+
+
+def _require_evidence(report, *, trial_scope='full'):
     """Recompute pilot gates from the trusted suite, including negative controls."""
-    if not _full_scope(report):
+    trial_scope = _trial_scope(trial_scope)
+    eligible = _full_scope(report) if trial_scope == 'full' else _without_erasure_scope(report)
+    if not eligible:
         raise PermissionError('scoped report is ineligible for a trial')
     if (report.get('source_checked') is not True or not _file_set().items() <= report.get('files', {}).items()
-            or not assess_readiness(report, pilot_confirmed=True)['pilot']['ready']):
+            or not assess_readiness(report, pilot_confirmed=True, trial_scope=trial_scope)['pilot']['ready']):
         raise PermissionError('missing or failed regression evidence')
     suites = report['results']
-    erasure = summarize_erasure(suites)
-    if erasure['stop'] or encode(report.get('erasure')) != encode(erasure):
-        raise PermissionError('unresolved deletion evidence')
-    controlled = controlled_erasure(suites)
-    if not controlled['verified'] or encode(report.get('controlled_erasure')) != encode(controlled):
-        raise PermissionError('incomplete controlled deletion evidence')
-    early = trace_first_erasure(suites)
-    if not early['verified'] or encode(report.get('trace_first_erasure')) != encode(early):
-        raise PermissionError('incomplete document commit evidence')
-    prevention = database_trace_prevention(suites)
-    if not prevention['verified'] or encode(report.get('database_trace_prevention')) != encode(prevention):
-        raise PermissionError('incomplete database trace evidence')
-    integrated = integrated_erasure(suites)
-    if not integrated['verified'] or encode(report.get('integrated_erasure')) != encode(integrated):
-        raise PermissionError('incomplete integrated erasure evidence')
+    if trial_scope == 'full':
+        erasure = summarize_erasure(suites)
+        if erasure['stop'] or encode(report.get('erasure')) != encode(erasure):
+            raise PermissionError('unresolved deletion evidence')
+        controlled = controlled_erasure(suites)
+        if not controlled['verified'] or encode(report.get('controlled_erasure')) != encode(controlled):
+            raise PermissionError('incomplete controlled deletion evidence')
+        early = trace_first_erasure(suites)
+        if not early['verified'] or encode(report.get('trace_first_erasure')) != encode(early):
+            raise PermissionError('incomplete document commit evidence')
+        prevention = database_trace_prevention(suites)
+        if not prevention['verified'] or encode(report.get('database_trace_prevention')) != encode(prevention):
+            raise PermissionError('incomplete database trace evidence')
+        integrated = integrated_erasure(suites)
+        if not integrated['verified'] or encode(report.get('integrated_erasure')) != encode(integrated):
+            raise PermissionError('incomplete integrated erasure evidence')
     if report.get('drills_verified') is not True or not validate_drills(report.get('drills')):
         raise PermissionError('incomplete supplemental drill evidence')
     if report.get('client_cycles_verified') is not True or not validate_client_cycles(suites):
@@ -259,8 +268,9 @@ class SingleBankTrial:
                 raise RuntimeError('observe baseline first')
             self._phase = 'shadow'
 
-    def proposal(self, report, *, through='recall'):
+    def proposal(self, report, *, through='recall', trial_scope='full'):
         """Bind the host's single authorization to exactly this plan and copy."""
+        trial_scope = _trial_scope(trial_scope)
         self._sync_stop()
         stages = ('read', 'refresh', 'recall')
         stages = stages[:stages.index(through) + 1]
@@ -273,7 +283,8 @@ class SingleBankTrial:
             if self._sources is None or not self._manifest:
                 raise ValueError('no reviewed recall manifest')
             RecallGate(self._ledger, self._sources, self._manifest, branch=self._branch)
-        return dict(scope=asdict(self._scope), bank=self._bank, branch=self._branch, time_zone=self._zone,
+        return dict(scope=asdict(self._scope), trial_scope=trial_scope,
+                    bank=self._bank, branch=self._branch, time_zone=self._zone,
                     decision_recall='recall' in stages and self._allow_decision_recall is not None,
                     stages=stages, pages=sorted(self._pages), limits=[self._worker.daily, self._worker.maximum],
                     manifest=fingerprint([asdict(s) for s in self._manifest]), nonce=self._nonce,
@@ -341,17 +352,17 @@ class SingleBankTrial:
             raise ValueError('backup changed')
         return target / 'ledger.sqlite3'
 
-    def start(self, report, destination, *, export, through='recall'):
+    def start(self, report, destination, *, export, through='recall', trial_scope='full'):
         """export(scope, bank, path) must create the host backup and return Export."""
         with self._lock:
-            plan = self.proposal(report, through=through)
+            plan = self.proposal(report, through=through, trial_scope=trial_scope)
             grant = self._authorization()
             if (type(grant) is not Grant or grant.proposal != fingerprint(plan)
                     or type(grant.version) is not int or grant.version < 1 or not identifier(grant.receipt)):
                 raise PermissionError('explicit authorization for this proposal required')
             self._plan, self._grant, self._starting = plan, grant, True
         try:
-            _require_evidence(report)
+            _require_evidence(report, trial_scope=trial_scope)
             self._check()
             self._backup(destination, export)
             self._verify_backup()
