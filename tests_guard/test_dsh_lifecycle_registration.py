@@ -50,6 +50,17 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertIn('pg_dsh_lifecycle', results)
         self.assertIn('pg_dsh_prepared', results)
 
+    def test_M017_M020_composed_read_suite_and_channel_close_regressions_are_registered(self):
+        calls, results, package, binaries, sdk_root = self.run_registered()
+        self.assertEqual(calls['node']['command'].count('tests_guard/test_dsh_host_reads.mjs'), 1)
+        command = calls['pg_dsh_read']['command']
+        self.assertEqual(command[5:], ['tests_guard.pg_dsh_read', '--pg-bin', str(binaries.resolve()),
+                                     '--package', str(package.resolve()), '--dsh-sdk-root', str(sdk_root.resolve())])
+        self.assertIn('pg_dsh_read', results)
+        no_sdk, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_dsh_read', no_sdk)
+        self.assertNotIn('pg_dsh_read', results)
+
     def test_M020_scoped_runner_keeps_shared_lifecycle_and_write_policy_probes(self):
         calls, results, *_ = self.run_registered(skip_m099=True)
         self.assertIn('--skip-m099', calls['python']['command'])

@@ -7,11 +7,12 @@ An original storage receipt does not qualify a project fact.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import fields
+from dataclasses import asdict, dataclass, fields
+from inspect import isawaitable, iscoroutine
 import json
 
 from .guarded_retain import GuardedRetain
-from .ledger import Ledger, identifier
+from .ledger import Claim, Ledger, encode, fingerprint, identifier, instant
 from .original_outbox import OriginalOutbox, _permitted
 from .prepared_originals import PreparedObservation, PreparedOriginals, _admission
 from .privacy import PrivacyStore
@@ -24,6 +25,30 @@ _OBSERVATION = _DESCRIPTOR | {'state', 'text', 'durable', 'session_id', 'publicR
 _SOURCE = {field.name for field in fields(HostTurn)}
 
 
+@dataclass(frozen=True)
+class UserRevision:
+    """The trusted host's reviewed meaning of one consumed user turn.
+
+    The host confirms object, scope and fact/change/correction intent. This
+    object grants no permission and cannot select event or source identities.
+    """
+    claim: Claim
+    value: str
+    action: str
+    expected: int
+    effective: float | str | None = None
+    reason: str | None = None
+
+    def __post_init__(self):
+        if (type(self.claim) is not Claim or self.action not in ('fact', 'change', 'correct') or
+                type(self.expected) is not int or self.expected < 0 or
+                not isinstance(self.value, str) or not self.value.strip() or len(self.value) > 4096 or
+                self.reason is not None and not isinstance(self.reason, str)):
+            raise ValueError('invalid reviewed user revision')
+        if self.effective is not None:
+            instant(self.effective)
+
+
 class DshHostStorage:
     """Compose existing privacy, preparation and engine handoff components.
 
@@ -31,13 +56,22 @@ class DshHostStorage:
     bindings. is_authorized(admission) must synchronously consult current owner
     permission. Each dispatch additionally requires a live synchronous recheck
     of the parent process binding, shutdown and cancellation state.
+
+    Optional review_correction(turn, admission) is a trusted synchronous review
+    of the confirmed sanitized original. Return one UserRevision, or None only
+    when the review establishes that no local revision is needed. Unresolved
+    meaning or scope must raise so the lifecycle cannot confirm qualification.
     """
 
-    def __init__(self, ledger, sources, *, bank_id, scope_identity, is_authorized):
+    def __init__(self, ledger, sources, *, bank_id, scope_identity, is_authorized,
+                 review_correction=None):
         if not isinstance(ledger, Ledger) or ledger.scope.client != 'dsh':
             raise ValueError('expected a DSH project ledger')
         if not callable(is_authorized):
             raise ValueError('expected a live admission authorization lookup')
+        if review_correction is not None and not callable(review_correction):
+            raise ValueError('expected trusted synchronous correction review')
+        self._review_correction = review_correction
         self.scope = ledger.scope
         self.bank = identifier(bank_id)
         self.scope_identity = identifier(scope_identity)
@@ -90,6 +124,11 @@ class DshHostStorage:
 
         return check
 
+    def check_delivery(self, op, payload, *, recheck):
+        """Recheck current permission at the parent transport output boundary."""
+        admission = self._admission(payload['admission']) if op in ('prepare', 'observe', 'qualify') else None
+        return self._check(recheck, admission)()
+
     async def dispatch(self, op, payload, *, recheck):
         """Handle a trusted host RPC with a fresh, latched permission lookup.
 
@@ -110,6 +149,12 @@ class DshHostStorage:
         try:
             # Snapshot caller-owned objects before the first await.
             payload = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+            if op != 'observe':
+                # Preparation, exclusion, discovery and qualification contain
+                # only synchronous local work. New inputs and privacy controls
+                # must not wait behind a remote retain. Ledger qualification
+                # still uses expected revision and stable event IDs.
+                return await self._dispatch(op, payload, check)
             async with self._serial:
                 if not check():
                     return dict(status='blocked', reason='host_changed', stored=False)
@@ -154,7 +199,7 @@ class DshHostStorage:
             self.outbox.pending(recheck=check)
             return dict(status='excluded', excluded=True, stored=False) if check() else dict(
                 status='blocked', reason='host_changed', stored=False)
-        if op != 'observe':
+        if op not in ('observe', 'qualify'):
             return dict(status='blocked', reason='consumption_unverified' if op == 'store' else
                         'unknown_operation', stored=False)
         if set(payload) != _OBSERVATION:
@@ -179,6 +224,9 @@ class DshHostStorage:
         turn = self.prepared.confirm(payload['turn_id'], observation, recheck=check)
         if turn is None or not check():
             return dict(status='blocked', reason='original_unverified', stored=False)
+        if op == 'qualify':
+            return self._qualify(turn, admission, check, lambda: self.prepared.confirm(
+                payload['turn_id'], observation, recheck=check) == turn)
         receipt = self.outbox.enqueue(turn, recheck=check)
         if receipt.get('status') not in ('pending', 'duplicate'):
             return dict(receipt, stored=False)
@@ -187,3 +235,54 @@ class DshHostStorage:
         if not stored and receipt.get('status') in ('retained', 'duplicate'):
             return dict(status='review', reason='host_changed', stored=False)
         return dict(receipt, stored=stored)
+
+    def _qualify(self, turn, admission, check, revalidate):
+        """Commit reviewed local meaning without calling the engine.
+
+        The lifecycle awaits this local stage before allowing the next read.
+        Ordinary original storage does not invoke correction review implicitly.
+        Repeating the exact turn and review preserves the same ledger event.
+        """
+        base = dict(turn_id=turn.turn_id, source_version=turn.version, stored=False)
+        if self._review_correction is None:
+            return dict(base, status='not_configured', qualified=True, changed=False)
+        if not check():
+            return dict(base, status='blocked', qualified=False, reason='host_changed')
+        reviewed = self._review_correction(turn, dict(admission))
+        if isawaitable(reviewed):
+            if iscoroutine(reviewed):
+                reviewed.close()
+            raise TypeError('expected synchronous correction review')
+        if not check():
+            return dict(base, status='blocked', qualified=False, reason='host_changed')
+        if not revalidate():
+            return dict(base, status='blocked', qualified=False, reason='original_unverified')
+        if reviewed is None:
+            return dict(base, status='no_change', qualified=True, changed=False)
+        if type(reviewed) is not UserRevision:
+            raise TypeError('expected a reviewed user revision')
+        data = asdict(reviewed)
+        key = turn_key(turn.project, turn.turn_id)
+        parents = tuple(turn_key(turn.project, parent) for parent in turn.sources)
+        with PrivacyStore(self.policy, 'dsh') as policy:
+            guarded = policy.guard(key, data, record=turn.record and not turn.withdrawn,
+                sources=parents, sensitive=turn.sensitive, subagent=turn.subagent,
+                source_client=turn.source_client, session_client=turn.session_client)
+            if guarded is None or encode(guarded) != encode(data) or not check():
+                return dict(base, status='blocked', qualified=False, reason='review_unavailable')
+            turn_ref = policy.turn_ref(key)
+        # The final permission lookup and local commit have no await between
+        # them. Ledger independently checks privacy and REQUIRED evidence types.
+        if not check():
+            return dict(base, status='blocked', qualified=False, reason='host_changed')
+        event = 'dsh-user-' + fingerprint([self.scope.client, self.scope.project, turn_ref, turn.version])
+        revision = self.ledger.record(reviewed.claim, event_id=event, source='user-turn-' + turn_ref,
+            kind='user', value=reviewed.value, action=reviewed.action, expected=reviewed.expected,
+            effective=reviewed.effective, reason=reviewed.reason, source_scope=self.scope,
+            turn_ref=turn_ref, fragment=fingerprint(turn.text))
+        if not check():
+            # A committed local transaction is not a rollback. Preserve its
+            # event identity for later fresh-authorized reconciliation.
+            return dict(base, status='review', qualified=False, reason='host_changed')
+        return dict(base, status='qualified', qualified=True, changed=True,
+                    revision=revision, event_id=event)

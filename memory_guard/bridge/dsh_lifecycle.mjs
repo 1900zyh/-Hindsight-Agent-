@@ -27,18 +27,21 @@ const originalText = content => {
 // request is a private, parent-owned transport. The parent independently fixes
 // storage scope and rechecks its live grant at every commit and await boundary.
 export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession, project, cwd, scopeStamp,
-  identity, request, isAuthorized, reviewOriginal, onMemoryFailure = () => {} }) {
+  identity, request, isAuthorized, reviewOriginal, onMemoryFailure = () => {}, qualifyOriginals = false }) {
   if (!ctx || typeof ctx.on !== 'function' || typeof ctx.sessionPersistence?.open !== 'function' ||
       typeof ctx.sessions?.flush !== 'function' || typeof request !== 'function' ||
       typeof identity !== 'function' || typeof isAuthorized !== 'function' ||
       typeof reviewOriginal !== 'function' || typeof onMemoryFailure !== 'function' ||
-      ownerPrimarySession !== true || !agent?.session) throw new TypeError('Expected trusted DSH host services')
+      ownerPrimarySession !== true || typeof qualifyOriginals !== 'boolean' || !agent?.session) throw new TypeError('Expected trusted DSH host services')
   required(project); required(cwd); required(scopeStamp)
   const session = agent.session, sessionId = required(session.header?.id)
   const original = value => value?.[Symbol.for('cordis.original')] ?? value
   const persistence = original(ctx.sessionPersistence), sessions = original(ctx.sessions)
   const active = new Set(), descriptors = new Map()
-  let state = 'new', generation = 0, binding, offDispose, startup, recovery, closing
+  const qualifications = new Map()
+  const reviewedInputs = new Map()
+  let qualificationRevision = 0
+  let state = 'new', generation = 0, binding, offDispose, offConsumed, startup, recovery, closing
   const counts = { discovered: 0, publicReads: 0, consumed: 0, queued: 0, changed: 0, removed: 0, review: 0, stored: 0 }
   const report = code => { try { synchronous(() => onMemoryFailure(code)) } catch {} }
   function check(admission, signal, epoch = generation) {
@@ -112,17 +115,25 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
     for (const flag of ['record', 'withdrawn', 'subagent', 'temporary', 'project_only', 'quoted', 'chunked']) source[flag] = policy[flag]
     return { source, admission }
   }
-  async function inspect(item, guard, signal) {
+  async function inspect(item, guard, signal, qualifyOnly = false) {
     guard()
-    const handle = await ctx.sessionPersistence.open(item.admission.session_id, 'read')
+    let stage = 'open'
+    let handle
     let log
     try {
+      handle = await ctx.sessionPersistence.open(item.admission.session_id, 'read')
       guard()
+      stage = 'read'
       const read = await handle.read()
       guard()
+      stage = 'clone'
       log = structuredClone({ header: handle.header, inheritedEventCount: handle.inheritedEventCount, events: read.events })
+      stage = 'scope'
       if (identity('dsh', project, log.header?.cwd) !== scopeStamp) throw new Error('Persisted session scope changed')
-    } finally { await handle.close() }
+    } catch (error) {
+      report('original_log_' + stage + '_unconfirmed')
+      throw error
+    } finally { if (handle) await handle.close() }
     guard()
     const folded = foldPreparedMessage(log, { ...item.admission, source_version: item.source_version,
       message_digest: item.message_digest })
@@ -132,13 +143,58 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
     const observation = { ...item, state: folded.state, text: originalText(folded.message.content),
       durable: true, session_id: log.header.id, publicRead: true, observed_sequence: folded.sequence,
       eventCount: log.events.length, inheritedEventCount: log.inheritedEventCount }
-    const result = await rpc('observe', observation, guard, signal)
+    const result = await rpc(qualifyOnly ? 'qualify' : 'observe', observation, guard, signal)
+    if (qualifyOnly) {
+      if (result?.qualified !== true || result.turn_id !== item.turn_id ||
+          result.source_version !== item.source_version) throw new Error('Local original review unconfirmed')
+      return result
+    }
     if (result?.stored !== true || result.turn_id !== item.turn_id || result.source_version !== item.source_version) {
       return { stored: false, status: ['review', 'blocked', 'busy', 'conflict', 'excluded'].includes(result?.status)
         ? result.status : 'review', turn_id: item.turn_id, source_version: item.source_version }
     }
     counts.stored++
     return result
+  }
+  function qualify(item, signal) {
+    let phase = 'permission'
+    const work = operation(item.admission, signal, async (guard, currentSignal) => {
+      // Only persisted consumption can release a local user correction.
+      phase = 'flush'
+      const flushed = await ctx.sessions.flush(session)
+      guard()
+      if (flushed !== true) throw new Error('Consumption persistence unavailable')
+      phase = 'inspect'
+      const result = await inspect(item, guard, currentSignal, true)
+      if (result.qualified !== true) throw new Error('Consumed original review unavailable')
+      return result
+    })
+    qualifications.set(item.turn_id, work)
+    qualificationRevision++
+    void work.catch(() => report('local_review_' + phase + '_unconfirmed'))
+    return work
+  }
+  async function beforeRead({ signal } = {}) {
+    check(null, signal)
+    if (!qualifyOriginals) return
+    const epoch = generation
+    // Registered synchronously at the actual user/message event. Remote
+    // extraction and document delivery are outside this local review barrier.
+    let abort
+    try {
+      const cancelled = new Promise((_, reject) => {
+        abort = () => reject(new Error('Memory read cancelled'))
+        signal?.addEventListener('abort', abort, { once: true })
+        if (signal?.aborted) abort()
+      })
+      let observed
+      do {
+        observed = qualificationRevision
+        await Promise.race([Promise.all([...qualifications.values()]), cancelled])
+        check(null, signal, epoch)
+      } while (observed !== qualificationRevision)
+      check(null, signal, epoch)
+    } finally { signal?.removeEventListener('abort', abort) }
   }
   function recover({ signal: requestedSignal } = {}) {
     // One caller owns a recovery operation and its cancellation signal. A
@@ -161,6 +217,16 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
         try { check(item.admission, signal); permitted = true } catch {}
         if (!permitted) { outcomes.push({ turn_id: item.turn_id, stored: false, status: 'unauthorized' }); continue }
         try {
+          if (qualifyOriginals) {
+            // Historical queued, edited and removed inputs have no local
+            // fact effect. Let the same complete log fold decide first.
+            const localWork = operation(item.admission, signal, (live, childSignal) => inspect(item, live, childSignal, true))
+            qualifications.set(item.turn_id, localWork)
+            qualificationRevision++
+            void localWork.catch(() => {})
+            const local = await localWork
+            if (local.qualified !== true) { outcomes.push(local); continue }
+          }
           outcomes.push(await operation(item.admission, signal, (live, childSignal) => inspect(item, live, childSignal)))
         } catch {
           // A single uncertain handoff or unreadable historical log remains
@@ -183,8 +249,11 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
     binding?.dispose()
     for (const entry of active) entry.abort.abort()
     descriptors.clear()
+    reviewedInputs.clear()
     try { offDispose?.() } catch { report('lifecycle_listener_cleanup_failed') }
+    try { offConsumed?.() } catch { report('lifecycle_listener_cleanup_failed') }
     offDispose = undefined
+    offConsumed = undefined
   }
   function start() {
     if (startup) return startup
@@ -194,7 +263,14 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
       check()
       binding = bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySession, project, cwd, scopeStamp, identity,
         isAuthorized(admission) { try { check(admission); return true } catch { return false } },
-        reviewOriginal(input, message) { check(); return synchronous(() => reviewOriginal(input, message)) },
+        reviewOriginal(input, message) {
+          check()
+          // This records only that the authenticated owner input must finish
+          // its local review. A failed preparation can still be consumed by
+          // the SDK, so it must not silently bypass the next read barrier.
+          reviewedInputs.set(JSON.stringify([sessionId, message.id]), 'pending')
+          return synchronous(() => reviewOriginal(input, message))
+        },
         prepareOriginal(input, message, approval) {
           const payload = sourceFor(input, message, approval)
           return operation(payload.admission, null, async (guard, signal) => {
@@ -215,6 +291,12 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
             if (!item || item.source_version !== payload.source.version || !isDeepStrictEqual(item.admission, payload.admission)) {
               throw new Error('Original preparation unavailable')
             }
+            if (qualifyOriginals) {
+              const local = qualifications.get(item.turn_id)
+              if (!local) throw new Error('Consumed original review unavailable')
+              await local
+              guard()
+            }
             return inspect(item, guard, childSignal)
           })
         },
@@ -224,10 +306,32 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
           return operation(null, null, async (guard, signal) => {
             const result = await rpc('excluded', payload, guard, signal)
             if (result?.excluded !== true) throw new Error('Original exclusion unconfirmed')
+            reviewedInputs.set(payload.source.turn_id, 'excluded')
           })
         },
         onMemoryFailure: report,
       })
+      if (qualifyOriginals) {
+        offConsumed = ctx.on('session/event', (eventSession, event) => {
+          if (eventSession !== session || event?.type !== 'user/message') return
+          const turnId = JSON.stringify([sessionId, event.data?.id])
+          const item = descriptors.get(turnId)
+          if (!item && (!reviewedInputs.has(turnId) || reviewedInputs.get(turnId) === 'excluded')) return
+          try {
+            if (!item) throw new Error('Consumed input preparation unavailable')
+            check(item.admission)
+            if (preparedMessageDigest(event.data) !== item.message_digest) throw new Error('Consumed input changed')
+            qualify(item, binding.consumptionSignal(item.admission))
+          } catch {
+            report('local_review_registration_unconfirmed')
+            const failed = Promise.reject(new Error('Consumed original review unavailable'))
+            qualifications.set(turnId, failed)
+            qualificationRevision++
+            void failed.catch(() => {})
+          }
+        })
+        if (typeof offConsumed !== 'function') throw new TypeError('Expected removable consumption listener')
+      }
       offDispose = ctx.on('agent/disposed', disposedAgent => { if (disposedAgent === agent) revoke() })
       if (typeof offDispose !== 'function') throw new TypeError('Expected removable host lifecycle listener')
       const outcomes = await recover()
@@ -260,6 +364,6 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
   }
   function status() { return Object.freeze({ state, generation, pending: active.size, ...counts,
     intake: binding?.status() ?? null }) }
-  return Object.freeze({ start, recover, flush, revoke, shutdown, status,
+  return Object.freeze({ start, recover, flush, beforeRead, revoke, shutdown, status,
     acceptance: requestId => binding?.acceptance(requestId) ?? Object.freeze({ state: 'unknown' }) })
 }

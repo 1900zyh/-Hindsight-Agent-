@@ -45,10 +45,18 @@ class DshHostRuntime:
     """
 
     def __init__(self, storage, *, node_executable, bootstrap, bootstrap_options,
-                 cwd, env, is_authorized, timeout=30, max_frame=1048576):
+                 cwd, env, is_authorized, timeout=30, max_frame=1048576, memory_reads=None):
         from .dsh_storage import DshHostStorage
         if not isinstance(storage, DshHostStorage):
             raise TypeError('expected bound DSH storage')
+        if memory_reads is not None:
+            from .dsh_reads import DshHostReads
+            if (type(memory_reads) is not DshHostReads or memory_reads.ledger is not storage.ledger or
+                    memory_reads.scope != storage.scope or memory_reads.bank != storage.bank or
+                    memory_reads.engine is not storage.writer.engine or
+                    memory_reads.request_context is not storage.writer.request):
+                raise ValueError('expected the same fixed DSH memory binding')
+        self.memory_reads = memory_reads
         self.storage = storage
         self.node = self._file(node_executable)
         self.bootstrap = self._file(bootstrap)
@@ -98,6 +106,8 @@ class DshHostRuntime:
     def _invalidate(self):
         self._active = False
         self._epoch += 1
+        if self.memory_reads is not None:
+            self.memory_reads.close()
         for row in tuple(self._requests.values()):
             row['cancelled'] = True
             row['task'].cancel()
@@ -107,12 +117,14 @@ class DshHostRuntime:
         if self._ready is not None and not self._ready.done():
             self._ready.set_exception(HostUnavailable('DSH startup unconfirmed'))
 
-    async def _send(self, value):
+    async def _send(self, value, *, recheck=None):
         data = (json.dumps(dict(value, nonce=self._nonce), ensure_ascii=False,
                            separators=(',', ':'), allow_nan=False) + '\n').encode('utf8')
         if len(data) > self.max_frame:
             raise HostUnavailable('DSH frame exceeds configured limit')
         async with self._write_lock:
+            if recheck is not None and not _strict_permission(recheck):
+                raise HostUnavailable('DSH output permission changed')
             if self.child is None or self.child.returncode is not None or self.child.stdin.is_closing():
                 raise HostUnavailable('DSH channel unavailable')
             self.child.stdin.write(data)
@@ -162,16 +174,35 @@ class DshHostRuntime:
     async def _storage(self, identifier, operation, payload, epoch, row):
         def recheck():
             return not row['cancelled'] and self._current(epoch)
+        result = None
+        def discard_read():
+            if operation == 'read' and self.memory_reads is not None:
+                self.memory_reads.discard_delivery(result)
         try:
-            result = await self.storage.dispatch(operation, payload, recheck=recheck)
+            if operation == 'read':
+                if (self.memory_reads is None or set(payload) != {'scope', 'operation', 'query'}):
+                    raise HostUnavailable('DSH memory reader unavailable')
+                result = await self.memory_reads.request(payload['scope'], payload['operation'],
+                                                         payload['query'], recheck=recheck)
+            else:
+                result = await self.storage.dispatch(operation, payload, recheck=recheck)
             if not recheck():
                 raise HostUnavailable('DSH permission changed')
-            await self._send(dict(kind='storage-result', id=identifier, operation=operation, result=result))
+            def can_deliver():
+                if not recheck():
+                    return False
+                if operation == 'read':
+                    return self.memory_reads.check_delivery(payload['scope'], result, recheck=recheck)
+                return self.storage.check_delivery(operation, payload, recheck=recheck)
+            await self._send(dict(kind='storage-result', id=identifier, operation=operation, result=result),
+                             recheck=can_deliver)
         except asyncio.CancelledError:
+            discard_read()
             # A write may have reached the engine. The durable outbox remains
             # responsible for later read-only reconciliation. Never claim undo.
             raise
         except Exception:
+            discard_read()
             if self._active and not row['cancelled'] and self.child.returncode is None:
                 try:
                     await self._send(dict(kind='storage-result', id=identifier, operation=operation, failed=True))
@@ -193,7 +224,7 @@ class DshHostRuntime:
                     identifier, operation = value.get('id'), value.get('operation')
                     if (not self._active or type(identifier) is not int or
                             identifier != self._storage_sequence + 1 or
-                            operation not in ('pending', 'prepare', 'observe', 'excluded', 'status') or
+                            operation not in ('pending', 'prepare', 'qualify', 'observe', 'excluded', 'status', 'read') or
                             not isinstance(value.get('payload'), dict)):
                         raise HostUnavailable('DSH storage request rejected')
                     self._storage_sequence = identifier

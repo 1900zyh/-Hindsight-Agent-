@@ -11,11 +11,22 @@ const services = ['dsh-session-data-persisted', 'dsh-session-store', 'dsh-sessio
   'dsh-system-prompt', 'dsh-tools', 'dsh-tool-registry-native', 'dsh-agent-loop']
 const text = value => [{ type: 'text', text: value }]
 
+export function checkMemoryMessages(messages) {
+  const owned = messages.filter(row => row.source?.kind === 'plugin:hindsight')
+  const injections = owned.filter(row => row.source.form === 'recall')
+  for (const retired of owned.filter(row => row.source.form !== 'recall')) {
+    assert.deepEqual(retired.source, { kind: 'plugin:hindsight', form: 'retired-recall' })
+    assert.equal(retired.role, 'user')
+    assert.deepEqual(retired.content, text('此前召回上下文已停用。'))
+  }
+  return injections
+}
+
 export function checkInput(messages, id, query) {
   const latest = messages.findLast(row => row.source?.kind === 'user')
   assert.equal(latest?.source.rpcId, id)
   assert.deepEqual(latest.content, text(query))
-  const injections = messages.filter(row => row.source?.kind === 'plugin:hindsight')
+  const injections = checkMemoryMessages(messages)
   assert.equal(injections.length, 1, 'missing or repeated recall at model input')
   const [message] = injections
   assert.ok(messages.indexOf(message) > messages.indexOf(latest))

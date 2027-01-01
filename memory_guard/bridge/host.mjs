@@ -7,12 +7,20 @@ let sequence = 0
 let bound
 let busy = false
 let closed = false
+let activeRead
 class RejectedRead extends Error {}
 
 // For a DSH plugin in the host process. One reader per serial channel.
 export function bind(callback) {
   if (typeof callback !== 'function' || bound || busy || closed || process.send) throw new QueryFailure()
   bound = callback
+}
+
+// The host owns channel lifetime. A closed channel cannot be rebound.
+export function close() {
+  closed = true
+  activeRead?.abort()
+  bound = undefined
 }
 
 // Codex children only use the IPC channel inherited from their supervisor.
@@ -41,13 +49,16 @@ let cleanup
 async function dispatch(target, operation, query) {
   const { client, project, home, branch, zone } = target
   const scope = { client, project, home, branch, zone }
+  const abort = new AbortController()
+  activeRead = abort
   let timer
   try {
     const data = await Promise.race([
-      bound ? Promise.resolve().then(() => bound(scope, operation, query)).catch(() => { throw new RejectedRead() })
+      bound ? Promise.resolve().then(() => bound(scope, operation, query, { signal: abort.signal })).catch(() => { throw new RejectedRead() })
         : parent(scope, operation, query),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new QueryFailure(true)), 4000) }),
     ])
+    if (closed || abort.signal.aborted) throw new QueryFailure()
     if (!Number.isSafeInteger(data?.revision) || data.revision < 0 || typeof data.context !== 'string' ||
         Buffer.byteLength(data.context) > 1800 || data.error ||
         (operation === 'context' && (typeof data.answer !== 'string' || typeof data.method !== 'string' || !data.method)) ||
@@ -62,6 +73,8 @@ async function dispatch(target, operation, query) {
     throw error instanceof QueryFailure ? error : new QueryFailure()
   } finally {
     clearTimeout(timer)
+    abort.abort()
+    if (activeRead === abort) activeRead = undefined
     cleanup?.()
     cleanup = undefined
   }
@@ -70,7 +83,11 @@ async function dispatch(target, operation, query) {
 async function read(client, cwd, mode, query, _call, binding) {
   if (busy || closed) throw new QueryFailure()
   busy = true
-  try { return await readContext(client, cwd, mode, query, dispatch, binding) }
+  try {
+    const result = await readContext(client, cwd, mode, query, dispatch, binding)
+    if (closed) throw new QueryFailure()
+    return result
+  }
   finally { busy = false }
 }
 

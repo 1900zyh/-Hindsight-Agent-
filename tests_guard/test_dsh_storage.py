@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from memory_guard import Ledger, Scope
-from memory_guard.dsh_storage import DshHostStorage
+from memory_guard import Claim, Ledger, Scope
+from memory_guard.dsh_storage import DshHostStorage, UserRevision
 from memory_guard.guarded_retain import GuardedRetain
 from memory_guard.privacy import PrivacyStore
 from memory_guard.turns import HostTurn, turn_key
@@ -262,6 +262,190 @@ class DshStorageTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 DshHostStorage(ledger, self.sources, bank_id=bank, scope_identity='scope52',
                                is_authorized=authorize)
+
+    async def qualify(self, review, *, payload=None):
+        storage = DshHostStorage(self.ledger, self.sources, bank_id='selected',
+            scope_identity='scope52', is_authorized=lambda admission: self.authorized,
+            review_correction=review)
+        return await self.dispatch('qualify', payload or await self.observation(), storage=storage)
+
+    async def test_M020_qualify_commits_reviewed_fact_without_engine_or_outbox(self):
+        claim = Claim('driver', 'version')
+        seen = []
+        def review(turn, admission):
+            seen.append((turn, admission))
+            return UserRevision(claim, '7', 'fact', 0)
+        receipt = await self.qualify(review)
+        self.assertEqual(receipt['status'], 'qualified')
+        self.assertTrue(receipt['qualified'])
+        self.assertFalse(receipt['stored'])
+        self.assertEqual(self.ledger.resolve(claim)['value'], '7')
+        self.assertEqual(seen, [(self.turn, self.admission)])
+        self.assertEqual(self.storage.writer.calls, 0)
+        self.assertEqual(self.storage.outbox.status(), dict(pending=0, review=0, stored=0, excluded=0))
+
+    async def test_M020_qualification_replay_after_reopen_uses_same_event_and_content(self):
+        claim = Claim('driver', 'version')
+        self.ledger.record(claim, event_id='old', source='old', kind='world', value='6')
+        payload = await self.observation()
+        first = await self.qualify(lambda *_: UserRevision(claim, '7', 'correct', 1), payload=payload)
+        self.assertEqual(first['revision'], 2)
+        second = await self.qualify(lambda *_: UserRevision(claim, '7', 'correct', 2), payload=payload)
+        self.assertEqual(second['revision'], 2)
+        self.assertEqual(second['event_id'], first['event_id'])
+        self.assertEqual(self.ledger.revision, 2)
+        for proposal in [UserRevision(claim, '8', 'correct', 2),
+                         UserRevision(Claim('panel', 'version'), '7', 'correct', 2)]:
+            self.assertFalse((await self.qualify(lambda *_: proposal, payload=payload)).get('qualified', False))
+        self.assertEqual(self.ledger.resolve(claim)['value'], '7')
+        with self.ledger.connect() as db:
+            rows = db.execute('SELECT payload FROM events WHERE id=?', (first['event_id'],)).fetchall()
+        with PrivacyStore(self.storage.policy, 'dsh') as policy:
+            expected = policy.turn_ref(turn_key(self.scope.project, self.turn.turn_id))
+        self.assertEqual(json.loads(rows[0][0])['turn_ref'], expected)
+
+    async def test_M020_user_correction_disables_old_value_and_enqueues_pages_without_verifying_them(self):
+        from memory_guard.pages import Pages
+        claim = Claim('driver', 'version')
+        pages = Pages(self.ledger)
+        pages.register('release', [claim])
+        self.ledger.record(claim, event_id='old', source='old', kind='world', value='6')
+        receipt = await self.qualify(lambda *_: UserRevision(claim, '7', 'correct', 1))
+        progress = pages.progress(receipt['event_id'])
+        self.assertTrue(progress['saved'])
+        self.assertTrue(progress['old_disabled'])
+        self.assertFalse(progress['pages_verified'])
+        self.assertEqual(self.ledger.resolve(claim)['value'], '7')
+        self.assertEqual([(row['page'], row['rev'], row['state']) for row in progress['jobs']],
+                         [('release', 2, 'pending')])
+
+    async def test_M020_no_change_and_unconfigured_are_explicit_local_noops(self):
+        payload = await self.observation()
+        none = await self.qualify(lambda *_: None, payload=payload)
+        self.assertEqual((none['status'], none['qualified'], none['changed']), ('no_change', True, False))
+        absent = await self.dispatch('qualify', payload)
+        self.assertEqual((absent['status'], absent['qualified'], absent['changed']),
+                         ('not_configured', True, False))
+        self.assertEqual(self.ledger.revision, 0)
+
+    async def test_M020_qualify_reuses_consumed_and_current_permission_checks(self):
+        seen = []
+        def review(*args):
+            seen.append(args)
+            return UserRevision(Claim('driver', 'version'), '7', 'fact', 0)
+        payload = await self.observation()
+        for name, value in [('state', 'queued'), ('state', 'changed'), ('state', 'removed'),
+                            ('durable', False), ('publicRead', False), ('sequence', 8),
+                            ('text', 'replacement'), ('message_digest', '0' * 64)]:
+            result = await self.qualify(review, payload=dict(payload, **{name:value}))
+            self.assertFalse(result.get('qualified', False))
+        self.authorized = False
+        self.assertFalse((await self.qualify(review, payload=payload)).get('qualified', False))
+        self.assertEqual(seen, [])
+        self.assertEqual(self.ledger.revision, 0)
+
+    async def test_M020_review_is_synchronous_and_checks_revocation_before_commit(self):
+        claim = Claim('driver', 'version')
+        async def asynchronous(*_):
+            return UserRevision(claim, '7', 'fact', 0)
+        self.assertFalse((await self.qualify(asynchronous)).get('qualified', False))
+        self.assertFalse((await self.qualify(lambda *_: {'claim': asdict(claim), 'value': '7'})).get('qualified', False))
+        def revoked(*_):
+            self.authorized = False
+            return UserRevision(claim, '7', 'fact', 0)
+        self.assertFalse((await self.qualify(revoked)).get('qualified', False))
+        self.assertEqual(self.ledger.revision, 0)
+
+    async def test_M020_privacy_exclusion_after_review_prevents_local_revision(self):
+        def excluded(*_):
+            with PrivacyStore(self.storage.policy, 'dsh') as policy:
+                policy.block(turn_key(self.scope.project, self.turn.turn_id))
+            return UserRevision(Claim('driver', 'version'), '7', 'fact', 0)
+        self.assertFalse((await self.qualify(excluded)).get('qualified', False))
+        self.assertEqual(self.ledger.revision, 0)
+
+    async def test_M020_policy_replacement_during_review_does_not_supply_new_permission(self):
+        def replacement(*_):
+            self.storage.policy.rename(self.storage.policy.with_name('previous-privacy.sqlite3'))
+            with PrivacyStore(self.storage.policy, 'dsh'):
+                pass
+            return UserRevision(Claim('driver', 'version'), '7', 'fact', 0)
+        result = await self.qualify(replacement)
+        self.assertFalse(result.get('qualified', False))
+        self.assertEqual(self.ledger.revision, 0)
+
+    async def test_M020_special_evidence_and_stale_expected_revision_remain_rejected(self):
+        from memory_guard.ledger import REQUIRED
+        for attribute in REQUIRED:
+            result = await self.qualify(lambda *_: UserRevision(Claim('driver', attribute), '7', 'fact', 0))
+            self.assertFalse(result.get('qualified', False))
+        result = await self.qualify(lambda *_: UserRevision(Claim('driver', 'version'), '7', 'fact', 9))
+        self.assertFalse(result.get('qualified', False))
+        self.assertEqual(self.ledger.revision, 0)
+
+    async def test_M020_later_exclusion_hides_qualified_local_fact(self):
+        claim = Claim('driver', 'version')
+        self.assertTrue((await self.qualify(lambda *_: UserRevision(claim, '7', 'fact', 0)))['qualified'])
+        self.assertEqual(self.ledger.resolve(claim)['status'], 'verified')
+        with PrivacyStore(self.storage.policy, 'dsh') as policy:
+            policy.block(turn_key(self.scope.project, self.turn.turn_id))
+        self.assertEqual(self.ledger.resolve(claim)['status'], 'unverified')
+
+    async def test_M020_user_revision_requires_explicit_supported_action_and_expected(self):
+        claim = Claim('driver', 'version')
+        for changes in [dict(action='withdraw'), dict(expected=True), dict(expected=-1),
+                        dict(claim={'subject': 'driver', 'attribute': 'version'}), dict(value=''),
+                        dict(effective='2027-01-01'), dict(reason=True)]:
+            fields = dict(claim=claim, value='7', action='fact', expected=0)
+            with self.assertRaises(ValueError):
+                UserRevision(**dict(fields, **changes))
+
+    async def test_M020_local_qualification_does_not_wait_for_pending_remote_storage(self):
+        payload = await self.observation()
+        self.storage._review_correction = lambda *_: UserRevision(Claim('driver', 'version'), '7', 'fact', 0)
+        self.storage.writer.pause = True
+        running = asyncio.create_task(self.dispatch('observe', payload))
+        await self.storage.writer.started.wait()
+        try:
+            next_input = deepcopy(self.prepare)
+            next_input['source']['text'] = 'new user correction53'
+            next_input['source']['turn_id'] = json.dumps(['session52', 'next-message53'], separators=(',', ':'))
+            next_input['admission']['message_id'] = 'next-message53'
+            next_input['admission']['request_id'] = 'next-request53'
+            next_input['message_digest'] = hashlib.sha256(b'next actual SDK message53').hexdigest()
+            prepared = await asyncio.wait_for(self.dispatch('prepare', next_input), 1)
+            self.assertEqual(prepared['status'], 'prepared')
+            items = (await asyncio.wait_for(self.dispatch('pending'), 1))['items']
+            item, = [item for item in items if item['turn_id'] == next_input['source']['turn_id']]
+            observation = dict(item, state='consumed', text=next_input['source']['text'], durable=True,
+                session_id='session52', publicRead=True, observed_sequence=7, eventCount=8, inheritedEventCount=0)
+            qualified = await asyncio.wait_for(self.dispatch('qualify', observation), 1)
+            self.assertTrue(qualified['qualified'])
+            self.assertFalse(running.done())
+            self.assertEqual(self.ledger.resolve(Claim('driver', 'version'))['value'], '7')
+        finally:
+            self.storage.writer.release.set()
+            self.assertTrue((await running)['stored'])
+
+    async def test_M020_exclusion_during_remote_storage_never_reports_saved(self):
+        payload = await self.observation()
+        self.storage.writer.pause = True
+        running = asyncio.create_task(self.dispatch('observe', payload))
+        await self.storage.writer.started.wait()
+        try:
+            control = {name:self.prepare[name] for name in ('source', 'admission')}
+            control = deepcopy(control)
+            control['source']['record'] = False
+            excluded = await asyncio.wait_for(self.dispatch('excluded', control), 1)
+            self.assertTrue(excluded['excluded'])
+            self.assertFalse(running.done())
+            self.assertEqual((await self.dispatch('pending'))['items'], [])
+        finally:
+            self.storage.writer.release.set()
+        result = await running
+        self.assertFalse(result['stored'])
+        self.assertIn(result['status'], ('review', 'excluded'))
+        self.assertEqual(self.storage.outbox.status()['stored'], 0)
 
 
 if __name__ == '__main__':

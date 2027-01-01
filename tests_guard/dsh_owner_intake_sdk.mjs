@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { setImmediate } from 'node:timers/promises'
+import { checkMemoryMessages } from './pg_dsh_sdk.mjs'
 
 const [repo, sdk, upstream, python, output, moduleOverride] = process.argv.slice(2)
 assert.ok(repo && sdk && upstream && python && output)
@@ -65,7 +66,7 @@ try {
   ctx.provide('llm', { async prepareCall(config) { return { config, adapterDefaults: {}, async *stream({ messages }) {
     try {
     result.scriptedCalls++
-    const recalls = messages.filter(row => row.source?.kind === 'plugin:hindsight')
+    const recalls = checkMemoryMessages(messages)
     assert.equal(recalls.length, 1)
     const context = recalls[0].content.map(part => part.text ?? '').join('\n')
     result.modelInputChecks.push({ phase: result.scriptedCalls, manual: context.includes('MANUAL_KEEP'), automatic: context.includes('SDK_AUTO') })

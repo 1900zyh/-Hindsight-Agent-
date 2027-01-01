@@ -5,6 +5,7 @@ import { isAbsolute } from 'node:path'
 import { realpathSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { createDshLifecycle } from './dsh_lifecycle.mjs'
+import { bind as bindHostReader, close as closeHostReader } from './host.mjs'
 
 const args = process.argv.slice(2)
 if (args.length !== 2 || args[0] !== '--bootstrap' || !isAbsolute(args[1])) {
@@ -19,6 +20,17 @@ let maxFrame = 1048576, storageSequence = 0, commandSequence = 0
 const storage = new Map(), commands = new Map(), tasks = new Set(), retired = new Set()
 const lifetime = new AbortController()
 let closingWork
+let readerBound = false
+
+function bindMemoryReader() {
+  if (readerBound || closing) throw new Error('Memory reader binding unavailable')
+  bindHostReader(async (scope, operation, query, { signal }) => {
+    if (closing || !lifecycle) throw new Error('DSH lifecycle unavailable')
+    await lifecycle.beforeRead({ signal })
+    return request('read', { scope, operation, query: query ?? '' }, { signal })
+  })
+  readerBound = true
+}
 
 function emit(value) {
   const data = JSON.stringify({ ...value, nonce }) + '\n'
@@ -101,6 +113,7 @@ async function finish(error = false) {
   if (closingWork) return closingWork
   closing = true
   failed ||= error
+  closeHostReader()
   stopRequests()
   try { lifecycle?.revoke() } catch {}
   closingWork = (async () => {
@@ -179,10 +192,10 @@ try {
   if (!closing) {
     const module = await import(pathToFileURL(bootstrap).href)
     if (typeof module.createHost !== 'function') throw new Error('Expected createHost export')
-    host = await module.createHost(options)
+    host = await module.createHost(options, Object.freeze({ bindMemoryReader }))
     if (closing) await host?.close?.()
     else {
-      lifecycle = createDshLifecycle({ ...host, request })
+      lifecycle = createDshLifecycle({ ...host, request, qualifyOriginals: readerBound || host.qualifyOriginals === true })
       const recovery = await lifecycle.start()
       if (!closing) await emit({ kind: 'ready', result: { recovery, status: lifecycle.status() } })
     }

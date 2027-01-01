@@ -60,6 +60,7 @@ function fixture(t, options = {}) {
     signal.throwIfAborted()
     if (op === 'pending') return { status: 'ok', items }
     if (op === 'prepare') return { status: 'prepared', sequence: 2, turn_id: payload.source.turn_id, source_version: payload.source.version }
+    if (op === 'qualify') return { qualified: true, turn_id: payload.turn_id, source_version: payload.source_version }
     if (op === 'observe') return { stored: true, turn_id: payload.turn_id, source_version: payload.source_version }
     if (op === 'excluded') return { excluded: true }
     throw new Error('Unexpected operation')
@@ -350,4 +351,219 @@ test('uncertain delivery of a new owner original cannot produce intake storage s
   assert.equal(f.lifecycle.status().stored, 0)
   assert.equal(f.lifecycle.status().intake.stored, 0)
   assert.deepEqual(f.calls.map(item => item.op), ['pending', 'prepare', 'observe'])
+})
+
+test('next read waits for locally qualified consumed input before remote delivery', bounded, async t => {
+  const entered = deferred(), release = deferred()
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async (op, payload, { signal }) => {
+      if (op === 'qualify') { entered.resolve(signal); await release.promise }
+    } })
+  await f.lifecycle.start()
+  try {
+    await f.send()
+    await entered.promise
+    let readFinished = false
+    const reading = f.lifecycle.beforeRead().then(() => { readFinished = true })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(readFinished, false)
+    assert.equal(f.calls.some(item => item.op === 'observe'), false)
+    release.resolve()
+    await reading
+    await f.lifecycle.flush()
+    assert.deepEqual(f.calls.map(item => item.op), ['pending', 'prepare', 'qualify', 'observe'])
+    assert.equal(f.lifecycle.status().intake.stored, 1)
+  } finally { release.resolve() }
+})
+
+test('remote original delivery does not delay the local next read barrier', bounded, async t => {
+  const entered = deferred(), release = deferred()
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async op => { if (op === 'observe') { entered.resolve(); await release.promise } } })
+  await f.lifecycle.start()
+  try {
+    await f.send()
+    await entered.promise
+    assert.equal(f.lifecycle.status().stored, 0)
+    await f.lifecycle.beforeRead()
+    assert.equal(f.lifecycle.status().stored, 0)
+    assert.equal(f.calls.filter(item => item.op === 'qualify').length, 1)
+  } finally { release.resolve() }
+  await f.lifecycle.flush()
+  assert.equal(f.lifecycle.status().stored, 1)
+})
+
+test('cancelled owner during consumption flush cannot qualify or unblock a read', bounded, async t => {
+  const entered = deferred(), release = deferred(), abort = new AbortController()
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true } })
+  await f.lifecycle.start()
+  f.ctx.sessions.flush = async () => { entered.resolve(); await release.promise; return true }
+  const sending = f.send({ signal: abort.signal })
+  sending.catch(() => {})
+  try {
+    await entered.promise
+    abort.abort()
+    release.resolve()
+    await sending
+    await assert.rejects(f.lifecycle.beforeRead())
+    await assert.rejects(f.lifecycle.flush())
+    assert.equal(f.calls.some(item => item.op === 'qualify'), false)
+    assert.equal(f.calls.some(item => item.op === 'observe'), false)
+    assert.equal(f.lifecycle.status().stored, 0)
+  } finally { release.resolve() }
+})
+
+test('owner cancellation while qualifying invalidates its successful local receipt', bounded, async t => {
+  const entered = deferred(), release = deferred(), abort = new AbortController()
+  let confirmed = 0
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async (op, payload, { signal }) => {
+      if (op === 'qualify') {
+        entered.resolve(signal); await release.promise
+        if (!signal.aborted) confirmed++
+        return { qualified: true, turn_id: payload.turn_id, source_version: payload.source_version }
+      }
+    } })
+  await f.lifecycle.start()
+  try {
+    await f.send({ signal: abort.signal })
+    const signal = await entered.promise
+    const reading = f.lifecycle.beforeRead()
+    reading.catch(() => {})
+    abort.abort()
+    assert.equal(signal.aborted, true)
+    release.resolve()
+    await assert.rejects(reading)
+    await assert.rejects(f.lifecycle.flush())
+    assert.equal(confirmed, 0)
+    assert.equal(f.calls.some(item => item.op === 'observe'), false)
+  } finally { release.resolve() }
+})
+
+test('queued owner inputs never add a local qualification barrier', bounded, async t => {
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true } })
+  await f.lifecycle.start()
+  await f.send({ consume: false })
+  await f.lifecycle.beforeRead()
+  assert.deepEqual(f.calls.map(item => item.op), ['pending', 'prepare'])
+  assert.equal(f.lifecycle.status().intake.awaitingEvent, 1)
+  assert.equal(f.lifecycle.status().publicReads, 0)
+})
+
+test('cancelling one read wait leaves the consumed original qualification active', bounded, async t => {
+  const entered = deferred(), release = deferred(), abort = new AbortController()
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async (op, payload, { signal }) => {
+      if (op === 'qualify') { entered.resolve(signal); await release.promise }
+    } })
+  await f.lifecycle.start()
+  try {
+    await f.send()
+    const signal = await entered.promise
+    const cancelledRead = f.lifecycle.beforeRead({ signal: abort.signal })
+    abort.abort()
+    await assert.rejects(cancelledRead, /cancelled/)
+    assert.equal(signal.aborted, false)
+    release.resolve()
+    await f.lifecycle.beforeRead()
+    await f.lifecycle.flush()
+    assert.equal(f.lifecycle.status().stored, 1)
+  } finally { release.resolve() }
+})
+
+test('grant revocation during local qualification prevents remote delivery and reads', bounded, async t => {
+  const entered = deferred(), release = deferred()
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async op => { if (op === 'qualify') { entered.resolve(); await release.promise } } })
+  await f.lifecycle.start()
+  try {
+    await f.send(); await entered.promise
+    f.revokeGrant(); release.resolve()
+    await assert.rejects(f.lifecycle.beforeRead())
+    await assert.rejects(f.lifecycle.flush())
+    assert.equal(f.calls.some(item => item.op === 'observe'), false)
+    assert.equal(f.lifecycle.status().stored, 0)
+  } finally { release.resolve() }
+})
+
+test('local qualification rejects a foreign turn receipt before read or delivery', bounded, async t => {
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async (op, payload) => op === 'qualify' ?
+      { qualified: true, turn_id: 'foreign-turn', source_version: payload.source_version } : undefined })
+  await f.lifecycle.start(); await f.send()
+  await assert.rejects(f.lifecycle.beforeRead(), /unconfirmed/)
+  await assert.rejects(f.lifecycle.flush())
+  assert.equal(f.calls.some(item => item.op === 'observe'), false)
+})
+
+test('startup consumed originals qualify locally before independent remote delivery', bounded, async t => {
+  const f = fixture(t, { lifecycle: { qualifyOriginals: true } })
+  const outcomes = await f.lifecycle.start()
+  assert.equal(outcomes[0].stored, true)
+  assert.deepEqual(f.calls.map(item => item.op), ['pending', 'qualify', 'observe'])
+  assert.deepEqual(f.opened, [{ id: 'old', mode: 'read' }, { id: 'old', mode: 'read' }])
+  await f.lifecycle.beforeRead()
+})
+
+test('startup queued originals remain outside local qualification and read barriers', bounded, async t => {
+  const f = fixture(t, { kind: 'queued', lifecycle: { qualifyOriginals: true } })
+  const outcomes = await f.lifecycle.start()
+  assert.equal(outcomes[0].status, 'queued')
+  await f.lifecycle.beforeRead()
+  assert.deepEqual(f.calls.map(item => item.op), ['pending'])
+})
+
+test('read barrier also waits for another consumed input registered while waiting', bounded, async t => {
+  const firstEntered = deferred(), firstRelease = deferred(), secondEntered = deferred(), secondRelease = deferred()
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async (op, payload) => {
+      if (op !== 'qualify') return
+      if (payload.admission.request_id === 'new-request') { firstEntered.resolve(); await firstRelease.promise }
+      else { secondEntered.resolve(); await secondRelease.promise }
+    } })
+  await f.lifecycle.start()
+  try {
+    await f.send(); await firstEntered.promise
+    let readFinished = false
+    const reading = f.lifecycle.beforeRead().then(() => { readFinished = true })
+    f.actual.id = 'second-message'; f.actual.source.rpcId = 'second-request'; f.input.requestId = 'second-request'
+    await f.send(); await secondEntered.promise
+    firstRelease.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(readFinished, false)
+    secondRelease.resolve()
+    await reading
+  } finally { firstRelease.resolve(); secondRelease.resolve() }
+})
+
+test('consumed owner input with failed preparation cannot read the old snapshot', bounded, async t => {
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async op => op === 'prepare' ? { status: 'blocked', reason: 'protection' } : undefined })
+  await f.lifecycle.start()
+  assert.deepEqual(await f.send(), { accepted: true })
+  assert.equal(f.lifecycle.acceptance('new-request').state, 'review')
+  await assert.rejects(f.lifecycle.beforeRead(), /review|unconfirmed|unavailable/i)
+  assert.equal(f.calls.some(row => ['qualify', 'observe'].includes(row.op)), false)
+  assert.equal(f.lifecycle.status().stored, 0)
+})
+
+test('consumed owner input with unresolved review cannot read the old snapshot', bounded, async t => {
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true,
+    reviewOriginal() { throw new Error('Synthetic unresolved meaning') } } })
+  await f.lifecycle.start()
+  assert.deepEqual(await f.send(), { accepted: true })
+  await assert.rejects(f.lifecycle.beforeRead(), /review|unconfirmed|unavailable/i)
+  assert.deepEqual(f.calls.map(row => row.op), ['pending'])
+  assert.equal(f.lifecycle.status().stored, 0)
+})
+
+test('consumed explicitly excluded input remains readable after privacy persistence', bounded, async t => {
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true } })
+  f.approval.policy.record = false
+  await f.lifecycle.start()
+  assert.deepEqual(await f.send(), { accepted: true })
+  await f.lifecycle.beforeRead()
+  assert.deepEqual(f.calls.map(row => row.op), ['pending', 'excluded'])
+  assert.equal(f.lifecycle.status().intake.skipped, 1)
+  assert.equal(f.lifecycle.status().stored, 0)
 })

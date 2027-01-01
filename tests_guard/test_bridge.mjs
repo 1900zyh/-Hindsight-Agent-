@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dsh, readTools } from '../memory_guard/bridge/adapters.mjs'
-import { checkInput } from './pg_dsh_sdk.mjs'
+import { checkInput, checkMemoryMessages } from './pg_dsh_sdk.mjs'
 import { QueryFailure, currentQuery, readContext } from '../memory_guard/bridge/gateway.mjs'
 import { identity } from '../memory_guard/bridge/identity.mjs'
 import { stage } from '../memory_guard/bridge/stage.mjs'
@@ -20,6 +20,27 @@ const upstream = process.env.MEMORY_GUARD_TEST_PACKAGE
 const report = (t, scenario, evidence) => t.diagnostic('guard-receipt ' +
   Buffer.from(JSON.stringify({ scenario, ...evidence })).toString('base64'))
 const followup = '现在是多少？'
+
+test('M017 SDK input classification admits only exact retirement notices alongside active recall', () => {
+  const recall = { role: 'user', source: { kind: 'plugin:hindsight', form: 'recall' },
+    content: [{ type: 'text', text: 'CURRENT' }] }
+  const retired = { role: 'user', source: { kind: 'plugin:hindsight', form: 'retired-recall' },
+    content: [{ type: 'text', text: '此前召回上下文已停用。' }] }
+  assert.deepEqual(checkMemoryMessages([retired, recall]), [recall])
+  for (const mutate of [
+    item => { item.source.form = 'unknown' },
+    item => { delete item.source.form },
+    item => { item.source.extra = 'unreviewed' },
+    item => { item.role = 'developer' },
+    item => { item.content[0].text = 'OLD-RECALL' },
+    item => { item.content.push({ type: 'text', text: 'OLD-RECALL' }) },
+    item => { item.content = [] },
+  ]) {
+    const invalid = structuredClone(retired)
+    mutate(invalid)
+    assert.throws(() => checkMemoryMessages([invalid, recall]))
+  }
+})
 
 function stagedStep(session) {
   let hook
@@ -50,10 +71,12 @@ test('M017 DSH removes only active recalled evidence, even without a replacement
   const result = await stagedStep(session)([user, old, sibling, separate])
   assert.deepEqual(result, { kind: 'enter', messages: [user, sibling, separate] })
   assert.deepEqual(session.deriveMessages(), result.messages)
-  assert.deepEqual(written.map(([type, data, opts]) => [type, data.message.content, opts]),
-    [2, 4].map(seq => ['developer/message', [], {
+  assert.deepEqual(written.map(([type, data, opts]) => [type, data.role, data.source, data.content, opts]),
+    [2, 4].map(seq => ['user/message', 'user', { kind: 'plugin:hindsight', form: 'retired-recall' },
+      [{ type: 'text', text: '此前召回上下文已停用。' }], {
       surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
     }]))
+  assert.ok(written.every(([, data]) => !('turn' in data) && !('step' in data)))
   assert.ok(!JSON.stringify(written).includes('stale'))
 })
 

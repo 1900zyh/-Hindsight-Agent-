@@ -113,10 +113,11 @@ function isRecall(message) {
 
 // DSH assembles model input from the active session surface *after* pre-step.
 // The pending inbox alone does not include old recalls. Replace only active
-// plugin recall nodes with contentless events. DSH keeps the original audit
-// log and derives no model message from an empty developer event.
+// plugin recall nodes with a fixed, producer-owned retirement notice. DSH
+// keeps the original audit log. A user/message replacement has no step
+// lifecycle coordinates, so it remains legal before the next step opens.
 async function retireRecalls(step) {
-  const { agent, turn, step: index } = step
+  const { agent } = step
   const session = agent.session
   if (!session?.surface && !session?.deriveMessages) return true // inbox-only hosts
   if (!session.surface || typeof session.deriveMessages !== 'function') return false
@@ -135,8 +136,10 @@ async function retireRecalls(step) {
     if (step.agent !== agent || agent.session !== session || session.seq !== end || step.signal.aborted) return false
     if (event?.seq !== seq) return false
     if (event.type !== 'user/message' || event.data.role !== 'user' || !isRecall(event.data)) continue
-    const message = { id: randomUUID(), role: 'developer', source: { kind: 'plugin:hindsight' }, content: [] }
-    changes.push(['developer/message', { turn, step: index, message }, {
+    const message = { id: randomUUID(), role: 'user',
+      source: { kind: 'plugin:hindsight', form: 'retired-recall' },
+      content: [{ type: 'text', text: '此前召回上下文已停用。' }] }
+    changes.push(['user/message', message, {
       surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
     }])
   }

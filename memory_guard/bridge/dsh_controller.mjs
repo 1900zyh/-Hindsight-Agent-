@@ -111,7 +111,7 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
     binding.disposed = true
     if (bindings.get(key) === binding) bindings.delete(key)
     for (const call of binding.calls) call.cancel()
-    for (const ticket of binding.tickets.values()) { ticket.cancelled = true; ticket.release() }
+    for (const ticket of binding.tickets.values()) { ticket.cancelled = true; ticket.abort.abort(); ticket.release() }
     binding.calls.clear()
     binding.tickets.clear()
     intake.dispose()
@@ -139,6 +139,13 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
       durableAccepted: binding.durableAccepted, acceptanceReview: binding.acceptanceReview,
       consumptionDurable: binding.consumptionDurable }),
     acceptance(requestId) { return Object.freeze({ state: binding.acceptances.get(requestId)?.acceptance ?? 'unknown' }) },
+    consumptionSignal(admission) {
+      const ticket = currentTicket(admission)
+      if (binding.disposed || !ticket || !ticket.tracked ||
+          admission.session_id !== binding.session.header.id ||
+          admission.scope_identity !== binding.scopeStamp) throw new Error('Consumption permission unavailable')
+      return ticket.abort.signal
+    },
     dispose,
   })
 }
@@ -169,6 +176,7 @@ export function enterPrompt(controller, request, signal, operation) {
     const ticket = call.ticket
     if (ticket && !ticket.cancelled && !ticket.settled && ticket.tracked) {
       ticket.cancelled = true
+      ticket.abort.abort()
       try { binding.intake.cancel(ticket.messageId) } catch {}
     }
     call.release()
@@ -214,6 +222,7 @@ export function admitPrompt(commands, request, source, agent, message) {
       }
       binding.tickets.delete(call.ticket.messageId)
       call.ticket.cancelled = true
+      call.ticket.abort.abort()
       call.ticket.release()
     }
     binding.report('controller_memory_admission_failed')
@@ -233,7 +242,7 @@ export function admitPrompt(commands, request, source, agent, message) {
     const approval = syncResult(() => binding.reviewOriginal(request, message))
     const approvalSnapshot = structuredClone(approval), messageDigest = preparedMessageDigest(message)
     const ticket = { binding, requestId: request.requestId, messageId: message.id, tracked: false,
-      cancelled: false, settled: false, release: call.release, prepared: false, acceptance: 'unprepared',
+      cancelled: false, settled: false, abort: new AbortController(), release: call.release, prepared: false, acceptance: 'unprepared',
       admission: { session_id: agent.id, message_id: message.id, request_id: request.requestId,
         owner: true, primary_session: true, scope_identity: binding.scopeStamp } }
     call.ticket = ticket
@@ -284,6 +293,7 @@ export function admitPrompt(commands, request, source, agent, message) {
 export function rejectPrompt(ticket) {
   if (!ticket || ticket.cancelled || ticket.settled) return
   ticket.cancelled = true
+  ticket.abort.abort()
   if (ticket.tracked) { try { ticket.binding.intake.cancel(ticket.messageId) } catch {} }
   ticket.release()
   ticket.binding.report('controller_dispatch_rejected')

@@ -99,6 +99,7 @@ class DshHostTests(unittest.IsolatedAsyncioTestCase):
                 return dict(status='ok', items=[])
             return dict(status='ok')
         self.storage.dispatch = dispatch
+        self.storage.check_delivery = lambda operation, payload, *, recheck: recheck()
         self.runtime = None
 
     def make_runtime(self, **changes):
@@ -469,6 +470,7 @@ class DshHostTests(unittest.IsolatedAsyncioTestCase):
             '    async def dispatch(operation, payload, *, recheck):',
             "        return dict(status='ok', items=[]) if operation == 'pending' and recheck() else dict(status='blocked')",
             '    storage.dispatch = dispatch',
+            '    storage.check_delivery = lambda operation, payload, *, recheck: recheck()',
             f'    runtime = DshHostRuntime(storage, node_executable={str(Path(shutil.which("node")).resolve())!r},',
             f'        bootstrap={str(self.bootstrap)!r}, bootstrap_options={{}}, cwd={str(repo)!r},',
             f'        env={environment!r}, is_authorized=lambda: True, timeout=5)',

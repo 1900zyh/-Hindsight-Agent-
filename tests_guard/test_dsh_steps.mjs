@@ -11,6 +11,16 @@ import { identity } from '../memory_guard/bridge/identity.mjs'
 const message = (kind, text, form) => ({ role: 'user', source: { kind, form }, content: [{ type: 'text', text }] })
 const recall = text => message('plugin:hindsight', text, 'recall')
 const user = text => message('user', text)
+const retired = item => item.source?.kind === 'plugin:hindsight' && item.source.form === 'retired-recall'
+function retirementNotices(messages, count) {
+  const notices = messages.filter(retired)
+  assert.equal(notices.length, count)
+  for (const notice of notices) {
+    assert.equal(notice.role, 'user')
+    assert.deepEqual(notice.source, { kind: 'plugin:hindsight', form: 'retired-recall' })
+    assert.deepEqual(notice.content, [{ type: 'text', text: '此前召回上下文已停用。' }])
+  }
+}
 
 function fixture(read = async () => ({ context: 'ok' }), { cwd = 'project', realScope = false } = {}) {
   const events = [], nodes = [], ranges = [], queries = []
@@ -27,12 +37,13 @@ function fixture(read = async () => ({ context: 'ok' }), { cwd = 'project', real
       return events.slice(start, end)
     },
     append(batch) {
-      for (const [type, data, { surfaceOp }] of batch) {
+      for (const [type, data, metadata] of batch) {
+        const { surfaceOp } = metadata
         const seq = events.length
         const i = nodes.indexOf(surfaceOp.startSeq)
         assert.ok(i >= 0)
         nodes[i] = seq
-        events.push({ type, data, seq })
+        events.push({ type, data, seq, ...metadata })
       }
     },
   }
@@ -66,7 +77,9 @@ test('M017 DSH tool steps refresh the same query after correction, timeout and r
   const original = f.session.deriveMessages().filter(m => m.source?.kind !== 'plugin:hindsight')
   for (const step of [2, 3, 4]) {
     const result = await f.run(step)
-    assert.deepEqual(f.session.deriveMessages(), original)
+    const active = f.session.deriveMessages()
+    assert.deepEqual(active.filter(item => !retired(item)), original)
+    retirementNotices(active, step - 1)
     assert.deepEqual(result.messages, [recall(step === 3 ? new QueryFailure(true).notice : 'version-7')])
     f.add(result.messages[0])
   }
@@ -81,7 +94,9 @@ test('M017 DSH retires recall before downstream compaction and reads only the ac
   f.add(recall('retired'))
   f.add({ role: 'assistant', content: [] }, 'assistant/message')
   const result = await f.run(1, [], {}, () => {
-    assert.deepEqual(f.session.deriveMessages(), [user('keep this'), { role: 'assistant', content: [] }])
+    const active = f.session.deriveMessages()
+    assert.deepEqual(active.filter(item => !retired(item)), [user('keep this'), { role: 'assistant', content: [] }])
+    retirementNotices(active, 1)
     return { kind: 'enter', messages: [user('new question')] }
   })
   assert.deepEqual(f.ranges, [[100001, 100002], [100000, 100001]])
@@ -93,6 +108,29 @@ test('M017 DSH retires recall before downstream compaction and reads only the ac
   })
   assert.equal(failed.kind, 'reject')
   assert.equal(f.queries.length, 1)
+})
+
+test('M017 DSH pre-step retirement uses a producer-owned user replacement without unopened step coordinates', async () => {
+  const f = fixture()
+  const old = recall('OLD-PRIVATE-RECALL-53')
+  f.add(user('unchanged input'))
+  f.add(old)
+  const result = await f.run(1, [], {}, () => {
+    const events = f.events.filter(event => event.seq > 1)
+    assert.equal(events.length, 1)
+    const [replacement] = events
+    assert.equal(replacement.type, 'user/message')
+    assert.deepEqual(replacement.surfaceOp, { op: 'replace', startSeq: 1, endSeq: 1 })
+    assert.deepEqual(replacement.sourceEventSeqs, [1])
+    assert.equal('turn' in replacement.data, false)
+    assert.equal('step' in replacement.data, false)
+    retirementNotices([replacement.data], 1)
+    assert.equal(JSON.stringify(f.session.deriveMessages()).includes('OLD-PRIVATE-RECALL-53'), false)
+    assert.deepEqual(f.events[1].data, old)
+    assert.deepEqual(f.session.deriveMessages().filter(item => !retired(item)), [user('unchanged input')])
+    return { kind: 'enter', messages: [user('next question')] }
+  })
+  assert.equal(result.kind, 'enter')
 })
 
 test('M017 DSH continuation never crosses a scope change, cancellation or step gap', async () => {
@@ -165,7 +203,8 @@ test('M017 DSH gateway blocks continuation before transport when the same checko
       return { kind: 'enter', messages: [] }
     })
     assert.deepEqual(after.messages, [])
-    assert.deepEqual(f.session.deriveMessages(), [])
+    retirementNotices(f.session.deriveMessages(), 1)
+    assert.equal(f.session.deriveMessages().length, 1)
     assert.deepEqual(dispatched, [
       ['first', 'primary', 'context', 'original question'], ['first', 'primary', 'revision', undefined],
     ])
