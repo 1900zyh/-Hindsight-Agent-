@@ -370,7 +370,27 @@ SDK 的 `agent/disposed` 使用 `{agent}` 事件参数，控制器、原件登�
 
 `tests_guard.pg_dsh_multi` 以真实 SDK 的单一上下文和公开控制器启动两份主会话，分别绑定两个临时项目和库。实际 queue 接收同名请求，准备和消费后经完整公开日志回读，再进入真实 `DshHostStorage` 与临时 Hindsight 引擎。用例另外检查取消、当前许可撤回、agent 关闭、重新登记主会话及 controller 卸载。测试中的语义流、owner 身份、许可控制及辅助服务为合成实现，父进程使用受控许可查询，数据库结果由独立只读连接核对。
 
-这项能力覆盖同控制器多份原件生命周期。`DshHostRuntime` 与 `createDshSdkHost` 的显式启动入口仍选择一份主会话和读取器，桌面 loader 的多会话读取与工作进程装配仍需接通。任务选择、持续任务进度、实际执行边界、跨会话任务恢复准确率及正式桌面部署没有由本用例证明。
+这项用例覆盖同控制器多份原件生命周期。`DshHostRuntime` 与 `createDshSdkHost` 的显式启动入口选择一份主会话和读取器。下述 Loader 接入使用已有 SDK 上下文，按实际会话分别登记读取通道。任务选择、持续任务进度、实际执行边界、跨会话任务恢复准确率及正式桌面部署仍需各自验收。
+
+## 已有 Cordis 宿主中的 Loader 插件
+
+`dsh_plugin.mjs` 导出 Cordis 的 `name`、`inject`、`apply` 及默认插件对象。它使用现有 `agents`、`sessionController`、`sessions` 和 `sessionPersistence`，通过启动方提供的 `memoryGuardHost` 登记已有主会话与后续实际创建的主会话。插件自身不创建 Context、模型服务、登录身份或主会话。隔离 profile 可直接使用该模块的绝对路径，由实际 Loader 与 Include 加载。正式 profile 的安装和回滚仍须单独处理。
+
+启动方调用 `createDshProjectHost` 提供固定的项目清单、bank、目录身份及工作进程选项，并显式提供 `isPrimary`、`isCurrent`、`isAuthorized`、`isReadAuthorized`、`reviewOriginal` 等同步策略。`isCurrent(binding)` 应查询实际注册表与控制器归属。读取和记录的许可分别判断。非 owner 输入沿用 SDK 提问规则，无法借事件中缺少 principal 获得原件登记许可。读取许可由可信宿主在每次实际执行时核对，不能仅从会话名字推断。
+
+每个固定项目拥有一个由 Node 启动的 Python 工作进程。`project_worker.mjs` 使用显式 Python、工作进程文件、启动文件、环境与目录，启动文件的 `create_worker(runtime)` 返回 `WorkerBindings`。启动工厂负责实际 `DshHostStorage`、引擎、语义审核和关闭资源。它不寻找凭据，不加载默认远程模型，也不启动另一套 SDK。`tests_guard/dsh_loader_engine.py` 仅为合成测试工厂。
+
+同项目会话共享账本、修订与工作进程，各自拥有读取通道。`host.bindDshSession` 按真实 SDK agent 原始对象登记回调，每对 context/revision 使用同一个不透明配对对象。`DshReadChannels` 为每对读取创建独立的实际 `DshHostReads`。取消、超时、异常或关闭只清理所属配对，旧响应与旧关闭句柄不能影响新配对或兄弟会话。插件释放自己拥有的句柄，进程最终结束时才使用全局 `host.close()`。
+
+卸载时先关闭读取句柄、撤销生命周期并关闭会话 capability，再尝试清理活动上下文中的旧 recall。会话忙碌时，在原始控制器的创建上下文登记短期 pre-step 监听，后续步骤先清理并持久确认再继续。失败时该步骤拒绝进入，监听保留供重试，成功、agent 销毁或控制器卸载后移除。Cordis 服务代理的 `ctx` 会反映调用方，清理监听必须属于 `original(controller).ctx`。已经交给模型的输入与已开始发送的文字无法由这个监听撤回。
+
+冷会话由 SDK 正常 resolve/resume 一次。staged controller 保留真实 owner 调用的上下文，在得到实际 agent 后调用可信登记器，再处理同一首问。原件准备、持久接受和实际消费继续各自核对。重复 requestId 沿用同一请求的处理结果，不能生成第二份原件准备。取消或当前身份发生变化时，旧调用无法取得新许可。
+
+私有 stdio 使用实例标识、顺序号和请求配对。Python 的独立输入读取线程持续接收取消与失效，业务请求不会挡住控制消息。同步检查反映已经送达的父状态，Node 在发送与接受结果前再次核对真实当前策略。跨进程传递存在延迟，已发往远端的请求可能提交。取消、卸载或父子进程退出均不能证明远端已回滚，未知状态保留并按原编号只读核对。
+
+工作进程异常后当前宿主保持不可用。启动方应关闭该宿主、重新核验当前策略后创建新实例，组件不会自动重发未知写入。Windows 虚拟环境可能经过 Python launcher，正常关闭会等待所拥有进程的退出，强制终止路径尚不能证明所有后代都已结束。进程内保留已退休的通道与配对标识用于拒绝迟到消息，长时间运行需要监测其数量并由启动方安排受控重启。
+
+`pg_dsh_loader` 在新建合成 profile 中用真实 Loader、Include、SDK、公开会话日志、Node 拥有的 Python 工作进程和临时 Hindsight 引擎验证这一链路。模型响应、向量、登录身份、许可与含义审核由测试明确提供。独立只读 SQL 核对允许的原件与派生事实关联。该测试可证明隔离集成，无法证明正式 Desktop 已部署、任意自然语言审核正确、真实模型最终答对或正式时延成本达标。
 
 ## 项目身份与迁移
 

@@ -87,7 +87,7 @@ export function readTools(zod, client, directory, read = readContext) {
         const agent = exec?.agent, session = agent?.session, header = session?.header
         const sid = header?.id, signal = exec?.signal
         if (signal?.aborted) throw new Error()
-        const data = await read(client, cwd, 'tool', query)
+        const data = await read(client, cwd, 'tool', query, read === readContext ? undefined : exec)
         if (signal?.aborted || exec?.signal !== signal || exec?.agent !== agent || agent?.session !== session ||
             session?.header !== header || header?.id !== sid || subagent(exec) || subagent(exec?._meta) ||
             directory(exec) !== cwd) throw new Error()
@@ -148,6 +148,13 @@ async function retireRecalls(step) {
   return !session.deriveMessages().some(isRecall)
 }
 
+// Startup-owned cleanup shares the active-surface retirement rule. The caller
+// serializes this operation through the actual agent maintenance API.
+export async function retireDshRecalls(agent, { signal } = {}) {
+  if (!agent?.session || signal?.aborted !== false) return false
+  return retireRecalls({ agent, signal })
+}
+
 export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }, read = readContext) {
   // Bind each call to the executing agent, never to a template or the launch cwd.
   const started = new WeakMap()
@@ -181,7 +188,7 @@ export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }, r
     const previous = started.get(agent)
     const mode = previous?.session === session && previous?.id === sid && previous?.cwd === cwd ? 'prompt' : 'firstPrompt'
     const binding = { expected: latest ? undefined : prior.binding }
-    const result = await read('dsh', cwd, mode, prompt, undefined, binding).catch(hookFailure)
+    const result = await read('dsh', cwd, mode, prompt, read === readContext ? undefined : step, binding).catch(hookFailure)
     if (!sameScope() || session.deriveMessages?.().some(isRecall)) return { kind: 'reject' }
     if (signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS) return decision
     if (sid && Number.isSafeInteger(turn) && turn > 0 && Number.isSafeInteger(index) && index > 0 &&

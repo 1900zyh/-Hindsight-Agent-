@@ -10,9 +10,127 @@ let closed = false
 let activeRead
 class RejectedRead extends Error {}
 
+// DSH runtime registrations use actual SDK agent objects, never tool fields.
+const dshSessions = new WeakMap(), dshChannels = new Set()
+const original = value => value?.[Symbol.for('cordis.original')] ?? value
+let dshSessionMode = false
+
+export function bindDshSession(agent, callback, { isAuthorized, onPairClosed = () => {} } = {}) {
+  const key = original(agent), session = agent?.session, header = session?.header
+  const id = header?.id, cwd = header?.cwd
+  if (closed || process.send || bound || busy || !key || typeof key !== 'object' ||
+      !session || typeof id !== 'string' || !id || typeof cwd !== 'string' || !cwd ||
+      agent.id !== id || dshSessions.has(key) || typeof callback !== 'function' ||
+      typeof isAuthorized !== 'function' || typeof onPairClosed !== 'function') throw new QueryFailure()
+  dshSessionMode = true
+  const channel = { key, agent, session, header, id, cwd, callback, isAuthorized, onPairClosed, busy: false, closed: false, active: null }
+  dshSessions.set(key, channel)
+  dshChannels.add(channel)
+  function stop() {
+    if (channel.closed) return
+    channel.closed = true
+    channel.active?.abort()
+    if (dshSessions.get(key) === channel) dshSessions.delete(key)
+    dshChannels.delete(channel)
+  }
+  channel.stop = stop
+  return Object.freeze({ close: stop, status: () => Object.freeze({ closed: channel.closed }) })
+}
+
+function authorizedDshCall(channel, call, cwd, signal, execution) {
+  function identityMatches() {
+    return !closed && !channel.closed && call && call.agent === execution.agent &&
+      call.turn === execution.turn && call.step === execution.step && original(call.agent) === channel.key &&
+      channel.agent.session === channel.session && call.agent.session === channel.session &&
+      channel.session.header === channel.header && channel.agent.id === channel.id &&
+      channel.header.id === channel.id && channel.header.cwd === channel.cwd && cwd === channel.cwd &&
+      call.signal === signal && typeof signal?.aborted === 'boolean' && !signal.aborted &&
+      typeof signal.addEventListener === 'function' && typeof signal.removeEventListener === 'function'
+  }
+  if (!identityMatches()) throw new QueryFailure()
+  const grant = channel.isAuthorized({ agent: channel.agent, session: channel.session, call })
+  if (grant && typeof grant.then === 'function') Promise.resolve(grant).catch(() => {})
+  // A host callback can synchronously replace the execution binding or abort.
+  if (grant !== true || !identityMatches()) throw new QueryFailure()
+}
+async function readDshSession(cwd, mode, query, call, binding) {
+  const channel = dshSessions.get(original(call?.agent))
+  if (!channel || channel.closed || channel.busy || closed) throw new QueryFailure()
+  const signal = call?.signal
+  const execution = { agent: call?.agent, turn: call?.turn, step: call?.step }
+  authorizedDshCall(channel, call, cwd, signal, execution)
+  channel.busy = true
+  const pairAbort = new AbortController()
+  const pair = Object.freeze({})
+  let completed = false
+  channel.active = pairAbort
+  const cancel = () => pairAbort.abort()
+  signal.addEventListener('abort', cancel, { once: true })
+  function current() {
+    if (pairAbort.signal.aborted) throw new QueryFailure()
+    authorizedDshCall(channel, call, cwd, signal, execution)
+  }
+  async function dispatchSession(target, operation, question) {
+    current()
+    const { client, project, home, branch, zone } = target
+    const scope = { client, project, home, branch, zone }
+    let timer, onAbort
+    try {
+      const data = await Promise.race([
+        Promise.resolve().then(() => {
+          current()
+          try { return Promise.resolve(channel.callback(scope, operation, question,
+            { signal: pairAbort.signal, call, pair })).catch(() => { throw new RejectedRead() }) }
+          catch { throw new RejectedRead() }
+        }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new QueryFailure(true)), 4000) }),
+        new Promise((_, reject) => { onAbort = () => reject(new QueryFailure()); pairAbort.signal.addEventListener('abort', onAbort, { once: true }); if (pairAbort.signal.aborted) onAbort() }),
+      ])
+      current()
+      if (!Number.isSafeInteger(data?.revision) || data.revision < 0 || typeof data.context !== 'string' ||
+          Buffer.byteLength(data.context) > 1800 || data.error ||
+          (operation === 'context' && (typeof data.answer !== 'string' || typeof data.method !== 'string' || !data.method)) ||
+          (operation === 'revision' && data.context !== '')) throw new QueryFailure()
+      return data
+    } catch (error) {
+      if (error instanceof RejectedRead) {
+        try { current() } catch { channel.stop() }
+        throw new QueryFailure()
+      }
+      channel.stop()
+      throw error instanceof QueryFailure ? error : new QueryFailure()
+    } finally {
+      clearTimeout(timer)
+      pairAbort.signal.removeEventListener('abort', onAbort)
+    }
+  }
+  try {
+    const result = await readContext('dsh', cwd, mode, query, dispatchSession, binding)
+    current()
+    completed = true
+    return result
+  } finally {
+    try {
+      const notified = channel.onPairClosed(Object.freeze({ pair, call, completed }))
+      if (notified && typeof notified.then === 'function') {
+        Promise.resolve(notified).catch(() => {})
+        throw new Error('Expected a synchronous pair-closure notification')
+      }
+      if (completed) current()
+    } catch { channel.stop(); throw new QueryFailure() }
+    finally {
+      pairAbort.abort()
+      signal.removeEventListener('abort', cancel)
+      if (channel.active === pairAbort) channel.active = null
+      channel.busy = false
+    }
+  }
+}
+
+
 // For a DSH plugin in the host process. One reader per serial channel.
 export function bind(callback) {
-  if (typeof callback !== 'function' || bound || busy || closed || process.send) throw new QueryFailure()
+  if (typeof callback !== 'function' || dshSessionMode || bound || busy || closed || process.send) throw new QueryFailure()
   bound = callback
 }
 
@@ -20,6 +138,7 @@ export function bind(callback) {
 export function close() {
   closed = true
   activeRead?.abort()
+  for (const channel of [...dshChannels]) channel.stop()
   bound = undefined
 }
 
@@ -81,6 +200,7 @@ async function dispatch(target, operation, query) {
 }
 
 async function read(client, cwd, mode, query, _call, binding) {
+  if (client === 'dsh' && dshSessionMode) return readDshSession(cwd, mode, query, _call, binding)
   if (busy || closed) throw new QueryFailure()
   busy = true
   try {

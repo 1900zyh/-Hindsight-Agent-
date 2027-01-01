@@ -6,6 +6,51 @@ import { bindDshOwnerIntake } from './dsh_owner_intake.mjs'
 import { preparedMessageDigest } from './dsh_recovery.mjs'
 
 const staged = new WeakSet(), bindings = new WeakMap(), invocation = new AsyncLocalStorage()
+const sessionFactories = new WeakMap()
+const coldFlights = new WeakMap()
+
+// A startup-owned registrar can enroll a cold session once its real Agent
+// has been resolved. It grants no recording rights and cannot create owner
+// attribution. The actual controller invocation supplies that attribution.
+export function bindDshSessionFactory(controller, enroll) {
+  const key = original(controller)
+  if (!staged.has(key) || sessionFactories.has(key) || typeof enroll !== 'function') throw new TypeError('Expected staged controller factory')
+  sessionFactories.set(key, enroll)
+  return () => { if (sessionFactories.get(key) === enroll) sessionFactories.delete(key) }
+}
+
+export async function ensurePromptBinding(commands, request, source, agent) {
+  const call = invocation.getStore()
+  if (!call?.lazy) return
+  if (source?.kind !== 'user') return
+  const current = () => !call.signal.aborted && owner(call.ownerInvocation) && owner(call.controller.ctx.invocation) &&
+    original(call.controller.commands) === call.commands && original(commands) === call.commands &&
+    request === call.request && isDeepStrictEqual(request, call.snapshot) && source.kind === 'user' &&
+    source.principal === undefined && source.rpcId === request.requestId && request.sessionId === agent.id &&
+    sessionFactories.get(original(call.controller)) === call.factory
+  if (!current()) throw new Error('Cold prompt owner binding unavailable')
+  await call.factory(agent, { signal: call.signal, source: 'owner-prompt' })
+  if (!current()) throw new Error('Cold prompt binding changed')
+  const binding = bindings.get(original(call.controller))?.get(agent.id)
+  // A project the trusted factory did not enroll keeps ordinary SDK behavior.
+  // It receives no guard admission and has no registered read channel.
+  if (!binding) return
+  if (binding.disposed || original(binding.agent) !== original(agent)) throw new Error('Cold primary session is not enrolled')
+  call.binding = binding
+  call.lazy = false
+  call.cancel = () => {
+    call.cancelled = true
+    if (call.ticket && !call.ticket.settled && !call.ticket.cancelled) {
+      call.ticket.cancelled = true
+      call.ticket.abort.abort()
+      if (call.ticket.tracked) { try { binding.intake.cancel(call.ticket.messageId) } catch {} }
+    }
+    call.release()
+  }
+  call.signal.addEventListener('abort', call.cancel, { once: true })
+  call.release = () => call.signal.removeEventListener('abort', call.cancel)
+  binding.calls.add(call)
+}
 // Cordis public services trace calls through per-invocation proxies. Preserve
 // that proxy for ctx.invocation, and use its public original identity for maps.
 const original = value => value?.[Symbol.for('cordis.original')] ?? value
@@ -28,6 +73,8 @@ export function registerStagedController(controller) {
   if (typeof controller.ctx?.effect === 'function') {
     controller.ctx.effect(() => () => {
       for (const binding of [...(bindings.get(key)?.values() ?? [])]) binding.dispose()
+      sessionFactories.delete(key)
+      coldFlights.delete(key)
       staged.delete(key)
     }, 'memory-controller-lifetime')
   }
@@ -167,9 +214,48 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
   })
 }
 
-export function enterPrompt(controller, request, signal, operation) {
-  const binding = bindings.get(original(controller))?.get(request?.sessionId)
-  if (!binding || binding.disposed || request?.sessionId !== binding.agent.id) return operation()
+export function enterPrompt(controller, request, signal, operation, factoryChecked = false) {
+  const controllerKey = original(controller)
+  const binding = bindings.get(controllerKey)?.get(request?.sessionId)
+  const currentFactory = sessionFactories.get(controllerKey)
+  const flightKey = JSON.stringify([request?.sessionId, request?.requestId])
+  if (currentFactory && owner(controller.ctx.invocation) && signal?.aborted === false) {
+    const pendingCold = coldFlights.get(controllerKey)?.get(flightKey)
+    if (pendingCold) return pendingCold
+  }
+  if (binding && currentFactory && !factoryChecked && owner(controller.ctx.invocation) && signal?.aborted === false) {
+    // Only a fresh actual owner prompt can request a trusted new capability.
+    return Promise.resolve(currentFactory(binding.agent, { signal, source: 'owner-prompt' })).then(() => {
+      signal.throwIfAborted()
+      return enterPrompt(controller, request, signal, operation, true)
+    })
+  }
+  if (!binding) {
+    const factory = sessionFactories.get(original(controller)), ownerInvocation = controller.ctx.invocation
+    if (!factory || !owner(ownerInvocation) || signal?.aborted !== false) return operation()
+    let snapshot
+    try { snapshot = structuredClone(request) }
+    catch { return operation() }
+    const call = { lazy: true, factory, controller, commands: original(controller.commands), request,
+      snapshot, ownerInvocation, signal, cancelled: false, ticket: null, release() {} }
+    let flights = coldFlights.get(controllerKey)
+    if (!flights) { flights = new Map(); coldFlights.set(controllerKey, flights) }
+    const work = invocation.run(call, async () => {
+      try { return await operation() }
+      finally {
+        call.binding?.calls.delete(call)
+        call.request = call.snapshot = call.ownerInvocation = null
+        if (!call.ticket || call.ticket.settled || call.ticket.cancelled || !call.ticket.tracked) call.release()
+      }
+    })
+    const settled = work.finally(() => {
+      if (flights.get(flightKey) === settled) flights.delete(flightKey)
+      if (!flights.size && coldFlights.get(controllerKey) === flights) coldFlights.delete(controllerKey)
+    })
+    flights.set(flightKey, settled)
+    return settled
+  }
+  if (binding.disposed || request?.sessionId !== binding.agent.id) return operation()
   const ownerInvocation = controller.ctx.invocation
   if (!owner(ownerInvocation) || original(controller.commands) !== binding.commands) {
     binding.report('controller_owner_unverified')

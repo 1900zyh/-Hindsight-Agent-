@@ -88,6 +88,25 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertNotIn('pg_dsh_lifecycle', calls)
         self.assertNotIn('pg_dsh_lifecycle', results)
 
+    def test_M017_M020_per_session_reader_is_registered_without_requiring_sdk(self):
+        for use_sdk in (False, True):
+            with self.subTest(sdk=use_sdk):
+                calls, results, *_ = self.run_registered(sdk=use_sdk)
+                self.assertEqual(calls['node']['command'].count('tests_guard/test_dsh_session_reads.mjs'), 1)
+                self.assertIn('node', results)
+
+    def test_M017_M020_loader_worker_receives_fixed_sdk_paths_and_remains_optional(self):
+        calls, results, package, binaries, sdk_root = self.run_registered()
+        self.assertEqual(calls['node']['command'].count('tests_guard/test_dsh_project_worker.mjs'), 1)
+        self.assertEqual(calls['pg_dsh_loader']['command'][5:], ['tests_guard.pg_dsh_loader',
+            '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve()),
+            '--dsh-sdk-root', str(sdk_root.resolve())])
+        self.assertNotIn('pg_dsh_loader', reports.ERASURE_SUITES)
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_dsh_loader', calls)
+        self.assertNotIn('pg_dsh_loader', results)
+        self.assertIn('tests_guard/test_dsh_project_worker.mjs', calls['node']['command'])
+
     def test_M020_storage_tests_are_discovered_and_preserved_by_the_scope_filter(self):
         root = Path(__file__).resolve().parent
         discovered = unittest.defaultTestLoader.discover(str(root), pattern='test_dsh_storage.py',

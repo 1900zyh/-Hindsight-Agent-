@@ -1,7 +1,7 @@
 // Synthetic controller sessions with real intake and AsyncLocalStorage hooks.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindDshControllerIntake, registerStagedController, enterPrompt, admitPrompt, completePrompt } from '../memory_guard/bridge/dsh_controller.mjs'
+import { bindDshControllerIntake, registerStagedController, bindDshSessionFactory, ensurePromptBinding, enterPrompt, admitPrompt, completePrompt } from '../memory_guard/bridge/dsh_controller.mjs'
 
 const bounded = { timeout: 5000 }
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
@@ -73,6 +73,92 @@ function fixture(t) {
   }
   return { ctx, controller, add, stored, controls }
 }
+
+function coldFixture(t) {
+  const f=fixture(t),gate=deferred(),entered=deferred()
+  let enrollments=0,executions=0,preparations=0,enrolled=false
+  const control=f.add('cold')
+  control.binding.dispose()
+  const off=bindDshSessionFactory(f.controller,async()=>{
+    enrollments++;entered.resolve();await gate.promise
+    if(!enrolled){control.binding=bindDshControllerIntake({...control.options,async prepareOriginal(request,message){
+      preparations++
+      return {prepared:true,session_id:'cold',message_id:message.id,request_id:request.requestId,source_version:'v1'}
+    }});enrolled=true}
+  })
+  t.after(off)
+  function send({signal=new AbortController().signal,requestId='shared',sourceKind='user',mutate=()=>{},requestChange={}}={}){
+    const request={sessionId:'cold',requestId,mode:'queue',content:[{type:'text',text:'cold synthetic'}],...requestChange}
+    return enterPrompt(f.controller,request,signal,async()=>{
+      executions++
+      mutate(request)
+      const source={kind:sourceKind,rpcId:requestId}
+      const agent=control.agent
+      await ensurePromptBinding(f.controller.commands,request,source,agent)
+      if(enrolled){
+        const ticket=await admitPrompt(f.controller.commands,request,source,control.agent,
+          {id:'cold-message',role:'user',content:request.content,source})
+        await completePrompt(ticket,control.agent)
+      }
+      return {accepted:true}
+    })
+  }
+  return {...f,send,gate,entered,off,counts:()=>({enrollments,executions,preparations})}
+}
+
+test('cold owner duplicate flights share preparation before enrollment exists',bounded,async t=>{
+  const f=coldFixture(t),first=f.send()
+  await f.entered.promise
+  const second=f.send()
+  assert.equal(first,second)
+  f.gate.resolve()
+  assert.deepEqual(await Promise.all([first,second]),[{accepted:true},{accepted:true}])
+  assert.deepEqual(f.counts(),{enrollments:1,executions:1,preparations:1})
+})
+
+test('cold duplicate caller cancellation cannot cancel the first owner flight',bounded,async t=>{
+  const f=coldFixture(t),first=f.send(),secondAbort=new AbortController()
+  await f.entered.promise
+  const second=f.send({signal:secondAbort.signal})
+  secondAbort.abort();f.gate.resolve()
+  assert.deepEqual(await Promise.all([first,second]),[{accepted:true},{accepted:true}])
+  assert.equal(f.counts().preparations,1)
+})
+
+test('cold first owner cancellation rejects every joined caller and clears flight',bounded,async t=>{
+  const f=coldFixture(t),abort=new AbortController(),first=f.send({signal:abort.signal})
+  await f.entered.promise
+  const second=f.send(),rejections=Promise.all([assert.rejects(first),assert.rejects(second)])
+  abort.abort();f.gate.resolve();await rejections
+  assert.equal(f.counts().preparations,0)
+  assert.deepEqual(await f.send({requestId:'fresh'}),{accepted:true})
+  assert.equal(f.counts().preparations,1)
+})
+
+test('cold nonowner and retry sources cannot invoke the startup owner factory',bounded,async t=>{
+  const f=coldFixture(t)
+  f.ctx.invocation={peer:{principal:{kind:'guest'}}}
+  assert.deepEqual(await f.send(),{accepted:true})
+  f.ctx.invocation={peer:{principal:{kind:'owner'}}}
+  assert.deepEqual(await f.send({sourceKind:'retry'}),{accepted:true})
+  assert.deepEqual(f.counts(),{enrollments:0,executions:2,preparations:0})
+})
+
+test('cold owner envelope detects changed requests and factory unload',bounded,async t=>{
+  const f=coldFixture(t)
+  await assert.rejects(f.send({mutate(request){request.content[0].text='changed'}}),/owner binding/)
+  const pending=f.send(),rejection=assert.rejects(pending)
+  await f.entered.promise
+  f.ctx.unload();f.gate.resolve()
+  await rejection
+  assert.equal(f.counts().preparations,0)
+})
+
+test('cold snapshot failure keeps ordinary SDK behavior without owner enrollment',bounded,async t=>{
+  const f=coldFixture(t)
+  assert.deepEqual(await f.send({requestChange:{uncloneable(){}}}),{accepted:true})
+  assert.equal(f.counts().enrollments,0)
+})
 
 test('one staged controller binds distinct sessions and rejects the same session twice', bounded, t => {
   const f = fixture(t), a = f.add('a'), b = f.add('b')

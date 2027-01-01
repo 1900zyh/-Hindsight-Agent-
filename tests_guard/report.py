@@ -246,7 +246,9 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
                 'tests_guard/test_dsh_owner_intake.mjs', 'tests_guard/test_dsh_owner_skip.mjs',
                 'tests_guard/test_dsh_controller.mjs', 'tests_guard/test_dsh_prepared.mjs',
                 'tests_guard/test_dsh_lifecycle.mjs', 'tests_guard/test_dsh_host_reads.mjs',
-                'tests_guard/test_dsh_controller_multi.mjs']
+                'tests_guard/test_dsh_controller_multi.mjs', 'tests_guard/test_dsh_session_reads.mjs',
+                'tests_guard/test_dsh_project_worker.mjs', 'tests_guard/test_dsh_project_host.mjs',
+                'tests_guard/test_dsh_recall_retirement.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
         if skip_m099:
@@ -296,6 +298,9 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
         results['pg_dsh_multi'] = suite('pg_dsh_multi', args +
             ['tests_guard.pg_dsh_multi', '--pg-bin', str(binaries.resolve()),
+             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
+        results['pg_dsh_loader'] = suite('pg_dsh_loader', args +
+            ['tests_guard.pg_dsh_loader', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
     if codex_cli:
         results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)

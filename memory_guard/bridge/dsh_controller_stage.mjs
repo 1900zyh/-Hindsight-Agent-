@@ -71,6 +71,9 @@ export function stageDshController(sourcePackageDir, outputFile) {
   source = once(source,
     '\t\t\treturn this.commands.prompt(request, source);',
     '\t\t\treturn __memoryController.enterPrompt(this, request, signal, () => this.commands.prompt(request, source));')
+  source = once(source,
+    '\tasync prompt(request, source) {\n\t\tconst agent = await this.resolveAgent(request.sessionId);',
+    '\tasync prompt(request, source) {\n\t\tconst agent = await this.resolveAgent(request.sessionId);\n\t\tawait __memoryController.ensurePromptBinding(this, request, source, agent);')
   const dispatch = '\t\t\t\t\tif (request.mode === "steer") agent.steer(message); // [dsh-purge-safe-85] steer stays interrupt\n\t\t\t\t\telse agent.followup(message);'
   const fileBinding = '\t\t\t\t\tconst binding = __addDisposableResource$5(env_2, this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId), false);'
   source = once(source, fileBinding + '\n' + dispatch, [
