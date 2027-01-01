@@ -25,9 +25,15 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         placeholder = dict(count=1, tests=['M020 synthetic SDK registration probe'], diagnostics=[])
         with patch.object(reports, 'suite', side_effect=suite), \
                 patch.object(reports, 'dsh_steps', return_value=placeholder), \
-                patch.object(reports, 'dsh_owner_intake', return_value=placeholder):
+                patch.object(reports, 'dsh_owner_intake', return_value=placeholder), \
+                patch.object(reports, 'task_execution_sdk', return_value=placeholder) as task_sdk:
             results = reports.run_suites(package, binaries, dsh_sdk_root=sdk_root if sdk else None,
                                          skip_m099=skip_m099)
+            if sdk:
+                task_sdk.assert_called_once()
+                self.assertEqual(task_sdk.call_args.args[:2], (sdk_root, package))
+            else:
+                task_sdk.assert_not_called()
         return calls, results, package, binaries, sdk_root
 
     def test_M020_node_lifecycle_is_registered_once_in_the_actual_command(self):
@@ -115,6 +121,32 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertGreaterEqual(len(tests), 17)
         self.assertTrue(all('test_dsh_storage.' in item.id() and 'M020' in item.id() for item in tests))
         self.assertFalse(any(reports.erasure_only(item.id()) for item in tests))
+
+    def test_M017_M020_native_cli_group_receives_reviewed_executable_identity(self):
+        from tests_guard.codex_wire import CLIIdentity
+        home = Path(self.enterContext(TemporaryDirectory(prefix='native-registration-')))
+        package, binaries = home / 'package', home / 'pg'
+        package.mkdir()
+        binaries.mkdir()
+        expected = CLIIdentity('0.180.0-alpha.5.1', 'a' * 64)
+        with patch.object(reports, 'suite', return_value={'count': 2}) as exercise:
+            result = reports.codex_original('explicit-cli', package, binaries, {}, expected)
+        self.assertEqual(result, {'count': 2})
+        name, command, environment = exercise.call_args.args
+        self.assertEqual(name, 'pg_codex_original')
+        self.assertIn('tests_guard.pg_codex_original', command)
+        self.assertEqual(command[command.index('--codex-cli') + 1], 'explicit-cli')
+        self.assertEqual(command[command.index('--expected-cli-version') + 1], expected.version)
+        self.assertEqual(command[command.index('--expected-cli-sha256') + 1], expected.sha256)
+        self.assertEqual(command[command.index('--package') + 1], str(package.resolve()))
+        self.assertFalse(Path(command[command.index('--output-root') + 1]).exists())
+
+    def test_M017_M020_native_cli_group_is_optional_and_both_node_checks_are_registered(self):
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_codex_original', results)
+        self.assertIn('pg_service_integration', calls)
+        self.assertIn('tests_guard/test_codex_original_host.mjs', calls['node']['command'])
+        self.assertIn('tests_guard/test_codex_hook_ipc.mjs', calls['node']['command'])
 
 
 if __name__ == '__main__':

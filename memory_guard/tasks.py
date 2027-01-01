@@ -932,8 +932,15 @@ class TaskStore:
                 FROM task_receipts WHERE scope=? AND operation=?''', (self.scope, operation_id)).fetchone()
             return dict(row) if row and not _excluded(db, self.scope, row['task']) else None
 
-    def reconcile(self, operation_id, evidence):
-        """Attach independently verified success evidence after an interrupted call."""
+    def reconcile(self, operation_id, evidence, *, outcome='succeeded'):
+        """Resolve one interrupted call from independently verified terminal evidence.
+
+        The default preserves success-only callers. A failed terminal result
+        consumes the old operation and allows a separately authorized attempt.
+        Neither outcome starts or retries an operation.
+        """
+        if outcome not in ('succeeded', 'failed'):
+            raise ValueError('expected a terminal operation outcome')
         _check(operation_id, evidence)
         if not _known(evidence):
             return False
@@ -942,9 +949,71 @@ class TaskStore:
                              (self.scope, operation_id)).fetchone()
             if not row or _excluded(db, self.scope, row['task']):
                 return False
-            return bool(db.execute('''UPDATE task_receipts SET state='succeeded',evidence=?
+            return bool(db.execute('''UPDATE task_receipts SET state=?,evidence=?
                 WHERE scope=? AND operation=? AND state='unknown' ''',
-                                   (evidence, self.scope, operation_id)).rowcount)
+                                   (outcome, evidence, self.scope, operation_id)).rowcount)
+
+    def bind_execution(self, operation_id, binding):
+        """Persist one trusted run description before dispatch, without granting it.
+
+        An identical descriptor survives lost submit replies. A changed
+        descriptor for an operation or approval version is never substituted.
+        Existing execute_once performs its own final grant and lease checks.
+        """
+        _check(operation_id)
+        if not isinstance(binding, dict):
+            raise ValueError('expected a complete execution description')
+        snapshot = json.loads(_json(binding))
+        if snapshot.get('operation_id') != operation_id:
+            raise ValueError('execution operation mismatch')
+        task_id, action = snapshot.get('task_id'), snapshot.get('action')
+        _check(task_id, action)
+        version, revision = snapshot.get('version'), snapshot.get('revision')
+        if type(version) is not int or version <= 0 or type(revision) is not int or revision <= 0:
+            raise ValueError('invalid execution version')
+        payload = _json(snapshot)
+        if len(payload.encode()) > 16384:
+            raise ValueError('execution description exceeds 16 KiB')
+        with self._db(write=True, create=False) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS task_execution_bindings (
+                scope TEXT, operation TEXT, version INTEGER, binding TEXT NOT NULL,
+                PRIMARY KEY(scope,operation), UNIQUE(scope,version))""")
+            previous = db.execute('SELECT binding FROM task_execution_bindings WHERE scope=? AND operation=?',
+                                  (self.scope, operation_id)).fetchone()
+            if previous is not None:
+                return previous[0] == payload and not _excluded(db, self.scope, task_id)
+            if db.execute('SELECT 1 FROM task_execution_bindings WHERE scope=? AND version=?',
+                          (self.scope, version)).fetchone():
+                return False
+            grant = self._grant(db, task_id, action)
+            task = _current(db, self.scope, task_id)
+            if (not grant or grant['version'] != version or grant['revision'] != revision or
+                    not task or task['revision'] != revision or
+                    not isinstance(snapshot.get('environment'),dict) or
+                    any(_environment_changes(_environment(task),snapshot['environment'])) or
+                    db.execute('SELECT 1 FROM task_receipts WHERE scope=? AND (operation=? OR version=?)',
+                               (self.scope,operation_id,version)).fetchone()):
+                return False
+            lock = _lease(db,self.scope,task_id)
+            if (lock and (lock['owner'],lock['token']) != (snapshot.get('session'),snapshot.get('lease_id'))
+                    or not lock and snapshot.get('lease_id')):
+                return False
+            db.execute('INSERT INTO task_execution_bindings VALUES (?,?,?,?)',
+                       (self.scope,operation_id,version,payload))
+            return True
+
+    def execution_binding(self, operation_id):
+        """Read the durable run description. This never restores authorization."""
+        _check(operation_id)
+        if not self.path.is_file():
+            return None
+        with self._db() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_execution_bindings'").fetchone():
+                return None
+            row = db.execute('SELECT binding FROM task_execution_bindings WHERE scope=? AND operation=?',
+                             (self.scope,operation_id)).fetchone()
+            value = json.loads(row[0]) if row else None
+            return value if value and not _excluded(db,self.scope,value['task_id']) else None
 
     def execute_once(self, task_id, action, *, version, operation_id, run, session='', lease_id='',
                      environment=None):

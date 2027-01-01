@@ -392,6 +392,22 @@ SDK 的 `agent/disposed` 使用 `{agent}` 事件参数，控制器、原件登�
 
 `pg_dsh_loader` 在新建合成 profile 中用真实 Loader、Include、SDK、公开会话日志、Node 拥有的 Python 工作进程和临时 Hindsight 引擎验证这一链路。模型响应、向量、登录身份、许可与含义审核由测试明确提供。独立只读 SQL 核对允许的原件与派生事实关联。该测试可证明隔离集成，无法证明正式 Desktop 已部署、任意自然语言审核正确、真实模型最终答对或正式时延成本达标。
 
+## Codex 原件与本地更正接入
+
+`stageCodexOriginalCopy` 在既有逐字节固定的 coding-agents 副本中接入三个官方 Node 入口。SessionStart、UserPromptSubmit 和 Stop 通过 `createCodexHookSupervisor` 创建的本机私有管道连接可信启动宿主。每次实际 CLI 调用由宿主预先登记实际 prompt、独立调用标识、当前主用户策略及可选 resume session。组件不会安装旧自制 Python hook，不恢复上游无约束 retain，也不会从历史文字取得权限。相同账户的恶意进程仍属于宿主信任边界。
+
+`createCodexOriginalHost` 为每次启动方提交建立进程内不透明 token。准备记录绑定原生 session、turn 和完整 prompt 摘要，消费前不假设实际消息编号。`CodexHostStorage` 使用已有 DPAPI 原件 outbox，单独保护准备与原生消费绑定。原文先按本轮隐私审查处理，明确禁记采用 `excluded` 收据。收紧限制可在记录许可撤回后持久化，仍需当前主会话与固定项目的宿主核验。读取、记录和原件消费是分别核对的状态。
+
+可信启动方为 `CodexTranscriptReader` 固定 rollout 根、项目目录和实际会话路径。读取器核对文件、目录身份、完整 JSONL、重复 JSON 成员、连续 ordinal 和已经读过的前缀。路径登记是本机宿主 API，不能暴露给模型工具。`fold_codex_original` 核对完整日志中的 session_meta、task_started、turn_context、retained_source、UserMessage 和 task_complete，并关联实际用户消息编号、保留消息编号及来源版本。当前支持已审阅的纯文本 exec/user 日志词汇，未知来源和不完整回合返回 review。
+
+用户更正经当前许可、原话和含义审查后在本地账本生效，保留特殊属性的 REQUIRED 证据规则。远程原件保存独立进行。下一问需等此前已准备输入完成本地资格审查，已消费却未审查的输入取消后保持读取阻塞。取消不能证明其未消费。已完成保存或明确禁记的回合可正常结束。Stop 可能早于 task_complete 的持久化，宿主应在实际 CLI 结束后独立 recover，不能凭 Stop 标志确认消费。
+
+Responses 边界核对本轮已确认 hook、原生 thread/session/turn 头和完整实际 prompt，只接受显式完整输入，拒绝 item_reference、compaction 及重复元数据成员。可信宿主在 `beforeRead` 后用同一个 VerifiedHostReader 读取 context/revision，将当前证据仅加入这一次下游请求。输入完整性检查无法为任意调用者建立 owner 身份，启动方策略仍需真实可靠。需要处理已有旧 Guard 注入的历史时继续使用 `CodexThread` 的独立归属回执核验。
+
+`pg_codex_original` 使用固定实际 CLI、官方 staged Node hooks、私有管道、严格原生日志读取、真实本地账本与临时 Hindsight 引擎。正例连续三个回合输入6、更正7和提问，第三问实际模型输入证据为7，独立只读 SQL 核对两份允许原件和两条关联事实。另一例在真实日志证明更正已消费后调用宿主取消，后续读取拒绝，数据库没有原件或提取。该取消例不代表 CLI 原生中止，也不能撤回已经交给模型的旧输入。模型、向量及语义审核仍使用脚本依赖，测试无法证明模型最终回答准确率。
+
+宿主跨进程重启后的完整 pending 恢复、真实 CLI 子代理、原生中止、双会话并发及异常退出仍需实链测试。准备索引重新打开不恢复许可，旧进程 token 无法跨进程复用。启动方应重新登记真实会话、完整日志及当前授权。正式客户端配置、安装和业务库未由隔离测试修改。
+
 ## 项目身份与迁移
 
 - mapPathToBank 采用显式绝对路径和稳定库标识，目录显示名不参与路由。可以分别放在 harnesses.codex 与 harnesses.dsh 下。同名目录使用独立标识，内层明确映射优先。矛盾别名、空的内层映射、未登记的嵌套 Git 仓库及未知标识都会拒绝读取。普通子目录沿用父目录映射，需要隔离的子项目应显式登记或设为空字符串禁用。

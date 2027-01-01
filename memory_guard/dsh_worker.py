@@ -1,7 +1,7 @@
 """Explicit project worker owned by a trusted local Node plugin.
 
-Prototype implementation outside the repository. It starts no SDK, listener or
-model. The selected startup factory owns actual engine/storage construction.
+The worker starts no SDK, listener or model. The selected startup factory owns
+actual engine/storage construction.
 Permission means current delivered parent state, never atomic remote revocation.
 """
 from __future__ import annotations

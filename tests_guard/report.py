@@ -160,6 +160,47 @@ def validate_dsh_owner_intake(receipt):
         raise ValueError('incomplete DSH preference transition receipt')
 
 
+def task_execution_sdk(sdk, package, env):
+    """Actual SDK tools observe an owned process and durable task checkpoints."""
+    rows = []
+    for scenario, code, progress, phase, next_step in (
+            ('success', 0, '计算通过', '复核结果', '读取计算报告'),
+            ('failure', 3, '计算失败', '执行校验', '核对失败报告')):
+        command = [sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.task_execution_sdk',
+                   str(sdk.resolve(strict=True)), str(package.resolve(strict=True)), scenario]
+        run = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             encoding='utf8', check=True, timeout=60)
+        row = json.loads(run.stdout)
+        if (row.get('status') != 'passed' or row.get('processStarts') != 1 or row.get('processExit') != code or
+                row.get('tools') != ['task_run', 'task_continue'] or len(row.get('inputs', [])) != 4 or
+                row.get('networkAttempts') != 0 or row.get('realModelCalls') != 0 or
+                any(row.get(flag) is not True for flag in ('actualSdkToolEvents', 'realTaskStore', 'actualOwnedSubprocess',
+                                                          'parentAttestedAuthorization')) or
+                row.get('liveUserAuthorizationCollected') is not False or row.get('formalDesktopLoaded') is not False):
+            raise ValueError('incomplete actual task SDK receipt')
+        final = row['taskFinal']
+        if (final['revision'] != 3 or final['progress'] != progress or final['phase'] != phase or
+                final['next_step'] != next_step or row['operationReceipt']['status'] !=
+                ('succeeded' if code == 0 else 'failed')):
+            raise ValueError('task SDK final result mismatch')
+        rows.append(dict(row, stage='synthetic-sdk-owned-task-execution', suiteCounted=True))
+    print('task_execution_sdk', len(rows), flush=True)
+    return dict(count=len(rows), tests=['M007 M012 M030 SDK task execution ' + row['scenario'] for row in rows],
+                diagnostics=rows)
+
+
+def codex_original(codex, package, binaries, env, expected_cli=None):
+    """Native CLI hooks and consumed originals reach a disposable real engine."""
+    from .codex_wire import CLIIdentity, executable_sha256
+    expected = expected_cli or CLIIdentity()
+    with TemporaryDirectory(prefix='guard-native-original-report-') as output:
+        return suite('pg_codex_original', [sys.executable, '-B', '-X', 'utf8', '-m',
+            'tests_guard.pg_codex_original', '--pg-bin', str(binaries.resolve(strict=True)),
+            '--package', str(package.resolve(strict=True)), '--codex-cli', str(codex),
+            '--expected-cli-version', expected.version, '--expected-cli-sha256',
+            expected.sha256 or executable_sha256(codex), '--output-root', output], env)
+
+
 def cli_preflight(executable, expected_cli=None):
     """Reject an unintended executable before any regression group starts."""
     from tempfile import TemporaryDirectory
@@ -248,13 +289,15 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
                 'tests_guard/test_dsh_lifecycle.mjs', 'tests_guard/test_dsh_host_reads.mjs',
                 'tests_guard/test_dsh_controller_multi.mjs', 'tests_guard/test_dsh_session_reads.mjs',
                 'tests_guard/test_dsh_project_worker.mjs', 'tests_guard/test_dsh_project_host.mjs',
-                'tests_guard/test_dsh_recall_retirement.mjs']
+                'tests_guard/test_dsh_recall_retirement.mjs', 'tests_guard/test_codex_original_host.mjs',
+                'tests_guard/test_codex_hook_ipc.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
         if skip_m099:
             unit.append('--skip-m099')
         results = {'python': suite('python', unit, env)}
         modules = ('pg_refresh', 'pg_cost', 'pg_sources', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
+                   'pg_service_integration',
                    'pg_retain_host_recheck', 'pg_original_outbox',
                    'pg_host_send', 'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
                    'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
@@ -278,6 +321,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
     if dsh_sdk_root:
         results['dsh_steps'] = dsh_steps(dsh_sdk_root, env)
         results['dsh_owner_intake'] = dsh_owner_intake(dsh_sdk_root, package, env)
+        results['task_execution_sdk'] = task_execution_sdk(dsh_sdk_root, package, env)
         results['pg_dsh_owner_retain'] = suite('pg_dsh_owner_retain', args +
             ['tests_guard.pg_dsh_owner_retain', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
@@ -304,6 +348,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
     if codex_cli:
         results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)
+        results['pg_codex_original'] = codex_original(codex_cli, package, binaries, env, expected_cli)
     if ui_root is not None:
         env['HS_WEB_ROOT'] = str(ui_root.resolve(strict=True))
         for module in ('recent_ui', 'privacy_ui'):
