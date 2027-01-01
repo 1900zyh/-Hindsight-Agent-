@@ -21,6 +21,50 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
  def correct(self):self.ledger.record(self.claim,event_id='fix',source='corrected',kind='user',action='correct',value='7',expected=self.ledger.revision)
  async def test_refresh_settles_usage_and_then_idle(self):
   w=self.worker();self.assertEqual(await self.step(w),'verified');self.assertEqual(await self.step(w),'idle');self.assertEqual(w.usage(),dict(charged=3,requests=1,uncertain=0))
+ async def test_fixed_page_names_are_copied_and_unregistered_pages_stay_pending(self):
+  self.pages.register('other',[self.claim])
+  names={'status':'版本进度'}
+  worker=AsyncMaintenance(self.ledger,bank_id='fixed',daily_limit=100,per_refresh=10,page_names=names)
+  names['status']='caller changed';names['other']='unregistered'
+  seen=[]
+  async def publisher(d,c,k,m):
+   seen.append((d.page,d.name));self.charge(m);snap=replace(d,refreshed='done');return snap,snap
+  self.assertEqual(await self.step(worker,publisher),'verified')
+  self.assertEqual(await self.step(worker,publisher),'idle')
+  self.assertEqual(seen,[('status','版本进度')])
+  self.assertEqual([j['page'] for j in self.pages.pending()],['other'])
+ async def test_named_pages_loop_drains_ready_pages_without_another_wake(self):
+  self.pages.register('other',[self.claim]);done=asyncio.Event();seen=[];results=[]
+  worker=AsyncMaintenance(self.ledger,bank_id='fixed',daily_limit=100,per_refresh=10,
+   page_names={'status':'版本进度','other':'组件配置'})
+  async def publisher(d,c,k,m):
+   seen.append((d.page,d.name));self.charge(m);snap=replace(d,refreshed='done');return snap,snap
+  def observe(result):
+   results.append(result)
+   if result=='idle':done.set()
+  owner=AsyncMaintenanceLoop(worker,publisher,is_authorized=lambda:self.allowed,interval_seconds=60,on_result=observe)
+  owner.start()
+  try:await asyncio.wait_for(done.wait(),5)
+  finally:await owner.close()
+  self.assertEqual(set(seen),{('status','版本进度'),('other','组件配置')})
+  self.assertEqual(results,['verified','verified','idle'])
+  self.assertEqual(worker.usage(),dict(charged=6,requests=2,uncertain=0))
+ async def test_named_pages_keep_budget_pause_before_second_publication(self):
+  self.pages.register('other',[self.claim]);results=[];done=asyncio.Event()
+  worker=AsyncMaintenance(self.ledger,bank_id='fixed',daily_limit=12,per_refresh=10,
+   page_names={'status':'版本进度','other':'组件配置'})
+  def observe(result):
+   results.append(result)
+   if result=='deferred':done.set()
+  owner=AsyncMaintenanceLoop(worker,self.publish,is_authorized=lambda:True,interval_seconds=60,on_result=observe)
+  owner.start()
+  try:await asyncio.wait_for(done.wait(),5)
+  finally:await owner.close()
+  self.assertEqual(results,['verified','deferred']);self.assertEqual(len(self.calls),1)
+ def test_page_names_reject_malformed_registration(self):
+  for names in ({},[],{'status':''},{'status':None},{'status':'x'*257},{'status':'bad\x00name'},{'':'valid'}):
+   with self.subTest(names=names),self.assertRaises((ValueError,TypeError)):
+    AsyncMaintenance(self.ledger,bank_id='fixed',daily_limit=100,per_refresh=10,page_names=names)
  async def test_correction_is_writable_during_await_and_late_old_write_is_rejected(self):
   entered,release=asyncio.Event(),asyncio.Event()
   async def slow(d,c,k,m):entered.set();await release.wait();self.charge(m);s=replace(d,refreshed='later');return s,s

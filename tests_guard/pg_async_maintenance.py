@@ -6,6 +6,58 @@ from .pg_service_integration import ServiceIntegration
 from memory_guard.async_maintenance import AsyncMaintenance
 
 class AsyncMaintenanceService(ServiceIntegration):
+ async def test_owned_loop_drains_two_registered_page_names_with_real_engine_readbacks(self):
+  from memory_guard.async_maintenance import AsyncMaintenanceLoop
+  from memory_guard.service_integration import GuardedPageService,ServicePage
+  from hindsight_api.engine.response_models import ReflectResult
+  from hindsight_api.tracing import get_span_recorder
+  from hindsight_api.operation_runs import timed_operation
+  from hindsight_api.schema_context import _current_bank_id
+  from hindsight_api.engine.llm_trace import add_provider_input_tokens
+  self.spec=await self.retain('driver','V6')
+  names={str(uuid4()):name for name in ('版本进度','组件配置')}
+  for page,name in names.items():
+   self.pages.register(page,[self.spec.claim])
+   await self.engine.create_mental_model(self.bank,name,'driver version','seed pending',
+    mental_model_id=page,max_tokens=8,request_context=self.request)
+  service=GuardedPageService(engine=self.engine,validator=self.validator,pages=self.pages,sources=self.sources,
+   request_context=self.request,registrations=tuple(ServicePage(page,name,(self.spec,)) for page,name in names.items()))
+  self.addCleanup(service.close)
+  encode=self.engine.embeddings.encode_documents
+  async def vectors(texts):add_provider_input_tokens(2);return await encode(texts)
+  self.engine.embeddings.encode_documents=vectors
+  requests=[]
+  async def reflect(**kwargs):
+   requests.append(kwargs['query']);token=_current_bank_id.set(self.bank)
+   try:
+    with timed_operation('reflect',self.bank):
+     get_span_recorder().record_llm_call(provider='scripted',model='fixture',scope='reflect',messages=[],response_content=None,
+      input_tokens=2,output_tokens=1,cached_tokens=0,thoughts_tokens=0,duration=.001)
+   finally:_current_bank_id.reset(token)
+   return ReflectResult(text=self.spec.line,based_on={'world':[{'id':self.spec.fact_id,'text':self.spec.line}]})
+  self.engine.reflect_async=reflect
+  worker=AsyncMaintenance(self.ledger,bank_id=self.bank,daily_limit=100,per_refresh=10,lease=30,page_names=names)
+  done=asyncio.Event();results=[]
+  def observe(result):
+   results.append(result)
+   if result=='idle':done.set()
+  owner=AsyncMaintenanceLoop(worker,partial(service.publish_for_maintenance,is_authorized=lambda:True),
+   is_authorized=lambda:True,interval_seconds=60,on_result=observe)
+  owner.start()
+  try:await asyncio.wait_for(done.wait(),15)
+  finally:await owner.close()
+  self.assertEqual(results,['verified','verified','idle']);self.assertEqual(len(requests),2)
+  saved=await self.db.fetch('SELECT id,name,content FROM mental_models WHERE bank_id=$1',self.bank)
+  self.assertEqual({str(row['id']):row['name'] for row in saved},names)
+  self.assertTrue(all(row['content'].strip()==self.spec.line for row in saved))
+  self.assertTrue(self.pages.progress('driver')['pages_verified'])
+  self.assertEqual(worker.usage(),dict(charged=10,requests=2,uncertain=0))
+  self.assertTrue(owner.task.done())
+  self.evidence.append(dict(stage='async-real-engine-multiple-names-loop',real_engine=True,temporary_pg=True,
+   registered_names=list(names.values()),verified_pages=2,actual_refreshes=len(requests),
+   independent_read_engine=True,independent_sql=True,loop_results=results,loop_closed=owner.task.done(),
+   charged=10,requests=2,uncertain=0,real_model_calls=0,scripted_provider_events=True,formal_service_installed=False))
+
  async def open_engine(self):
   from unittest.mock import patch
   import os

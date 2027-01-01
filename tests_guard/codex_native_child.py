@@ -13,6 +13,9 @@ import os
 import subprocess
 import tempfile
 import sys
+import importlib.util
+_spec=importlib.util.spec_from_file_location('codex_child_linkage',Path(__file__).with_name('codex_child_linkage.py'))
+_linkage=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(_linkage)
 
 BASELINE_COMMIT = '7a15ddabc8798db3e399f14ca282c0eed241a42b'
 BASELINE_BLOB = 'c80e605d25296266fc1980ed9c22f759d5b9ea9f'
@@ -57,6 +60,7 @@ def _run_case(*, runner, repository, cli, package, output_root, adapter, label, 
         raise AssertionError(f'child model marker changed unexpectedly for {label}')
     if receipt.get('parent_read_calls') != 2:
         raise AssertionError(f'parent read count changed unexpectedly for {label}')
+    _linkage.verify_linkage(receipt['native_linkage'],expected_child_reads=1 if label=='baseline' else 0)
     return receipt
 
 

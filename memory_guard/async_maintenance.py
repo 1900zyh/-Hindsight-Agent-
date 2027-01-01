@@ -9,6 +9,7 @@ import math
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 import inspect
+from types import MappingProxyType
 import uuid
 
 from .ledger import fingerprint, identifier
@@ -71,7 +72,14 @@ class AsyncMaintenance(Maintenance):
     An external write can finish after a correction. The final local guard will
     reject it and preserve the newer pending job, without asserting rollback.
     """
-    def __init__(self, ledger, *, bank_id, daily_limit, per_refresh, lease=300, active_pages=None):
+    def __init__(self, ledger, *, bank_id, daily_limit, per_refresh, lease=300, active_pages=None, page_names=None):
+        if page_names is not None:
+            if (type(page_names) is not dict or not page_names or
+                    any(type(name) is not str or not name.strip() or len(name)>256 or '\x00' in name
+                        for name in page_names.values())):
+                raise ValueError('expected fixed registered page names')
+            page_names={identifier(page):name for page,name in page_names.items()}
+        self._page_names=None if page_names is None else MappingProxyType(page_names)
         super().__init__(ledger,daily_limit=daily_limit,per_refresh=per_refresh,lease=lease,active_pages=active_pages)
         self.bank = identifier(bank_id)
         with self.db.connect(write=True) as db:
@@ -103,8 +111,10 @@ class AsyncMaintenance(Maintenance):
         if not current():return 'unauthorized'
         if self.paused():return 'paused'
         jobs = self._ordered(self.pages.pending(due_only=True))
+        if self._page_names is not None:
+            jobs=[job for job in jobs if job['page'] in self._page_names]
         for job in jobs:
-            draft = self.pages.draft(job['page'],name)
+            draft = self.pages.draft(job['page'],self._page_names[job['page']] if self._page_names is not None else name)
             if draft is not None:break
         else:return 'missing_evidence' if jobs else 'idle'
         if not current():return 'unauthorized'
@@ -221,7 +231,11 @@ class AsyncMaintenanceLoop:
                 if inspect.iscoroutine(callback):callback.close()
                 raise TypeError('expected synchronous bounded result observer')
             if self.closed:break
-            if self.wake.is_set():continue
+            if result=='verified' or self.wake.is_set():
+                # Drain distinct ready pages without waiting a polling interval.
+                # A failed or budget-deferred page still waits for a new wake.
+                await asyncio.sleep(0)
+                continue
             try:await asyncio.wait_for(self.wake.wait(),self.interval)
             except TimeoutError:pass
 

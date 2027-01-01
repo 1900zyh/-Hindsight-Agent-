@@ -16,6 +16,9 @@ REPO=args.repository.resolve(strict=True)
 sys.path.insert(0,str(REPO))
 CLI=args.cli.resolve(strict=True)
 from tests_guard import codex_wire as wire
+import importlib.util
+_spec=importlib.util.spec_from_file_location('codex_child_linkage',Path(__file__).with_name('codex_child_linkage.py'))
+_linkage=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(_linkage)
 EXPECTED=wire.CLIIdentity(args.expected_cli_version,args.expected_cli_sha256)
 root=args.output_root.resolve(strict=True)/('native-child-run'+args.run_id)
 root.mkdir();work=root/'work';work.mkdir();(root/'codex').mkdir()
@@ -76,6 +79,8 @@ try:
  receipt=dict(exit_code=result.returncode,request_count=len(requests),tool_names=[t.get('name',t.get('function',{}).get('name'))for t in requests[0]['body'].get('tools',[])]if requests else[],hook_events=rows,read_calls=reads,real_model_calls=0,actual_cli=True,actual_child_established=bool(child_requests),cli=wire.identity_receipt(identity,EXPECTED),implementation_sha256=implementation_hash,
   child_read_calls=sum('agent_id'in r['input']for r in reads),parent_read_calls=sum('agent_id'not in r['input']for r in reads),
   child_model_marker_count=sum(json.dumps(r['body']['input']).count('synthetic-guard-parent-evidence')for r in child_requests))
+ receipt['native_linkage']=_linkage.build_linkage(rows,reads,requests)
+ _linkage.verify_linkage(receipt['native_linkage'],expected_child_reads=1 if args.run_id=='baseline' else 0)
  (root/'requests.json').write_text(json.dumps(requests,ensure_ascii=False),encoding='utf8');(root/'receipt.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf8')
  print(json.dumps({k:v for k,v in receipt.items()if k not in('hook_events','read_calls')},ensure_ascii=False))
  print(json.dumps({'hooks':[{k:v for k,v in r['input'].items()if k in('hook_event_name','session_id','agent_id','agent_type','source')}for r in rows],'read_count':len(reads)},ensure_ascii=False))

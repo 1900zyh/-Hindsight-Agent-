@@ -190,11 +190,143 @@ def task_execution_sdk(sdk, package, env):
                 diagnostics=rows)
 
 
-def codex_original(codex, package, binaries, env, expected_cli=None, *, restart=False):
+def validate_task_selection_receipt(row):
+    """Correlate one synthetic SDK flow with its actual messages and fixed task."""
+    def require(value):
+        if not value:
+            raise ValueError('incomplete task selection SDK receipt')
+    def integer(value, expected):
+        return type(value) is int and value == expected
+    def text(message):
+        return '\n'.join(part.get('text', '') for part in message['content'])
+    try:
+        require(row['status'] == 'passed')
+        for flag in ('synthetic', 'actualSdkTools', 'currentOwnerIngressAttested',
+                     'realOwnedSubprocess', 'originalRunOnlyObserved'):
+            require(row[flag] is True)
+        for flag in ('realSemanticInterpreter', 'formalDesktopLoaded', 'liveAuthorizationCollected'):
+            require(row[flag] is False)
+        require(integer(row['realModelCalls'], 0) and integer(row['networkAttempts'], 0)
+                and integer(row['processExit'], 0) and integer(row['final']['processStarts'], 1))
+        phases = ['ambiguous', 'selected', 'confirm', 'running', 'unknown', 'finished']
+        prompts = ['继续', '继续 UI-4 任务', '确认', '继续', '继续', '继续']
+        states = ['choose', 'ready', 'approved', 'track', 'verify', 'read_result']
+        users, ingress, inputs = row['publicUsers'], row['ingress'], row['inputs']
+        require(len(users) == len(ingress) == 6 and len(inputs) == 10)
+        session = users[0]['sessionId']
+        require(isinstance(session, str) and bool(session) and
+                len({user['id'] for user in users}) == 6)
+        question = row['questionMessageId']
+        require(isinstance(question, str) and bool(question))
+        for index, (user, event) in enumerate(zip(users, ingress, strict=True)):
+            require(user == dict(sessionId=session, id=user['id'], rpcId=phases[index], text=prompts[index]))
+            require(isinstance(user['id'], str) and bool(user['id']))
+            require(event['payload'] == dict(session=session, turn=phases[index], source=user['id'],
+                text=prompts[index], reply_to=question if index == 2 else ''))
+            result = event['result']
+            require(result['status'] == states[index] and result['execute'] is False and
+                    result['task_id'] == (None if index == 0 else 'UI-4'))
+        proposal = row['proposal']
+        require(proposal == dict(status='pending', version=1, revision=1, execute=False,
+                                 task_id='UI-4', action='compute'))
+        require(integer(proposal['version'], 1) and integer(proposal['revision'], 1) and proposal['execute'] is False)
+        confirmation = ingress[2]['result']['confirmation']
+        require(confirmation == dict(status='approved', version=1, revision=1) and
+                integer(confirmation['version'], 1) and integer(confirmation['revision'], 1))
+        questions = [message for message in row['publicAssistant'] if message['id'] == question]
+        require(len(questions) == 1)
+        shown = text(questions[0])
+        require(shown.startswith('当前方案 '))
+        shown_proposal, _end = json.JSONDecoder().raw_decode(shown.removeprefix('当前方案 '))
+        require(shown_proposal == proposal)
+        tool_rows = row['toolResults']
+        require(len(tool_rows) == 4 and [item['operation'] for item in tool_rows] ==
+                ['start', 'continue', 'continue', 'continue'])
+        require([item['result']['status'] for item in tool_rows] == ['unknown', 'track', 'verify', 'read_result'])
+        require(tool_rows[0]['result']['executed'] is None and
+                all(item['result']['executed'] is False for item in tool_rows[1:]))
+        views = []
+        last_indices = [0, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+        reply_counts = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4]
+        tool_phases = ['confirm', 'running', 'unknown', 'finished']
+        for messages, last, replies in zip(inputs, last_indices, reply_counts, strict=True):
+            actual_users = [message for message in messages if message.get('source', {}).get('kind') == 'user']
+            require(len(actual_users) == last + 1)
+            for message, user in zip(actual_users, users[:last + 1], strict=True):
+                require(message['id'] == user['id'] and message['role'] == 'user' and
+                        message['source'] == dict(kind='user', rpcId=user['rpcId']) and text(message) == user['text'])
+            if last >= 2:
+                require(any(message['id'] == question and message['role'] == 'assistant' and
+                            message['content'] == questions[0]['content'] for message in messages))
+            checkpoints = [message for message in messages if message.get('source', {}).get('kind') == 'plugin:task-selection']
+            require(bool(checkpoints) and checkpoints[-1]['source']['form'] == 'checkpoint')
+            views.append(json.loads(text(checkpoints[-1])))
+            results = [message for message in messages if message['role'] == 'tool']
+            calls = [part for message in messages if message['role'] == 'assistant'
+                     for part in message['content'] if part['type'] == 'tool-call']
+            require(len(results) == len(calls) == replies)
+            for index, (call, result) in enumerate(zip(calls, results, strict=True)):
+                require(call == dict(type='tool-call', name='task_run' if index == 0 else 'task_continue',
+                    id='tool-' + tool_phases[index], arguments='{}'))
+                require(result['toolCallId'] == call['id'] and result['isError'] is False and
+                        json.loads(text(result)) == tool_rows[index]['result'])
+        require(views == row['views'] and [view['status'] for view in views] ==
+                ['choose', 'ready', 'ready', 'track', 'track', 'track', 'verify', 'verify', 'read_result', 'ready'])
+        require(views[0]['view']['检查点'] == [dict(task_id='API-8', title='接口校验'),
+                                                    dict(task_id='UI-4', title='界面校验')])
+        for index, view in enumerate(views):
+            require(view['task_id'] == (None if index == 0 else 'UI-4') and
+                    view['view']['允许执行'] is False)
+        final = row['final']
+        selected, other, receipt = final['selectedTask'], final['otherTask'], final['receipt']
+        for task, task_id, revision, progress, phase, next_step in (
+                (selected, 'UI-4', 3, '通过', '复核', '读取报告'),
+                (other, 'API-8', 1, '待运行', '准备', '计算')):
+            require(task['task_id'] == task_id and integer(task['revision'], revision) and
+                    task['status'] == 'active' and task['progress'] == progress and task['phase'] == phase and
+                    task['next_step'] == next_step and task['constraints'] == ['不得发布'] and
+                    task['environment'] == dict(build='A', attempt=1) and integer(task['environment']['attempt'], 1))
+        require('run' not in other and not other.get('evidence'))
+        require(selected['evidence'] == ['result.json'] and selected['run'] ==
+                dict(build='A', attempt=1, id='owned-UI-4', status='passed', evidence='result.json') and
+                integer(selected['run']['attempt'], 1))
+        require(receipt == dict(operation='owned-UI-4', task='UI-4', action='compute', version=1,
+                                status='succeeded', evidence='result.json') and integer(receipt['version'], 1))
+        require(tool_rows[0]['result']['checkpoint']['status'] == 'saved' and
+                integer(tool_rows[0]['result']['checkpoint']['revision'], 2))
+        require(tool_rows[1]['result']['checkpoint']['status'] == 'duplicate' and
+                integer(tool_rows[1]['result']['checkpoint']['applied_revision'], 2) and
+                tool_rows[1]['result']['checkpoint']['conflicts'] == [])
+        terminal = tool_rows[3]['result']
+        require(terminal['outcome'] == 'succeeded' and terminal['evidence'] == receipt['evidence'] and
+                terminal['checkpoint']['status'] == 'saved' and terminal['checkpoint']['task'] == selected)
+        latest = views[-1]['view']['检查点']
+        require(len(latest) == 1 and all(latest[0][key] == selected[key] for key in
+                ('task_id', 'revision', 'phase', 'progress', 'next_step', 'evidence', 'constraints')))
+        for name in ('cordis', 'dsh-agent-loop', 'dsh-tool-registry-native'):
+            require(isinstance(row['versions'][name], str) and bool(row['versions'][name].strip()))
+    except (KeyError, TypeError, IndexError, AttributeError, StopIteration) as error:
+        raise ValueError('incomplete task selection SDK receipt') from error
+
+
+def task_selection_sdk(sdk, env):
+    """One actual SDK flow with synthetic selection and owner-ingress attestations."""
+    command = [sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.task_selection_sdk',
+               str(sdk.resolve(strict=True))]
+    run = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         encoding='utf8', check=True, timeout=60)
+    row = json.loads(run.stdout)
+    validate_task_selection_receipt(row)
+    print('task_selection_sdk', 1, flush=True)
+    return dict(count=1, tests=['M007 M008 M012 M050 SDK current task selection and proposal binding'],
+                diagnostics=[dict(row, stage='synthetic-sdk-task-selection', suiteCounted=True)])
+
+
+def codex_original(codex, package, binaries, env, expected_cli=None, *, restart=False, application=False):
     """Native CLI hooks and consumed originals reach a disposable real engine."""
     from .codex_wire import CLIIdentity, executable_sha256
     expected = expected_cli or CLIIdentity()
-    group = 'pg_codex_restart' if restart else 'pg_codex_original'
+    group = 'pg_codex_app_restart' if application else 'pg_codex_restart' if restart else 'pg_codex_original'
     with TemporaryDirectory(prefix='guard-native-original-report-') as output:
         return suite(group, [sys.executable, '-B', '-X', 'utf8', '-m',
             'tests_guard.' + group, '--pg-bin', str(binaries.resolve(strict=True)),
@@ -217,6 +349,30 @@ def codex_native_child(codex, package, env, expected_cli=None):
     return dict(count=2, tests=['M078 actual CLI native child historical negative control',
                               'M078 actual CLI native child current adapter excludes parent memory'],
         diagnostics=[dict(receipt, stage='codex-native-child-ab', synthetic=True, formal_deployment=False)])
+
+
+def codex_native_cancel(codex, package, env, expected_cli=None):
+    """Native interruption preserves review and blocks reads in a disposable profile."""
+    import asyncio
+    from .codex_native_cancel import run_native_cancel, validate_receipt
+    from .codex_wire import CLIIdentity, executable_sha256, identity_receipt
+    expected = expected_cli or CLIIdentity()
+    if not isinstance(expected, CLIIdentity):
+        raise ValueError('expected CLI identity')
+    pinned = CLIIdentity(expected.version, expected.sha256 or executable_sha256(codex))
+    with TemporaryDirectory(prefix='gnc-') as output:
+        receipt = asyncio.run(run_native_cancel(repository=ROOT, cli=codex, package=package, output_root=output,
+            expected_cli_version=pinned.version, expected_cli_sha256=pinned.sha256))
+    validate_receipt(receipt)
+    identity = receipt.get('cli')
+    if (receipt.get('automaticRecoveryEstablished') is not False or receipt.get('formalDeployment') is not False or
+            not isinstance(identity, dict) or identity != identity_receipt(pinned, pinned) or
+            any(identity.get(flag) is not True for flag in ('cli_verified', 'cli_binary_unchanged', 'sha256_pinned')) or
+            executable_sha256(codex) != pinned.sha256):
+        raise ValueError('incomplete native interrupt scope or CLI identity')
+    print('codex_native_cancel', 1, flush=True)
+    return dict(count=1, tests=['M017 M020 actual CLI native interruption remains review and blocks reads'],
+        diagnostics=[dict(receipt, stage='codex-native-interrupt-review', synthetic=True, formal_deployment=False)])
 
 
 def cli_preflight(executable, expected_cli=None):
@@ -341,6 +497,10 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['dsh_steps'] = dsh_steps(dsh_sdk_root, env)
         results['dsh_owner_intake'] = dsh_owner_intake(dsh_sdk_root, package, env)
         results['task_execution_sdk'] = task_execution_sdk(dsh_sdk_root, package, env)
+        results['task_selection_sdk'] = task_selection_sdk(dsh_sdk_root, env)
+        results['pg_semantic_pages'] = suite('pg_semantic_pages', args +
+            ['tests_guard.pg_semantic_pages', '--pg-bin', str(binaries.resolve()),
+             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
         results['pg_dsh_owner_retain'] = suite('pg_dsh_owner_retain', args +
             ['tests_guard.pg_dsh_owner_retain', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
@@ -369,7 +529,9 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)
         results['pg_codex_original'] = codex_original(codex_cli, package, binaries, env, expected_cli)
         results['pg_codex_restart'] = codex_original(codex_cli, package, binaries, env, expected_cli, restart=True)
+        results['pg_codex_app_restart'] = codex_original(codex_cli, package, binaries, env, expected_cli, application=True)
         results['codex_native_child'] = codex_native_child(codex_cli, package, env, expected_cli)
+        results['codex_native_cancel'] = codex_native_cancel(codex_cli, package, env, expected_cli)
     if ui_root is not None:
         env['HS_WEB_ROOT'] = str(ui_root.resolve(strict=True))
         for module in ('recent_ui', 'privacy_ui'):

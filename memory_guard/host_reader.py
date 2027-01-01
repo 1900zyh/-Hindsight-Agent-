@@ -8,6 +8,7 @@ may consume the provisional snapshot, after a matching revision check.
 from __future__ import annotations
 
 import json
+import inspect
 import sqlite3
 from dataclasses import dataclass, replace
 from time import monotonic
@@ -69,7 +70,7 @@ _PROGRESS_REASONS = {
 class VerifiedHostReader:
     def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None,
                  experience_lookup=None, reviewed_diagnostics=None, task_lookup=None, allow_decision_recall=None,
-                 correction_lookup=None, branch_labels=(), branch_label_lookup=None):
+                 correction_lookup=None, branch_labels=(), branch_label_lookup=None,semantic_lookup=None):
         """Optionally rank reviewed sources for queries the host clears for search.
 
         The predicate runs before sending any query to the engine, which may
@@ -94,6 +95,7 @@ class VerifiedHostReader:
         self._experience_lookup = experience_lookup
         self._task_lookup = task_lookup
         self._correction_lookup = correction_lookup
+        self._semantic_lookup = semantic_lookup
         self._busy = False
         self._pending = None
         if (not isinstance(branch, str) or sources.scope != self._scope or
@@ -102,6 +104,7 @@ class VerifiedHostReader:
                 (experience_lookup is not None and not callable(experience_lookup)) or
                 (task_lookup is not None and not callable(task_lookup)) or
                 (correction_lookup is not None and not callable(correction_lookup)) or
+                (semantic_lookup is not None and not callable(semantic_lookup)) or
                 any(type(s) is not SourceSpec or s.scope != self._scope or s.bank_id != self._bank
                     for s in self._specs) or len({s.source for s in self._specs}) != len(self._specs)):
             raise ValueError('invalid host binding')
@@ -304,7 +307,37 @@ class VerifiedHostReader:
         if (external and self._allow_decision_recall(question) is not True) or self._calendar(question) != plan:
             raise RuntimeError('decision scope changed before delivery')
 
+    async def _semantic(self,query):
+        if self._semantic_lookup is None or not query.strip():return None
+        from .semantic_pages import SemanticPageRequest,SemanticPageHost
+        request=self._semantic_lookup(query)
+        if inspect.isawaitable(request):
+            if inspect.iscoroutine(request):request.close()
+            raise TypeError('semantic selection must be synchronous')
+        if request is None:return None
+        if (type(request) is not SemanticPageRequest or type(request.host) is not SemanticPageHost or
+            (request.scope,request.bank,request.branch)!=(self._scope,self._bank,self._branch) or
+            request.host.ledger is not self._ledger or request.host.sources is not self._sources):
+            raise PermissionError('semantic read scope mismatch')
+        page=request.host.registrations.get(request.page_id)
+        if page is None or page.branch!=self._branch:raise PermissionError('semantic registered branch mismatch')
+        state=_state(self._ledger)
+        result=await request.host.current(request.page_id)
+        if _state(self._ledger)!=state:raise RuntimeError('semantic source state changed')
+        self._check(self._scope.client,self._scope.project,self._branch)
+        if result['status']!='verified':raise PermissionError('semantic current unavailable')
+        context=encode({'语义页面':result['context'],'核验范围':'当前原件与语义审核回执','允许执行':False})
+        if len(context.encode())>1800:raise PermissionError('semantic page exceeds context budget')
+        stamp=(query,request,result['semantic_binding'],result['candidate_digest'])
+        return dict(context=context,answer='',method='context',revision=state,semantic=stamp)
+
     async def _confirm(self, pending):
+        if 'semantic' in pending:
+            query,selection,binding,digest=pending['semantic']
+            current=await self._semantic(query)
+            if current is None or current['semantic']!=(query,selection,binding,digest) or current['revision']!=pending['revision']:
+                raise RuntimeError('semantic page changed before delivery')
+            return
         if 'decision' in pending:
             self._check_decision(pending['decision'])
         marker = object()
@@ -392,6 +425,11 @@ class VerifiedHostReader:
         self._busy = True
         pending, self._pending = self._pending, None
         try:
+            # Semantic pages are full contextual evidence. This short-answer
+            # path has no independent natural-language answer verification.
+            # Consume the provisional pair without emitting a derived answer.
+            if 'semantic' in pending:
+                return False
             def recheck():
                 self._check_pending(pending)
                 if 'decision' in pending:
@@ -434,6 +472,8 @@ class VerifiedHostReader:
                 snapshot = await self._decision(query, snapshot)
             if snapshot is None:
                 snapshot = read_experience(self._ledger, branch, self._experience_lookup, query)
+            if snapshot is None:
+                snapshot = await self._semantic(query)
             if (snapshot is None and query.strip() and self._allow_mixed_recall is not None
                     and self._allow_mixed_recall(query) is True):
                 # Leave time for the gateway to receive an explicit timeout
@@ -455,6 +495,8 @@ class VerifiedHostReader:
                 raise RuntimeError('stale host read')
             self._pending = dict(revision=snapshot['revision'], injected=tuple(snapshot.get('injected', ())),
                                  live_sources=tuple(snapshot.get('live_sources', ())))
+            if 'semantic' in snapshot:
+                self._pending['semantic'] = snapshot['semantic']
             if 'decision' in snapshot:
                 self._pending['decision'] = snapshot['decision']
             if 'binding' in snapshot:

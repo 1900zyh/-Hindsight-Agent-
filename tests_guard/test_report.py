@@ -1,5 +1,6 @@
 """A noisy result still needs an explicit, distinct successful test ID."""
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
@@ -7,10 +8,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from tests_guard import codex_wire as wire
 
-from tests_guard.report import codex_boundary, dsh_steps, run_suites, suite
+from tests_guard.report import (codex_boundary, codex_native_cancel, dsh_steps, run_suites, suite,
+                                task_selection_sdk, validate_task_selection_receipt)
 
 
 class CodexBoundary(unittest.TestCase):
@@ -33,6 +35,7 @@ class CodexBoundary(unittest.TestCase):
         with (patch('tests_guard.report.suite') as groups_mock, patch('tests_guard.report.subprocess.run') as run,
               patch('tests_guard.codex_wire.run', return_value='codex-cli ' + wire.VERSION),
               patch('tests_guard.report.codex_native_child', return_value={'count': 2}) as native_child,
+              patch('tests_guard.report.codex_native_cancel', return_value={'count': 1}) as native_cancel,
               redirect_stdout(StringIO())):
             run.return_value.stdout = json.dumps(valid)
             groups = run_suites(root, root, skip_m099=True, codex_cli=self.executable)
@@ -40,6 +43,14 @@ class CodexBoundary(unittest.TestCase):
             native_child.assert_called_once()
             self.assertEqual(native_child.call_args.args[:2], (self.executable, root))
             self.assertEqual(groups['codex_native_child'], {'count': 2})
+            native_cancel.assert_called_once()
+            self.assertEqual(native_cancel.call_args.args[:2], (self.executable, root))
+            self.assertEqual(native_cancel.call_args.args[2], native_child.call_args.args[2])
+            self.assertIsNone(native_cancel.call_args.args[3])
+            self.assertEqual(groups['codex_native_cancel'], {'count': 1})
+            application,=[call for call in groups_mock.call_args_list if call.args[0]=='pg_codex_app_restart']
+            self.assertIn('tests_guard.pg_codex_app_restart',application.args[1])
+            self.assertEqual(application.args[1][application.args[1].index('--codex-cli')+1],str(self.executable))
             self.assertIn('tests_guard/test_codex_reference.mjs',
                           next(c.args[1] for c in groups_mock.call_args_list if c.args[0] == 'node'))
             self.assertEqual(result['count'], len(set(result['tests'])))
@@ -81,6 +92,76 @@ class CodexBoundary(unittest.TestCase):
         self.assertEqual(captured.getvalue(), '')
 
 
+class NativeCancelReport(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix='guard-cancel-unit-')
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.cli = self.root / 'codex-fixture'
+        self.cli.write_bytes(b'non-executable cancellation CLI fixture')
+        self.digest = wire.executable_sha256(self.cli)
+
+    def receipt(self, version=wire.VERSION):
+        identity = wire.CLIIdentity(version, self.digest)
+        return dict(status='passed', actualCLI=True, actualOfficialNodeHooks=True, actualPrivateIPC=True,
+            actualLocalStores=True, nativeInterrupted=True, preparedBeforeInterrupt=True, beforeReadBlocked=True,
+            signalAcknowledged=True, hostCancelCalled=False, hostCancelCalls=0, qualificationCalls=0, engineCalls=0,
+            realModelCalls=0, cliExitCode=1, operations=['prepare', 'readTranscript', 'foldTranscript'],
+            folds=[dict(state='review', reason='unsupported_user_source')],
+            host=dict(recoverRejected=True, readBlocked=True), ledger=dict(value='6', revision=1),
+            nativeUserOrdinal=1, nativeNoticeOrdinal=2, nativeAbortOrdinal=3,
+            native_interruption=dict(format='codex-native-interruption-v1',
+                user=dict(ordinal=1, type='event_msg', payload_type='item_completed',
+                          item_type='UserMessage', turn_id='synthetic-turn'),
+                notice=dict(ordinal=2, type='response_item', content_item_kinds=['generic.turn_aborted']),
+                abort=dict(ordinal=3, type='event_msg', payload_type='turn_aborted', reason='interrupted',
+                           turn_id='synthetic-turn', root_turn_id='synthetic-turn')),
+            cli=wire.identity_receipt(identity, identity), automaticRecoveryEstablished=False, formalDeployment=False)
+
+    def test_one_native_interrupt_group_is_bound_to_the_explicit_cli(self):
+        for expected in (None, wire.CLIIdentity('0.180.0-alpha.5.1', self.digest)):
+            version = expected.version if expected else wire.VERSION
+            with (self.subTest(expected=expected), patch('tests_guard.codex_native_cancel.run_native_cancel',
+                    new_callable=AsyncMock, return_value=self.receipt(version)) as run, redirect_stdout(StringIO())):
+                result = codex_native_cancel(self.cli, self.root, {'SYNTHETIC': '1'}, expected)
+            run.assert_awaited_once()
+            arguments = run.await_args.kwargs
+            self.assertEqual(arguments['cli'], self.cli)
+            self.assertEqual(arguments['package'], self.root)
+            self.assertEqual(arguments['repository'], Path(__file__).resolve().parents[1])
+            self.assertEqual(arguments['expected_cli_version'], version)
+            self.assertEqual(arguments['expected_cli_sha256'], self.digest)
+            self.assertTrue(Path(arguments['output_root']).name.startswith('gnc-'))
+            self.assertFalse(Path(arguments['output_root']).exists())
+            self.assertEqual(result['count'], 1)
+            self.assertEqual(len(result['tests']), 1)
+            row, = result['diagnostics']
+            self.assertEqual(row['stage'], 'codex-native-interrupt-review')
+            self.assertIs(row['synthetic'], True)
+            self.assertIs(row['formal_deployment'], False)
+            self.assertIs(row['automaticRecoveryEstablished'], False)
+
+    def test_native_scope_identity_and_interruption_failures_are_not_counted(self):
+        for change in (dict(automaticRecoveryEstablished=True), dict(automaticRecoveryEstablished=0),
+                dict(formalDeployment=True), dict(formalDeployment=0), dict(nativeInterrupted=False),
+                dict(realModelCalls=1), dict(ledger=dict(value='7', revision=2)), dict(cli=None),
+                dict(cli=dict(self.receipt()['cli'], cli_sha256='0' * 64)),
+                dict(cli=dict(self.receipt()['cli'], cli_verified=1)),
+                dict(cli=dict(self.receipt()['cli'], cli='0.1.0'))):
+            with (self.subTest(change=change), patch('tests_guard.codex_native_cancel.run_native_cancel',
+                    new_callable=AsyncMock, return_value=dict(self.receipt(), **change)),
+                    self.assertRaises(ValueError), redirect_stdout(StringIO())):
+                codex_native_cancel(self.cli, self.root, {})
+
+    def test_failed_native_interrupt_propagates_and_cleans_temporary_profile(self):
+        error = RuntimeError('synthetic native interruption failure')
+        with (patch('tests_guard.codex_native_cancel.run_native_cancel', new_callable=AsyncMock,
+                side_effect=error) as run, self.assertRaises(RuntimeError) as raised):
+            codex_native_cancel(self.cli, self.root, {})
+        self.assertIs(raised.exception, error)
+        self.assertFalse(Path(run.await_args.kwargs['output_root']).exists())
+
+
 class DshSteps(unittest.TestCase):
     samples = [dict(scenario=name, stale=False, modelCalls=2, toolCalls=1, before='driver / version = 6', after=after)
                for name, after in [('correction', 'driver / version = 7'), ('read-failure',
@@ -96,6 +177,7 @@ class DshSteps(unittest.TestCase):
               patch('tests_guard.report.subprocess.run', return_value=self.output(self.samples)) as run,
               patch('tests_guard.report.dsh_owner_intake', return_value={'count': 1}) as intake,
               patch('tests_guard.report.task_execution_sdk', return_value={'count': 2}) as task_sdk,
+              patch('tests_guard.report.task_selection_sdk', return_value={'count': 1}) as selection_sdk,
               redirect_stdout(StringIO())):
             plain = run_suites(root, root, skip_m099=True)
             run.assert_not_called()
@@ -106,6 +188,10 @@ class DshSteps(unittest.TestCase):
             self.assertNotIn('pg_dsh_prepared', plain)
             intake.assert_not_called()
             task_sdk.assert_not_called()
+            selection_sdk.assert_not_called()
+            self.assertNotIn('task_selection_sdk', plain)
+            self.assertNotIn('pg_semantic_pages', plain)
+            self.assertNotIn('codex_native_cancel', plain)
             self.assertIn('tests_guard/test_dsh_steps.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_intake.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_skip.mjs', plain['node'])
@@ -114,6 +200,13 @@ class DshSteps(unittest.TestCase):
             with_sdk = run_suites(root, root, skip_m099=True, dsh_sdk_root=root)
             intake.assert_called_once()
             task_sdk.assert_called_once()
+            selection_sdk.assert_called_once()
+            self.assertEqual(selection_sdk.call_args.args[:1], (root,))
+            self.assertEqual(selection_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(root))
+            self.assertEqual(with_sdk['task_selection_sdk'], {'count': 1})
+            self.assertEqual(with_sdk['pg_semantic_pages'], [sys.executable, '-B', '-X', 'utf8', '-m',
+                'tests_guard.pg_semantic_pages', '--pg-bin', str(root), '--package', str(root),
+                '--dsh-sdk-root', str(root)])
             self.assertEqual(task_sdk.call_args.args[:2], (root, root))
             self.assertEqual(with_sdk['task_execution_sdk'], {'count': 2})
             self.assertEqual(intake.call_args.args[:2], (root, root))
@@ -151,6 +244,135 @@ class DshSteps(unittest.TestCase):
             with (self.subTest(samples=samples), patch('tests_guard.report.subprocess.run',
                   return_value=self.output(samples)), self.assertRaisesRegex(ValueError, 'DSH')):
                 dsh_steps(Path('.'), {})
+
+
+class TaskSelectionSDK(unittest.TestCase):
+    """Authored receipt fixture. Unit tests never load an SDK or run a child."""
+    @staticmethod
+    def valid():
+        user = lambda index, turn, body: dict(sessionId='synthetic-session', id='user-' + str(index),
+                                              rpcId=turn, text=body)
+        phases = ['ambiguous', 'selected', 'confirm', 'running', 'unknown', 'finished']
+        prompts = ['继续', '继续 UI-4 任务', '确认', '继续', '继续', '继续']
+        users = [user(index, turn, body) for index, (turn, body) in enumerate(zip(phases, prompts, strict=True))]
+        proposal = dict(status='pending', version=1, revision=1, execute=False, task_id='UI-4', action='compute')
+        question = dict(id='assistant-question', role='assistant',
+                        content=[dict(type='text', text='当前方案 ' + json.dumps(proposal, ensure_ascii=False) + '。请确认。')])
+        base = dict(task_id='UI-4', status='active', revision=1, title='界面校验', goal='界面校验',
+                    phase='准备', progress='待运行', next_step='计算', constraints=['不得发布'],
+                    environment=dict(build='A', attempt=1), allowed_actions=['compute'])
+        running = dict(base, revision=2, phase='运行', progress='运行中',
+                       run=dict(build='A', attempt=1, id='owned-UI-4', status='started'))
+        selected = dict(running, revision=3, phase='复核', progress='通过', next_step='读取报告',
+                        evidence=['result.json'], run=dict(build='A', attempt=1, id='owned-UI-4',
+                                                          status='passed', evidence='result.json'))
+        other = dict(base, task_id='API-8', title='接口校验', goal='接口校验')
+        tool_rows = [dict(operation='start', result=dict(status='unknown', executed=None,
+                         checkpoint=dict(status='saved', revision=2, task=deepcopy(running)))),
+                     dict(operation='continue', result=dict(status='track', executed=False,
+                         checkpoint=dict(status='duplicate', revision=2, task=deepcopy(running),
+                                         applied_revision=2, conflicts=[]))),
+                     dict(operation='continue', result=dict(status='verify', executed=False)),
+                     dict(operation='continue', result=dict(status='read_result', executed=False,
+                         outcome='succeeded', evidence='result.json',
+                         checkpoint=dict(status='saved', revision=3, task=deepcopy(selected))))]
+        states = ['choose', 'ready', 'approved', 'track', 'verify', 'read_result']
+        ingress = []
+        for index, row in enumerate(users):
+            result = dict(status=states[index], execute=False, task_id=None if index == 0 else 'UI-4')
+            if index == 2:
+                result['confirmation'] = dict(status='approved', version=1, revision=1)
+            ingress.append(dict(payload=dict(session=row['sessionId'], turn=row['rpcId'], source=row['id'],
+                text=row['text'], reply_to=question['id'] if index == 2 else ''), result=result))
+        views = []
+        view_states = ['choose', 'ready', 'ready', 'track', 'track', 'track', 'verify', 'verify', 'read_result', 'ready']
+        inputs = []
+        for index, (last, replies, state) in enumerate(zip([0, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+                [0, 0, 0, 1, 1, 2, 2, 3, 3, 4], view_states, strict=True)):
+            checkpoint = ([dict(task_id='API-8', title='接口校验'), dict(task_id='UI-4', title='界面校验')]
+                          if index == 0 else [deepcopy(selected if index == 9 else base)])
+            view = dict(status=state, task_id=None if index == 0 else 'UI-4',
+                        view={'任务': state, '允许执行': False, '检查点': checkpoint})
+            views.append(view)
+            messages = [dict(id=row['id'], role='user', source=dict(kind='user', rpcId=row['rpcId']),
+                             content=[dict(type='text', text=row['text'])]) for row in users[:last + 1]]
+            if last >= 2:
+                messages.append(deepcopy(question))
+            for tool_index in range(replies):
+                tool_id = 'tool-' + ['confirm', 'running', 'unknown', 'finished'][tool_index]
+                messages.extend([dict(role='assistant', content=[dict(type='tool-call',
+                    name='task_run' if tool_index == 0 else 'task_continue', id=tool_id, arguments='{}')]),
+                    dict(role='tool', toolCallId=tool_id, isError=False,
+                         content=[dict(type='text', text=json.dumps(tool_rows[tool_index]['result'], ensure_ascii=False))])])
+            messages.append(dict(id='view-' + str(index), role='user',
+                source=dict(kind='plugin:task-selection', form='checkpoint'),
+                content=[dict(type='text', text=json.dumps(view, ensure_ascii=False))]))
+            inputs.append(messages)
+        return dict(status='passed', synthetic=True, actualSdkTools=True, currentOwnerIngressAttested=True,
+            realOwnedSubprocess=True, originalRunOnlyObserved=True, realSemanticInterpreter=False,
+            formalDesktopLoaded=False, liveAuthorizationCollected=False, realModelCalls=0,
+            networkAttempts=0, processExit=0, publicUsers=users, ingress=ingress, inputs=inputs,
+            questionMessageId=question['id'], publicAssistant=[question], proposal=proposal, views=views,
+            toolResults=tool_rows, versions={'cordis': '4.3.0', 'dsh-agent-loop': '0.4.0-rc.2',
+                'dsh-tool-registry-native': '0.4.0-rc.2'},
+            final=dict(processStarts=1, selectedTask=selected, otherTask=other,
+                receipt=dict(operation='owned-UI-4', task='UI-4', action='compute', version=1,
+                             status='succeeded', evidence='result.json')))
+
+    def test_one_complete_flow_is_one_group_and_uses_explicit_sdk(self):
+        root = Path('.').resolve()
+        row = self.valid()
+        with patch('tests_guard.report.subprocess.run', return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(row, ensure_ascii=False))) as run, redirect_stdout(StringIO()):
+            group = task_selection_sdk(root, {'SYNTHETIC': '1'})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], [sys.executable, '-B', '-X', 'utf8', '-m',
+                                               'tests_guard.task_selection_sdk', str(root)])
+        self.assertEqual(run.call_args.kwargs['env'], {'SYNTHETIC': '1'})
+        self.assertIs(run.call_args.kwargs['check'], True)
+        self.assertEqual(group['count'], 1)
+        self.assertEqual(len(group['tests']), 1)
+        self.assertEqual(len(group['diagnostics']), 1)
+        self.assertIs(group['diagnostics'][0]['suiteCounted'], True)
+        self.assertEqual(group['diagnostics'][0]['stage'], 'synthetic-sdk-task-selection')
+
+    def test_partial_scope_or_mismatched_receipts_are_rejected_without_running_sdk(self):
+        mutations = {
+            'missing_input': lambda row: row['inputs'].pop(),
+            'duplicate_user': lambda row: row['publicUsers'][1].update(id=row['publicUsers'][0]['id']),
+            'sibling_session': lambda row: row['ingress'][2]['payload'].update(session='other'),
+            'old_question': lambda row: row['ingress'][2]['payload'].update(reply_to='old-question'),
+            'proposal_version': lambda row: row['proposal'].update(version=2),
+            'confirmation_revision': lambda row: row['ingress'][2]['result']['confirmation'].update(revision=2),
+            'another_selected_task': lambda row: row['final']['selectedTask'].update(task_id='API-8'),
+            'other_task_advanced': lambda row: row['final']['otherTask'].update(revision=2),
+            'receipt_other_task': lambda row: row['final']['receipt'].update(task='API-8'),
+            'repeated_start': lambda row: row['final'].update(processStarts=2),
+            'bool_start': lambda row: row['final'].update(processStarts=True),
+            'bool_version': lambda row: row['proposal'].update(version=True),
+            'unknown_as_success': lambda row: row['toolResults'][2]['result'].update(status='read_result'),
+            'changed_tool_reply': lambda row: row['inputs'][3][-2].update(toolCallId='wrong'),
+            'changed_question': lambda row: row['publicAssistant'][0]['content'][0].update(text='确认旧方案'),
+            'claimed_live_authorization': lambda row: row.update(liveAuthorizationCollected=True),
+            'claimed_model_understanding': lambda row: row.update(realSemanticInterpreter=True),
+            'model_called': lambda row: row.update(realModelCalls=1),
+        }
+        with patch('tests_guard.report.subprocess.run') as run:
+            for name, change in mutations.items():
+                with self.subTest(name=name):
+                    row = self.valid()
+                    change(row)
+                    with self.assertRaises(ValueError):
+                        validate_task_selection_receipt(row)
+            for row in (None, {}, {'status': 'passed'}, self.valid() | {'inputs': None}):
+                with self.assertRaises(ValueError):
+                    validate_task_selection_receipt(row)
+            run.assert_not_called()
+
+    def test_failed_sdk_subprocess_is_not_counted(self):
+        error = subprocess.CalledProcessError(1, ['synthetic-sdk'])
+        with patch('tests_guard.report.subprocess.run', side_effect=error), self.assertRaises(subprocess.CalledProcessError):
+            task_selection_sdk(Path('.'), {})
 
 
 class SuiteOutput(unittest.TestCase):

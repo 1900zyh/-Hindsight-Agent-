@@ -81,9 +81,23 @@ class TaskExecutionHost:
         return self._write('started', dict(run=self.run, phase=b.phase,
             progress=b.running_progress), b.revision)
 
-    def start(self):
+    def _host_current(self,recheck):
+        if recheck is None:
+            return
+        if not callable(recheck):
+            raise TypeError('expected a synchronous current host check')
+        result=recheck()
+        if inspect.isawaitable(result):
+            if inspect.iscoroutine(result):result.close()
+            raise TypeError('expected a synchronous current host check')
+        if result is not True:
+            raise PermissionError('current execution host unavailable')
+
+    def start(self, *, recheck=None):
+        self._host_current(recheck)
         b = self.binding
         live = self._live()
+        self._host_current(recheck)
         if live is None:
             return dict(status='verify', executed=False)
         if not self.store.bind_execution(b.operation_id,self.description):
@@ -95,6 +109,7 @@ class TaskExecutionHost:
             # Re-read the actual environment at the host submission boundary.
             if self._live() is None:
                 raise PermissionError('task environment changed before dispatch')
+            self._host_current(recheck)
             result = self.submit(operation_id)
             if inspect.isawaitable(result):
                 if inspect.iscoroutine(result):
@@ -106,11 +121,14 @@ class TaskExecutionHost:
             return None
         receipt = self.store.execute_once(b.task_id,b.action,version=b.version,
             operation_id=b.operation_id,run=run,session=b.session,lease_id=b.lease_id,environment=live)
+        self._host_current(recheck)
         checkpoint = self._running() if submitted else None
+        self._host_current(recheck)
         return dict(receipt, checkpoint=checkpoint)
 
-    def continue_task(self):
+    def continue_task(self, *, recheck=None):
         """Observe the fixed operation. This method never calls submit/start."""
+        self._host_current(recheck)
         b = self.binding
         if self.store.execution_binding(b.operation_id) != self.description:
             return dict(status='blocked',executed=False)
@@ -120,20 +138,25 @@ class TaskExecutionHost:
             return dict(status='blocked', executed=False)
         if self._live() is None:
             return dict(status='verify', executed=False)
+        self._host_current(recheck)
         try:
             result = self.observe(clone(self.run))
         except (OSError,TimeoutError,ValueError):
             return dict(status='verify', executed=False)
+        self._host_current(recheck)
         if not isinstance(result,dict) or any(result.get(k)!=v for k,v in self.run.items() if k!='status'):
             return dict(status='verify', executed=False)
         if self._live() is None:
             return dict(status='verify', executed=False)
+        self._host_current(recheck)
         status = result.get('status')
         if status == 'running':
             receipt = self.store.receipt(b.operation_id)
             if receipt is None or receipt['status'] != 'unknown':
                 return dict(status='verify', executed=False)
+            self._host_current(recheck)
             checkpoint = self._running()
+            self._host_current(recheck)
             task = checkpoint.get('task') or {}
             valid = (checkpoint['status'] in ('saved','merged','duplicate') and task.get('run')==self.run and
                      not checkpoint.get('conflicts') and (checkpoint['status'] != 'duplicate' or
@@ -145,14 +168,18 @@ class TaskExecutionHost:
         _check(evidence)
         outcome = 'succeeded' if status=='passed' else 'failed'
         if receipt['status']=='unknown':
+            self._host_current(recheck)
             self.store.reconcile(b.operation_id,evidence,outcome=outcome)
+            self._host_current(recheck)
             receipt = self.store.receipt(b.operation_id)
         if receipt is None or (receipt['status'],receipt['evidence'])!=(outcome,evidence):
             return dict(status='verify',executed=False)
         events = self.store.history(b.task_id)
         terminal = next((e for e in events if e['event']==self.prefix+'-terminal'),None)
         if terminal is not None:
+            self._host_current(recheck)
             checkpoint = self._write('terminal',terminal['patch'],terminal['base'])
+            self._host_current(recheck)
             applied = (type(terminal.get('revision')) is int and terminal['revision'] > 0 and
                        not terminal.get('conflicts') and checkpoint['status']=='duplicate' and
                        type(checkpoint.get('applied_revision')) is int and checkpoint['applied_revision'] > 0)
@@ -173,7 +200,9 @@ class TaskExecutionHost:
             next_step=b.next_step if passed else b.failure_next_step)
         if passed and b.completes_task:
             changes['status']='completed'
+        self._host_current(recheck)
         checkpoint = self._write('terminal',changes,revision)
+        self._host_current(recheck)
         applied = (checkpoint['status'] in ('saved','merged','duplicate') and not checkpoint.get('conflicts') and
                    (checkpoint['status'] != 'duplicate' or type(checkpoint.get('applied_revision')) is int and
                     checkpoint['applied_revision'] > 0))

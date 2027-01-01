@@ -26,14 +26,21 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         with patch.object(reports, 'suite', side_effect=suite), \
                 patch.object(reports, 'dsh_steps', return_value=placeholder), \
                 patch.object(reports, 'dsh_owner_intake', return_value=placeholder), \
-                patch.object(reports, 'task_execution_sdk', return_value=placeholder) as task_sdk:
+                patch.object(reports, 'task_execution_sdk', return_value=placeholder) as task_sdk, \
+                patch.object(reports, 'task_selection_sdk', return_value=placeholder) as selection_sdk:
             results = reports.run_suites(package, binaries, dsh_sdk_root=sdk_root if sdk else None,
                                          skip_m099=skip_m099)
             if sdk:
                 task_sdk.assert_called_once()
                 self.assertEqual(task_sdk.call_args.args[:2], (sdk_root, package))
+                selection_sdk.assert_called_once()
+                self.assertEqual(selection_sdk.call_args.args[:1], (sdk_root,))
+                self.assertEqual(selection_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
+                self.assertEqual(results['task_selection_sdk'], placeholder)
             else:
                 task_sdk.assert_not_called()
+                selection_sdk.assert_not_called()
+                self.assertNotIn('task_selection_sdk', results)
         return calls, results, package, binaries, sdk_root
 
     def test_M020_node_lifecycle_is_registered_once_in_the_actual_command(self):
@@ -146,10 +153,22 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertEqual(group, 'pg_codex_restart')
         self.assertIn('tests_guard.pg_codex_restart', command)
         self.assertEqual(command[command.index('--repository') + 1], str(reports.ROOT))
+        for restart in (False,True):
+            with self.subTest(restart=restart), patch.object(reports,'suite',return_value={'count':2}) as application:
+                reports.codex_original('explicit-cli',package,binaries,{},expected,restart=restart,application=True)
+            group,command,_=application.call_args.args
+            self.assertEqual(group,'pg_codex_app_restart')
+            self.assertIn('tests_guard.pg_codex_app_restart',command)
+            self.assertEqual(command[command.index('--expected-cli-version')+1],expected.version)
+            self.assertEqual(command[command.index('--expected-cli-sha256')+1],expected.sha256)
+            self.assertEqual(command[command.index('--repository')+1],str(reports.ROOT))
+            self.assertFalse(Path(command[command.index('--output-root')+1]).exists())
 
     def test_M017_M020_native_cli_group_is_optional_and_both_node_checks_are_registered(self):
         calls, results, *_ = self.run_registered(sdk=False)
         self.assertNotIn('pg_codex_original', results)
+        self.assertNotIn('pg_codex_app_restart', results)
+        self.assertNotIn('codex_native_cancel', results)
         self.assertIn('pg_service_integration', calls)
         self.assertIn('pg_async_maintenance', calls)
         self.assertIn('tests_guard/test_task_execution_tools.mjs', calls['node']['command'])
