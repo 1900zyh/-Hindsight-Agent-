@@ -46,7 +46,9 @@ function fixture(t, options = {}) {
         async close() { closed.push(id); if (options.close) await options.close() } }
     } },
   }
-  const controller = { ctx: { invocation: { peer: { principal: { kind: 'owner' } } } }, commands: {} }
+  let unloadController
+  const controller = { ctx: { invocation: { peer: { principal: { kind: 'owner' } } },
+    effect(callback) { unloadController = callback() } }, commands: {} }
   registerStagedController(controller)
   const approval = { policy: { record: true, withdrawn: false, subagent: false, temporary: false,
     project_only: false, quoted: false, chunked: false, sensitive: [] },
@@ -85,7 +87,7 @@ function fixture(t, options = {}) {
   }
   return { lifecycle, calls, opened, closed, logs, approval, failures, listeners, agent, session, actual, input, send, ctx,
     revokeGrant() { allowed = false }, changeScope() { stamp = 'other' }, setItems(value) { items = value },
-    lifecycleOptions }
+    lifecycleOptions, unloadController: () => unloadController() }
 }
 
 test('host startup automatically discovers reads folds and delivers consumed history', bounded, async t => {
@@ -248,6 +250,49 @@ test('agent disposal immediately revokes the lifecycle and detaches listeners', 
   assert.equal(f.lifecycle.status().state, 'revoked')
   await assert.rejects(f.lifecycle.recover())
   assert.ok([...f.listeners.values()].every(set => set.size === 0))
+})
+
+test('SDK wrapped disposal uses original agent identity and leaves same-id impostors untouched', bounded, async t => {
+  const f = fixture(t, { items: [] }); await f.lifecycle.start()
+  for (const listener of [...f.listeners.get('agent/disposed')]) listener({ agent: { ...f.agent } })
+  assert.equal(f.lifecycle.status().state, 'running')
+  const proxy = { [Symbol.for('cordis.original')]: f.agent }
+  for (const listener of [...f.listeners.get('agent/disposed')]) listener({ agent: proxy })
+  assert.equal(f.lifecycle.status().state, 'revoked')
+  const count = f.calls.length
+  await assert.rejects(f.lifecycle.beforeRead())
+  await assert.rejects(f.lifecycle.recover())
+  assert.equal(f.calls.length, count)
+  assert.ok([...f.listeners.values()].every(set => set.size === 0))
+})
+
+test('controller unload immediately revokes lifecycle reads and recovery without more RPCs', bounded, async t => {
+  const f = fixture(t, { items: [] }); await f.lifecycle.start()
+  f.unloadController()
+  assert.equal(f.lifecycle.status().state, 'revoked')
+  const count = f.calls.length
+  await assert.rejects(f.lifecycle.beforeRead())
+  await assert.rejects(f.lifecycle.recover())
+  assert.equal(f.calls.length, count)
+})
+
+test('controller unload aborts an in-flight historical recovery immediately', bounded, async t => {
+  const entered = deferred(), release = deferred()
+  const f = fixture(t, { items: [], lifecycle: { qualifyOriginals: true },
+    request: async (op, payload, { signal }) => {
+      if (op === 'qualify') { entered.resolve(signal); await release.promise }
+    } })
+  await f.lifecycle.start(); f.setItems([descriptor()])
+  const recovering = f.lifecycle.recover(); recovering.catch(() => {})
+  try {
+    const signal = await entered.promise
+    f.unloadController()
+    assert.equal(signal.aborted, true)
+    assert.equal(f.lifecycle.status().state, 'revoked')
+    release.resolve()
+    await assert.rejects(recovering)
+    assert.equal(f.calls.some(row => row.op === 'observe'), false)
+  } finally { release.resolve() }
 })
 
 test('record grant revocation still permits current owner to persist a restrictive exclusion', bounded, async t => {

@@ -70,6 +70,18 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
             self.assertIn(name, calls)
         self.assertNotIn('pg_dsh_lifecycle', reports.ERASURE_SUITES)
 
+    def test_M015_M020_multi_session_sdk_is_registered_with_fixed_paths(self):
+        calls, results, package, binaries, sdk_root = self.run_registered()
+        self.assertEqual(calls['node']['command'].count('tests_guard/test_dsh_controller_multi.mjs'), 1)
+        self.assertEqual(calls['pg_dsh_multi']['command'][5:], ['tests_guard.pg_dsh_multi',
+            '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve()),
+            '--dsh-sdk-root', str(sdk_root.resolve())])
+        self.assertIn('pg_dsh_multi', results)
+        self.assertNotIn('pg_dsh_multi', reports.ERASURE_SUITES)
+        plain, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_dsh_multi', plain)
+        self.assertNotIn('pg_dsh_multi', results)
+
     def test_M020_sdk_optional_runner_keeps_node_lifecycle_without_starting_sdk_group(self):
         calls, results, *_ = self.run_registered(sdk=False)
         self.assertIn('tests_guard/test_dsh_lifecycle.mjs', calls['node']['command'])

@@ -62,6 +62,19 @@ test('import alone installs no event listeners', bounded, () => {
   assert.equal(ctx.count(), 0)
 })
 
+test('wrapped SDK agent disposal unwraps original identity without matching only the id', bounded, async t => {
+  const f = fixture(t)
+  f.ctx.emit('agent/disposed', { agent: { ...f.agent } })
+  assert.equal(f.intake.status().disposed, false)
+  const item = f.input(); f.admit(item)
+  const proxy = { [Symbol.for('cordis.original')]: f.agent }
+  f.ctx.emit('agent/disposed', { agent: proxy })
+  assert.equal(f.intake.status().disposed, true)
+  assert.equal(f.ctx.count(), 0)
+  assert.equal(f.intake.status().retainedPayloads, 0)
+  await assert.rejects(f.intake.flush())
+})
+
 test('explicit primary session is required before registration', bounded, t => {
   for (const ownerPrimarySession of [undefined, false]) {
     const f = fixture(t, { autoBind: false })

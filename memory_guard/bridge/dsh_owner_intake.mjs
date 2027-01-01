@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value
+const original = value => value?.[Symbol.for('cordis.original')] ?? value
 const digest = message => createHash('sha256').update(JSON.stringify(canonical({
   id: message.id, role: message.role, content: message.content, source: message.source,
 }))).digest('hex')
@@ -223,7 +224,9 @@ export function bindDshOwnerIntake({
   }
   try {
     offEvent = ctx.on('session/event', onEvent)
-    offDispose = ctx.on('agent/disposed', disposedAgent => { if (disposedAgent === agent) dispose() })
+    offDispose = ctx.on('agent/disposed', event => {
+      if (original(event?.agent ?? event) === original(agent)) dispose()
+    })
     if (typeof offEvent !== 'function' || typeof offDispose !== 'function') throw new Error('Expected removable SDK subscriptions')
   } catch (error) { dispose(); throw error }
   return Object.freeze({ admit, skip, cancel, flush, status, dispose })

@@ -46,6 +46,10 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
   const report = code => { try { synchronous(() => onMemoryFailure(code)) } catch {} }
   function check(admission, signal, epoch = generation) {
     signal?.throwIfAborted()
+    if (binding?.status().controllerBound === false) {
+      revoke()
+      throw new Error('DSH host controller unavailable')
+    }
     if (!['starting', 'running'].includes(state) || generation !== epoch || agent.session !== session ||
         agent.id !== sessionId || session.header.id !== sessionId ||
         original(ctx.sessionPersistence) !== persistence || original(ctx.sessions) !== sessions ||
@@ -310,6 +314,7 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
           })
         },
         onMemoryFailure: report,
+        onDisposed: revoke,
       })
       if (qualifyOriginals) {
         offConsumed = ctx.on('session/event', (eventSession, event) => {
@@ -332,7 +337,9 @@ export function createDshLifecycle({ ctx, controller, agent, ownerPrimarySession
         })
         if (typeof offConsumed !== 'function') throw new TypeError('Expected removable consumption listener')
       }
-      offDispose = ctx.on('agent/disposed', disposedAgent => { if (disposedAgent === agent) revoke() })
+      offDispose = ctx.on('agent/disposed', event => {
+        if (original(event?.agent ?? event) === original(agent)) revoke()
+      })
       if (typeof offDispose !== 'function') throw new TypeError('Expected removable host lifecycle listener')
       const outcomes = await recover()
       check()

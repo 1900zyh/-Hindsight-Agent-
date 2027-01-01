@@ -27,7 +27,7 @@ export function registerStagedController(controller) {
   staged.add(key)
   if (typeof controller.ctx?.effect === 'function') {
     controller.ctx.effect(() => () => {
-      bindings.get(key)?.dispose()
+      for (const binding of [...(bindings.get(key)?.values() ?? [])]) binding.dispose()
       staged.delete(key)
     }, 'memory-controller-lifetime')
   }
@@ -35,15 +35,16 @@ export function registerStagedController(controller) {
 
 export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySession, project, cwd, scopeStamp,
   identity, isAuthorized, storeOriginal, reviewOriginal, applyExcludedOriginal, prepareOriginal = null,
-  onMemoryFailure = () => {} }) {
-  const key = original(controller)
-  if (!staged.has(key) || !controller?.commands || !controller.ctx || bindings.has(key) ||
+  onMemoryFailure = () => {}, onDisposed = () => {} }) {
+  const key = original(controller), sessionId = agent?.session?.header?.id
+  if (!staged.has(key) || !controller?.commands || !controller.ctx || bindings.get(key)?.has(sessionId) ||
       typeof reviewOriginal !== 'function' || typeof applyExcludedOriginal !== 'function' ||
-      typeof onMemoryFailure !== 'function' || typeof isAuthorized !== 'function' || typeof storeOriginal !== 'function' ||
+      typeof onMemoryFailure !== 'function' || typeof onDisposed !== 'function' ||
+      typeof isAuthorized !== 'function' || typeof storeOriginal !== 'function' ||
       (prepareOriginal !== null && (typeof prepareOriginal !== 'function' || typeof ctx.sessions?.flush !== 'function'))) {
-    throw new TypeError('Expected an unbound staged public controller and trusted host callbacks')
+    throw new TypeError('Expected an unbound staged public controller session and trusted host callbacks')
   }
-  const binding = { controller, key, commands: original(controller.commands), agent, session: agent?.session, disposed: false,
+  const binding = { controller, key, sessionId, commands: original(controller.commands), agent, session: agent?.session, disposed: false,
     calls: new Set(), tickets: new Map(), flights: new Map(), acceptances: new Map(), nonOwnerFiltered: 0,
     prepared: 0, durableAccepted: 0, acceptanceReview: 0, consumptionDurable: 0 }
   binding.prepareOriginal = prepareOriginal
@@ -52,10 +53,14 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
   binding.cwd = cwd
   binding.scopeStamp = scopeStamp
   binding.authorized = isAuthorized
+  binding.scopeMatches = () => agent.session === binding.session && agent.id === sessionId &&
+    binding.session.header?.id === sessionId &&
+    identity('dsh', project, cwd) === scopeStamp &&
+    identity('dsh', project, binding.session.header.cwd) === scopeStamp
   binding.flushSession = async () => {
-    if (agent.session !== binding.session) throw new Error('Session persistence unconfirmed')
+    if (!binding.scopeMatches()) throw new Error('Session persistence unconfirmed')
     const flushed = await ctx.sessions.flush(binding.session)
-    if (agent.session !== binding.session || flushed !== true) {
+    if (!binding.scopeMatches() || flushed !== true) {
       throw new Error('Session persistence unconfirmed')
     }
   }
@@ -63,6 +68,8 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
     try { syncResult(() => onMemoryFailure(code)) } catch {}
   }
   const currentTicket = admission => {
+    if (admission?.session_id !== sessionId || admission.scope_identity !== scopeStamp ||
+        admission.owner !== true || admission.primary_session !== true) return null
     const ticket = binding.tickets.get(admission.message_id)
     return ticket && ticket.requestId === admission.request_id && !ticket.cancelled ? ticket : null
   }
@@ -81,7 +88,7 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
   const intake = bindDshOwnerIntake({ ctx: intakeContext, agent, ownerPrimarySession, project, cwd, scopeStamp, identity,
     ownerContext: { get invocation() { return invocation.getStore()?.ownerInvocation } },
     isAuthorized(admission) {
-      return !binding.disposed && original(controller.commands) === binding.commands &&
+      return !binding.disposed && binding.scopeMatches() && original(controller.commands) === binding.commands &&
         currentTicket(admission) !== null && syncResult(() => isAuthorized(admission)) === true
     },
     async storeOriginal(payload, options) {
@@ -109,19 +116,28 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
   function dispose() {
     if (binding.disposed) return
     binding.disposed = true
-    if (bindings.get(key) === binding) bindings.delete(key)
+    const sessions = bindings.get(key)
+    if (sessions?.get(sessionId) === binding) {
+      sessions.delete(sessionId)
+      if (sessions.size === 0) bindings.delete(key)
+    }
     for (const call of binding.calls) call.cancel()
     for (const ticket of binding.tickets.values()) { ticket.cancelled = true; ticket.abort.abort(); ticket.release() }
     binding.calls.clear()
     binding.tickets.clear()
     intake.dispose()
     try { offDispose?.() } catch { binding.report('controller_listener_cleanup_failed') }
+    try { syncResult(onDisposed) } catch { binding.report('controller_disposal_callback_failed') }
   }
   binding.dispose = dispose
   try {
-    offDispose = ctx.on('agent/disposed', disposedAgent => { if (disposedAgent === agent) dispose() })
+    offDispose = ctx.on('agent/disposed', event => {
+      if (original(event?.agent ?? event) === original(agent)) dispose()
+    })
     if (typeof offDispose !== 'function') throw new TypeError('Expected a removable lifecycle listener')
-    bindings.set(key, binding)
+    let sessions = bindings.get(key)
+    if (!sessions) bindings.set(key, sessions = new Map())
+    sessions.set(sessionId, binding)
   } catch (error) { dispose(); throw error }
   return Object.freeze({
     async flush() {
@@ -142,8 +158,9 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
     consumptionSignal(admission) {
       const ticket = currentTicket(admission)
       if (binding.disposed || !ticket || !ticket.tracked ||
-          admission.session_id !== binding.session.header.id ||
-          admission.scope_identity !== binding.scopeStamp) throw new Error('Consumption permission unavailable')
+          !binding.scopeMatches() || syncResult(() => isAuthorized(admission)) !== true) {
+        throw new Error('Consumption permission unavailable')
+      }
       return ticket.abort.signal
     },
     dispose,
@@ -151,7 +168,7 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
 }
 
 export function enterPrompt(controller, request, signal, operation) {
-  const binding = bindings.get(original(controller))
+  const binding = bindings.get(original(controller))?.get(request?.sessionId)
   if (!binding || binding.disposed || request?.sessionId !== binding.agent.id) return operation()
   const ownerInvocation = controller.ctx.invocation
   if (!owner(ownerInvocation) || original(controller.commands) !== binding.commands) {
@@ -211,7 +228,7 @@ export function enterPrompt(controller, request, signal, operation) {
 
 export function admitPrompt(commands, request, source, agent, message) {
   const call = invocation.getStore(), binding = call?.binding
-  if (!binding || binding.disposed || bindings.get(original(call.controller)) !== binding || call.commands !== original(commands) ||
+  if (!binding || binding.disposed || bindings.get(original(call.controller))?.get(binding.sessionId) !== binding || call.commands !== original(commands) ||
       original(call.controller.commands) !== original(commands) || original(agent) !== original(binding.agent)) return null
   const failed = () => {
     if (call.ticket) {
@@ -228,7 +245,8 @@ export function admitPrompt(commands, request, source, agent, message) {
     binding.report('controller_memory_admission_failed')
     return null
   }
-  const valid = () => !binding.disposed && bindings.get(original(call.controller)) === binding &&
+  const valid = () => !binding.disposed && bindings.get(original(call.controller))?.get(binding.sessionId) === binding &&
+    binding.scopeMatches() &&
     !call.cancelled && !call.signal.aborted && owner(call.ownerInvocation) && owner(call.controller.ctx.invocation) &&
     request === call.request && isDeepStrictEqual(request, call.snapshot) &&
     original(call.controller.commands) === original(commands) && original(agent) === original(binding.agent) &&
@@ -307,7 +325,7 @@ export function completePrompt(ticket, agent) {
   return (async () => {
     try {
       const current = () => !binding.disposed && original(agent) === original(binding.agent) && !ticket.cancelled &&
-        bindings.get(binding.key) === binding && agent.session === binding.session &&
+        bindings.get(binding.key)?.get(binding.sessionId) === binding && binding.scopeMatches() &&
         original(binding.controller.commands) === binding.commands &&
         binding.identity('dsh', binding.project, binding.cwd) === binding.scopeStamp &&
         binding.identity('dsh', binding.project, agent.session.header.cwd) === binding.scopeStamp &&
