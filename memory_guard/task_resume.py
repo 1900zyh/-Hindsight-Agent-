@@ -154,6 +154,16 @@ def read_task(ledger, branch, lookup, query, *, selector=None, window=None, budg
         if message:
             result = dict(status='degraded', notice=message)
     row = _project(result, live)
+    # The normal checkpoint stays compact. An explicitly requested field is
+    # read from this same, already scoped snapshot, then checked against the
+    # whole-context budget below. Never clip a requested value or its caveats.
+    column = checkpoint_column(selector)
+    if column and column[1] in ('phase', 'goal', 'progress', 'next_step'):
+        field = column[1]
+        if (row['任务'] in ('ready', 'paused') and len(row['检查点']) == 1
+                and field in row['检查点'][0] and result.get('task')
+                and row['检查点'][0]['task_id'] == result['task']['task_id']):
+            row['检查点'][0][field] = result['task'][field]
     # A replay of a named checkpoint does not prove that the host selected
     # it for a later, otherwise anonymous question.
     if (request.task_id is not None and (column := checkpoint_column(selector)) and column[0] is None

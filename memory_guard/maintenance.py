@@ -70,14 +70,13 @@ class Maintenance:
         with self.db.connect(write=True) as db:
             db.execute('INSERT OR REPLACE INTO worker VALUES(0,?,0)', (reason,))
 
-    def _legacy_lock(self, resources, legacy):
-        # An old callback can still write after its lease expires. A separate
-        # empty SQLite file keeps that writer exclusive without blocking user
-        # corrections. The OS releases this lock even on abrupt process death.
+    def _request_lock(self, resources):
+        # A callback can still consume tokens after its lease expires. A
+        # separate empty SQLite file keeps every maintenance request exclusive
+        # without blocking corrections. Hold it until the request is settled
+        # and finalized. The OS also releases it on abrupt process death.
         # The ledger write transaction serializes first use with every claim.
         path = self.db.directory / 'maintenance-writer.sqlite3'
-        if not legacy and not path.exists():
-            return True
         lock = resources.enter_context(closing(sqlite3.connect(path, timeout=0)))
         try:
             lock.execute('BEGIN IMMEDIATE')
@@ -85,8 +84,6 @@ class Maintenance:
             if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise
             return False
-        if not legacy:
-            lock.rollback()  # Preparation can overlap another preparation.
         return True
 
     def _check(self, db, draft, job, *, ticket=None):
@@ -157,6 +154,7 @@ class Maintenance:
         independent_readback, total_tokens). It cannot cancel an in-flight
         write, so use it only for simulations or revision-aware destinations.
         Both protocols must enforce the cap. Missing usage keeps the reservation.
+        Requests remain exclusive across workers even after the lease expires.
         """
         if publish is None:
             if not callable(prepare) or not callable(commit):
@@ -195,7 +193,7 @@ class Maintenance:
             usage = db.execute('SELECT coalesce(sum(tokens),0) FROM usage WHERE day=?', (day,)).fetchone()[0]
             if usage + self.maximum > self.daily:
                 return 'deferred'
-            if (publish is not None or previous) and not self._legacy_lock(resources, publish is not None):
+            if not self._request_lock(resources):
                 return 'busy'
             db.execute('INSERT OR REPLACE INTO worker VALUES(1,?,?)', (ticket, now + self.lease))
             db.execute('INSERT INTO usage VALUES(?,?,?,0)', (day, ticket, self.maximum))

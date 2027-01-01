@@ -49,17 +49,21 @@ class MaintenanceTests(unittest.TestCase):
     def run_next(self, *, daily=100):
         return self.worker(daily=daily).step(prepare=lambda draft, cap, key: (draft, 3), commit=self.commit)
 
-    def test_M084_older_generation_finishes_after_newer_commit(self):
+    def test_M084_expired_preparation_blocks_replacement_until_it_returns(self):
         def slow(draft, cap, key):
             self.now = 3
             self.correct()
-            self.assertEqual(self.run_next(), 'verified')
-            self.assertTrue(self.pages.progress('fix')['pages_verified'])
+            self.assertEqual(self.run_next(), 'busy')
+            self.assertFalse(self.pages.progress('fix')['pages_verified'])
+            self.assertFalse(self.writes)
             self.now = 4
             return draft, 4
 
         result = self.worker().step(prepare=slow, commit=self.commit)
         self.assertEqual(result, 'superseded')
+        self.assertFalse(self.writes)
+        self.assertEqual(self.worker().usage(), dict(charged=4, requests=1, uncertain=0))
+        self.assertEqual(self.run_next(), 'verified')
         self.assertEqual([x[0] for x in self.writes], ['release / version = 7'])
         self.assertTrue(self.pages.current(self.readback())['verified'])
         self.assertTrue(self.pages.progress('fix')['pages_verified'])
@@ -176,6 +180,8 @@ def crash(candidate, key):
 worker = Maintenance(ledger, daily_limit=100, per_refresh=10, lease=2)
 if sys.argv[4] == 'legacy':
     worker.step(lambda draft, cap, key: crash(draft, key))
+elif sys.argv[4] == 'prepare':
+    worker.step(prepare=lambda draft, cap, key: crash(draft, key), commit=crash)
 else:
     worker.step(prepare=lambda draft, cap, key: (draft, 4), commit=crash)
 '''
@@ -194,7 +200,16 @@ else:
         self.assertEqual(self.run_next(), 'verified')
         self.assertEqual(self.writes[0][1], key)
         self.assertTrue(self.pages.current(self.readback())['verified'])
-        self.assertFalse((self.db.directory / 'maintenance-writer.sqlite3').exists())
+        self.assertTrue((self.db.directory / 'maintenance-writer.sqlite3').exists())
+
+    def test_M085_preparation_process_death_releases_lock_but_retains_usage_reservation(self):
+        key = self._crash_during_publication('prepare')
+        self.assertEqual(self.worker().usage(), dict(charged=10, requests=1, uncertain=1))
+        self.assertEqual(self.run_next(daily=19), 'deferred')
+        self.assertEqual(self.run_next(daily=20), 'verified')
+        self.assertEqual(self.writes[0][1], key)
+        self.assertTrue(self.pages.current(self.readback())['verified'])
+        self.assertEqual(self.worker().usage(), dict(charged=13, requests=2, uncertain=1))
 
     def test_M085_legacy_process_death_releases_writer_but_retains_usage_reservation(self):
         key = self._crash_during_publication('legacy')
