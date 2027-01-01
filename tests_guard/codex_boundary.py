@@ -54,7 +54,7 @@ class Forward(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def exercise(codex, package, sink, host, home):
+def _exercise(codex, package, sink, host, home):
     sink.limit = 9
     host.sink_port = sink.server_port
     node = Path(shutil.which('node')).resolve()
@@ -63,7 +63,6 @@ def exercise(codex, package, sink, host, home):
     cli = home / 'codex'
     cli.mkdir()
     env = wire.isolated_env(home, node)
-    require(wire.run([codex, '--version'], work, env) == f'codex-cli {wire.VERSION}', 'cli')
     wire.configure(home, work, env, node, package, sink.server_port)
     cmd = [codex, 'exec', '--skip-git-repo-check', '--json', '--dangerously-bypass-hook-trust']
     threads, history, channels, results = {}, {}, {}, {}
@@ -171,12 +170,20 @@ def exercise(codex, package, sink, host, home):
                 userAndAssistantHistoryPreserved=True, legacyReceiptMatched=True)
 
 
-def probe(codex, package, sink, home):
+def exercise(codex, package, sink, host, home, *, expected_cli=None):
+    env = wire.isolated_env(home, Path(shutil.which('node')).resolve())
+    with wire.verified_cli(codex, home, env, expected_cli) as identity:
+        result = _exercise(codex, package, sink, host, home)
+    result.update(wire.identity_receipt(identity, expected_cli))
+    return result
+
+
+def probe(codex, package, sink, home, *, expected_cli=None):
     with HTTPServer(('127.0.0.1', 0), Forward) as host:
         worker = threading.Thread(target=host.serve_forever, daemon=True)
         worker.start()
         try:
-            return exercise(codex, package, sink, host, home)
+            return exercise(codex, package, sink, host, home, expected_cli=expected_cli)
         finally:
             host.shutdown()
             worker.join()

@@ -4,39 +4,55 @@ from io import StringIO
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
+from tests_guard import codex_wire as wire
 
 from tests_guard.report import codex_boundary, dsh_steps, run_suites, suite
 
 
 class CodexBoundary(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix='guard-report-unit-')
+        self.addCleanup(folder.cleanup)
+        self.executable = Path(folder.name) / 'codex-fixture'
+        self.executable.write_bytes(b'non-executable CLI fixture')
+        self.digest = wire.executable_sha256(self.executable)
+
     def test_native_receipt_requires_clean_resume_and_evidence_loss(self):
         root = Path('.').resolve()
         outputs = dict(initial=['6'], freshCorrection=['7'], resumedCorrection=['7'], legacyCorrection=['7'],
                        unavailable=['unavailable'], resumedRemoval=['unknown'], freshRemoval=['unknown'],
                        legacyRemoval=['unknown'])
         valid = dict(cli='0.177.4', package='0.10.1', provider='loopback-forwarder-and-stub', requests=9, turnsVerified=8,
-                     modelCalls=0, outputs=outputs, userAndAssistantHistoryPreserved=True, legacyReceiptMatched=True)
+                     modelCalls=0, outputs=outputs, userAndAssistantHistoryPreserved=True, legacyReceiptMatched=True,
+                     cli_sha256=self.digest, cli_verified=True, cli_binary_unchanged=True,
+                     expected_cli_version=wire.VERSION, expected_cli_sha256=None, sha256_pinned=False)
         with (patch('tests_guard.report.suite') as groups_mock, patch('tests_guard.report.subprocess.run') as run,
+              patch('tests_guard.codex_wire.run', return_value='codex-cli ' + wire.VERSION),
               redirect_stdout(StringIO())):
             run.return_value.stdout = json.dumps(valid)
-            groups = run_suites(root, root, skip_m099=True, codex_cli=root)
+            groups = run_suites(root, root, skip_m099=True, codex_cli=self.executable)
             result = groups['codex_boundary']
             self.assertIn('tests_guard/test_codex_reference.mjs',
                           next(c.args[1] for c in groups_mock.call_args_list if c.args[0] == 'node'))
             self.assertEqual(result['count'], len(set(result['tests'])))
             self.assertEqual(result['count'], 8)
             self.assertTrue(result['diagnostics'][0]['synthetic'])
-            self.assertEqual(run.call_args.args[0][-3:], ['tests_guard.codex_boundary', '--codex', str(root)])
+            self.assertEqual(run.call_args.args[0][-3:], ['tests_guard.codex_boundary', '--codex', str(self.executable)])
             for change in (dict(outputs=dict(outputs, resumedCorrection=['6', '7'])),
                            dict(outputs=dict(outputs, legacyRemoval=['7'])), dict(legacyReceiptMatched=False),
                            dict(userAndAssistantHistoryPreserved=False), dict(requests=8), dict(modelCalls=1),
                            dict(turnsVerified=7), dict(turnsVerified=8.0), dict(turnsVerified=None),
-                           dict(requests=9.0), dict(modelCalls=False), dict(cli='old'), dict(package='unverified')):
+                           dict(requests=9.0), dict(modelCalls=False), dict(cli='old'), dict(package='unverified'),
+                           dict(cli_sha256='0' * 64), dict(cli_sha256=None), dict(cli_verified=False),
+                           dict(cli_verified=1), dict(cli_binary_unchanged=False), dict(cli_binary_unchanged=1),
+                           dict(expected_cli_version='0.180.0'), dict(expected_cli_sha256=self.digest),
+                           dict(sha256_pinned=True), dict(sha256_pinned=0)):
                 run.return_value.stdout = json.dumps(dict(valid, **change))
                 with self.assertRaisesRegex(ValueError, 'Codex'):
-                    codex_boundary(root, {})
+                    codex_boundary(self.executable, {})
 
 
 class DshSteps(unittest.TestCase):

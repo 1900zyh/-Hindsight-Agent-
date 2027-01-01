@@ -95,11 +95,43 @@ def dsh_steps(sdk, env):
     return dict(count=len(tests), tests=tests, diagnostics=[receipt])
 
 
-def codex_boundary(executable, env):
+def cli_preflight(executable, expected_cli=None):
+    """Reject an unintended executable before any regression group starts."""
+    from tempfile import TemporaryDirectory
+    import shutil
+    from . import codex_wire as wire
+    with TemporaryDirectory(prefix='guard-cli-preflight-') as folder:
+        home = Path(folder)
+        (home / 'codex').mkdir()
+        isolated = wire.isolated_env(home, Path(shutil.which('node')).resolve())
+        with wire.verified_cli(executable, home, isolated, expected_cli) as identity:
+            return identity
+
+
+def codex_boundary(executable, env, *, expected_cli=None):
+    from tempfile import TemporaryDirectory
+    import shutil
+    from . import codex_wire as wire
+    if expected_cli is not None:
+        wire.require(isinstance(expected_cli, wire.CLIIdentity), 'expected CLI identity')
+        wire.identity_from_options(expected_cli.version, expected_cli.sha256, explicit_cli=executable)
+    with TemporaryDirectory(prefix='guard-cli-identity-') as folder:
+        home = Path(folder)
+        (home / 'codex').mkdir()
+        isolated = wire.isolated_env(home, Path(shutil.which('node')).resolve())
+        with wire.verified_cli(executable, home, isolated, expected_cli) as identity:
+            result = _codex_boundary(executable, env, identity, expected_cli)
+    return result
+
+
+def _codex_boundary(executable, env, identity, expected_cli):
     """Run the native CLI against a serial full-input host and a loopback sink."""
-    from .codex_wire import PACKAGE_VERSION, VERSION
-    run = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.codex_boundary',
-                          '--codex', str(executable.resolve(strict=True))], cwd=ROOT, env=env,
+    from .codex_wire import PACKAGE_VERSION
+    command = [sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.codex_boundary',
+               '--codex', str(executable.resolve(strict=True))]
+    if expected_cli is not None:
+        command += ['--expected-cli-version', expected_cli.version, '--expected-cli-sha256', expected_cli.sha256]
+    run = subprocess.run(command, cwd=ROOT, env=env,
                          stdout=subprocess.PIPE, encoding='utf-8', timeout=180, check=True)
     data = json.loads(run.stdout)
     expected = dict(initial=['6'], freshCorrection=['7'], resumedCorrection=['7'], legacyCorrection=['7'],
@@ -110,7 +142,12 @@ def codex_boundary(executable, env):
             or data.get('provider') != 'loopback-forwarder-and-stub'
             or type(data.get('modelCalls')) is not int or data['modelCalls'] != 0
             or data.get('userAndAssistantHistoryPreserved') is not True or data.get('legacyReceiptMatched') is not True
-            or data.get('cli') != VERSION or data.get('package') != PACKAGE_VERSION):
+            or data.get('cli') != identity.version or data.get('package') != PACKAGE_VERSION
+            or data.get('cli_sha256') != identity.sha256 or data.get('cli_verified') is not True
+            or data.get('cli_binary_unchanged') is not True
+            or data.get('expected_cli_version') != identity.version
+            or data.get('expected_cli_sha256') != (expected_cli.sha256 if expected_cli else None)
+            or data.get('sha256_pinned') is not (expected_cli is not None and expected_cli.sha256 is not None)):
         raise ValueError('incomplete Codex native resume receipt')
     tests = ['M017 Codex native request ' + label for label in expected]
     print('codex_boundary', len(tests), flush=True)
@@ -118,7 +155,14 @@ def codex_boundary(executable, env):
                                                                 stage='synthetic-codex-model-input')])
 
 
-def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=False, dsh_sdk_root=None, codex_cli=None):
+def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=False, dsh_sdk_root=None, codex_cli=None,
+               expected_cli=None):
+    if expected_cli is not None:
+        from .codex_wire import CLIIdentity, identity_from_options, require
+        require(isinstance(expected_cli, CLIIdentity), 'expected CLI identity')
+        identity_from_options(expected_cli.version, expected_cli.sha256, explicit_cli=codex_cli)
+    if codex_cli is not None:
+        cli_preflight(codex_cli, expected_cli)
     env = dict(os.environ, MEMORY_GUARD_TEST_PACKAGE=str(package.resolve()),
                MEMORY_GUARD_PYTHON=sys.executable, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
     args = [sys.executable, '-B', '-X', 'utf8', '-m']
@@ -153,7 +197,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
     if dsh_sdk_root:
         results['dsh_steps'] = dsh_steps(dsh_sdk_root, env)
     if codex_cli:
-        results['codex_boundary'] = codex_boundary(codex_cli, env)
+        results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)
     if ui_root is not None:
         env['HS_WEB_ROOT'] = str(ui_root.resolve(strict=True))
         for module in ('recent_ui', 'privacy_ui'):
@@ -250,11 +294,18 @@ if __name__ == '__main__':
     parser.add_argument('--ui-python', type=Path)
     parser.add_argument('--dsh-sdk-root', type=Path, help='reviewed local @deepseek-ai SDK directory (offline tests)')
     parser.add_argument('--codex-cli', type=Path, help='reviewed native CLI executable for loopback resume tests')
+    parser.add_argument('--expected-cli-version', help='reviewed version, paired with --expected-cli-sha256')
+    parser.add_argument('--expected-cli-sha256', help='reviewed executable SHA256, paired with --expected-cli-version')
     parser.add_argument('--answer-receipt', type=Path, help='unchanged suite used to freeze local inputs')
     parser.add_argument('--answers', type=Path, help='local_eval .jsonl plus sibling .inputs.json')
     parser.add_argument('--joint', type=Path, help='pg_local results for the same model and runner')
     parser.add_argument('--reviews', type=Path, help='explicit, answer-specific manual checks')
     args = parser.parse_args()
+    from .codex_wire import identity_from_options
+    try:
+        expected_cli = identity_from_options(args.expected_cli_version, args.expected_cli_sha256, explicit_cli=args.codex_cli)
+    except ValueError as error:
+        parser.error(str(error))
     if bool(args.answers) != bool(args.answer_receipt) or ((args.reviews or args.joint) and not args.answers):
         parser.error('supply --answers with --answer-receipt, or omit model evidence')
     if any(p and args.output.resolve() == p.resolve() for p in (args.answer_receipt, args.answers,
@@ -264,7 +315,8 @@ if __name__ == '__main__':
     answers = read_answers(args.answer_receipt, args.answers, args.joint) if args.answers else None
     reviews = json.loads(args.reviews.read_bytes()) if args.reviews else None
     data = report(run_suites(args.package, args.pg_bin, ui_root=args.ui_root, ui_python=args.ui_python,
-                             skip_m099=args.skip_m099, dsh_sdk_root=args.dsh_sdk_root, codex_cli=args.codex_cli),
+                             skip_m099=args.skip_m099, dsh_sdk_root=args.dsh_sdk_root, codex_cli=args.codex_cli,
+                             expected_cli=expected_cli),
                   answers, reviews, initial=initial, drills=run_drills(),
                   skip_m099=args.skip_m099)
     args.output.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')

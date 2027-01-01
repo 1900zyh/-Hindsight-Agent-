@@ -5,9 +5,13 @@ The loopback Responses stub records requests and emits only canned replies.
 This documents a known replay limitation. It does not test model behavior.
 """
 import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +32,72 @@ PROMPTS = [f'fixture-{i} driver version?' for i in range(3)]
 def require(condition, code):
     if not condition:
         raise ValueError(code)
+
+
+@dataclass(frozen=True)
+class CLIIdentity:
+    """An immutable expected version, optionally bound to reviewed binary bytes."""
+    version: str = VERSION
+    sha256: str | None = None
+
+    def __post_init__(self):
+        number = r'(?:0|[1-9][0-9]*)'
+        version = number + r'\.' + number + r'\.' + number + r'(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?'
+        require(isinstance(self.version, str) and re.fullmatch(version, self.version) is not None,
+                'invalid expected CLI version')
+        require(self.sha256 is None or isinstance(self.sha256, str) and
+                re.fullmatch(r'[0-9a-fA-F]{64}', self.sha256) is not None, 'invalid expected CLI SHA256')
+        if self.sha256 is not None:
+            object.__setattr__(self, 'sha256', self.sha256.lower())
+
+
+def identity_from_options(version=None, sha256=None, *, explicit_cli=None):
+    """Validate paired opt-in flags before starting any suite or executable."""
+    require((version is None) == (sha256 is None),
+            'supply --expected-cli-version and --expected-cli-sha256 together')
+    if version is None:
+        return None
+    require(explicit_cli is not None, 'expected CLI identity requires an explicit CLI executable')
+    return CLIIdentity(version, sha256)
+
+
+def executable_sha256(codex):
+    digest = hashlib.sha256()
+    with Path(codex).open('rb') as source:
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_cli(codex, work, env, expected_cli=None):
+    expected = expected_cli if expected_cli is not None else CLIIdentity()
+    require(isinstance(expected, CLIIdentity), 'expected CLI identity')
+    actual = executable_sha256(codex)
+    require(expected.sha256 is None or actual == expected.sha256, 'cli-sha256')
+    require(run([codex, '--version'], work, env) == f'codex-cli {expected.version}', 'cli-version')
+    identity = CLIIdentity(expected.version, actual)
+    verify_cli_unchanged(codex, identity)
+    return identity
+
+
+def verify_cli_unchanged(codex, identity):
+    require(executable_sha256(codex) == identity.sha256, 'cli-binary-changed')
+
+
+@contextmanager
+def verified_cli(codex, work, env, expected_cli=None):
+    identity = verify_cli(codex, work, env, expected_cli)
+    try:
+        yield identity
+    finally:
+        verify_cli_unchanged(codex, identity)
+
+
+def identity_receipt(identity, expected_cli=None):
+    return dict(cli=identity.version, cli_sha256=identity.sha256, cli_verified=True, cli_binary_unchanged=True,
+                expected_cli_version=(expected_cli or CLIIdentity()).version,
+                expected_cli_sha256=expected_cli.sha256 if expected_cli is not None else None,
+                sha256_pinned=expected_cli is not None and expected_cli.sha256 is not None)
 
 
 class Responses(BaseHTTPRequestHandler):
@@ -159,13 +229,12 @@ def inspect_request(items, expected):
     return [value for role, value in observed if role == 'developer']
 
 
-def probe(codex, package, server, home):
+def _probe(codex, package, server, home):
     node = Path(shutil.which('node')).resolve()
     work = home / 'work'
     work.mkdir()
     (home / 'codex').mkdir()
     env = isolated_env(home, node)
-    require(run([codex, '--version'], work, env) == f'codex-cli {VERSION}', 'cli-version')
     configure(home, work, env, node, package, server.server_port)
     # Trust is invocation-local. Only the generated home and reviewed stage are used.
     cmd = [codex, 'exec', '--skip-git-repo-check', '--json', '--dangerously-bypass-hook-trust']
@@ -193,12 +262,26 @@ def probe(codex, package, server, home):
                 userAndAssistantHistoryPreserved=True, staleOnResume=any(len(row) > 1 for row in resumed))
 
 
+def probe(codex, package, server, home, *, expected_cli=None):
+    env = isolated_env(home, Path(shutil.which('node')).resolve())
+    with verified_cli(codex, home, env, expected_cli) as identity:
+        result = _probe(codex, package, server, home)
+    result.update(identity_receipt(identity, expected_cli))
+    return result
+
+
 def main(operation=probe):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', type=Path, default=os.getenv('MEMORY_GUARD_TEST_PACKAGE') or
                         Path.home() / '.hindsight/coding-agents')
     parser.add_argument('--codex', type=Path)
+    parser.add_argument('--expected-cli-version')
+    parser.add_argument('--expected-cli-sha256')
     args = parser.parse_args()
+    try:
+        expected = identity_from_options(args.expected_cli_version, args.expected_cli_sha256, explicit_cli=args.codex)
+    except ValueError as error:
+        parser.error(str(error))
     codex = args.codex
     if not codex:
         npm = Path(os.environ['APPDATA']) / 'npm-global/node_modules/@openai/codex/node_modules/@openai'
@@ -208,7 +291,8 @@ def main(operation=probe):
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            return operation(codex.resolve(strict=True), args.package.resolve(strict=True), server, Path(temp).resolve())
+            return operation(codex.resolve(strict=True), args.package.resolve(strict=True), server,
+                             Path(temp).resolve(), **({'expected_cli': expected} if expected else {}))
         finally:
             server.shutdown()
             worker.join()
