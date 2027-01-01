@@ -19,7 +19,7 @@ import sys
 from threading import Event, Lock, Thread
 
 
-OPERATIONS = frozenset(('pending', 'prepare', 'qualify', 'observe', 'excluded', 'status', 'read'))
+OPERATIONS = frozenset(('pending', 'prepare', 'qualify', 'observe', 'excluded', 'status', 'read', 'task'))
 CURRENT = ContextVar('memory_guard_worker_operation', default=None)
 
 
@@ -45,6 +45,7 @@ class WorkerBindings:
     storage: object
     create_reads: object = None
     close: object = None
+    tasks: object = None
 
 
 class Permissions:
@@ -158,11 +159,14 @@ class ProjectWorker:
         self.options = None
         self.binding = None
         self.bindings = None
+        self.task_binding = None
+        self.task_storage = None
         self.read_channels = None
         self.deliveries = {}
         self.closed_channels = set()
         self.tasks = {}
         self.running = set()
+        self.task_serial = asyncio.Lock()
         self.questions = {}
         self.retired_questions = {}
         self.question_sequence = 0
@@ -387,6 +391,14 @@ class ProjectWorker:
         if value.create_reads is not None:
             from memory_guard.dsh_read_channels import DshReadChannels
             self.read_channels = DshReadChannels(self.create_read_channel)
+        if value.tasks is not None:
+            from memory_guard.task_worker_permissions import TaskWorkerBindings
+            tasks=value.tasks
+            if (type(tasks)is not TaskWorkerBindings or
+                    (tasks.host.store.client,tasks.host.store.project)!=(storage.scope.client,storage.scope.project)):
+                raise ValueError('task worker scope mismatch')
+            self.task_binding=tasks
+            self.task_storage=storage
         if not self.permissions.active:
             raise PermissionError('parent disconnected during startup')
         self.started = True
@@ -401,7 +413,14 @@ class ProjectWorker:
         try:
             if not await self.permissions.recheck_parent():
                 raise PermissionError('parent permission denied')
-            if operation == 'read':
+            if operation == 'task':
+                if not self.task_current():
+                    raise PermissionError('task host not configured at startup')
+                from memory_guard.task_worker_permissions import dispatch_task_call
+                async with self.task_serial:
+                    if not self.task_current():raise PermissionError('startup task binding changed')
+                    result=await dispatch_task_call(self,self.task_binding,payload)
+            elif operation == 'read':
                 if (set(payload) != {'scope', 'operation', 'query', 'pair'} or self.read_channels is None):
                     raise PermissionError('read channel unavailable')
                 reader = self.read_channels
@@ -412,7 +431,9 @@ class ProjectWorker:
             def can_deliver():
                 if not self.permissions.current():
                     return False
-                if reader is not None:
+                if operation == 'task':
+                    return self.task_current()and self.permissions.current()
+                elif reader is not None:
                     allowed = reader.check_delivery(channel, payload['pair'], payload['scope'], result, recheck=self.permissions.current)
                 else:
                     allowed = self.bindings.storage.check_delivery(operation, payload, recheck=self.permissions.current)
@@ -437,6 +458,14 @@ class ProjectWorker:
             with self.permissions.lock:
                 self.permissions.rows.pop(identifier, None)
             CURRENT.reset(token)
+
+    def task_current(self):
+        return (self.task_binding is not None and self.bindings.tasks is self.task_binding and
+                self.bindings.storage is self.task_storage and self.task_binding.current()and
+                (self.task_binding.host.store.client,self.task_binding.host.store.project)==
+                (self.task_storage.scope.client,self.task_storage.scope.project)and
+                self.binding==dict(client='dsh',project=self.task_storage.scope.project,
+                    bank=self.task_storage.bank,scope_identity=self.task_storage.scope_identity))
 
     def create_read_channel(self, channel):
         reader = self.bindings.create_reads(channel)

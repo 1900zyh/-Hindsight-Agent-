@@ -57,6 +57,20 @@ class CodexBoundary(unittest.TestCase):
             interrupted,=[call for call in groups_mock.call_args_list if call.args[0]=='pg_codex_interrupted']
             self.assertIn('tests_guard.pg_codex_interrupted',interrupted.args[1])
             self.assertNotIn('--abrupt-prepare',interrupted.args[1])
+            server,=[call for call in groups_mock.call_args_list if call.args[0]=='pg_codex_server_restart']
+            self.assertIn('tests_guard.pg_codex_server_restart',server.args[1])
+            self.assertNotIn('--abrupt-prepare',server.args[1])
+            self.assertEqual(server.args[1][server.args[1].index('--codex-cli')+1],str(self.executable))
+            self.assertEqual(server.args[1][server.args[1].index('--package')+1],str(root))
+            self.assertEqual(server.args[1][server.args[1].index('--repository')+1],str(root))
+            self.assertIn('pg_codex_server_restart',groups)
+            fork,=[call for call in groups_mock.call_args_list if call.args[0]=='pg_codex_fork']
+            self.assertIn('tests_guard.pg_codex_fork',fork.args[1])
+            self.assertNotIn('--abrupt-prepare',fork.args[1])
+            self.assertNotIn('--dsh-sdk-root',fork.args[1])
+            self.assertEqual(fork.args[1][fork.args[1].index('--codex-cli')+1],str(self.executable))
+            self.assertEqual(fork.args[1][fork.args[1].index('--package')+1],str(root))
+            self.assertIn('pg_codex_fork',groups)
             self.assertIn('tests_guard/test_codex_reference.mjs',
                           next(c.args[1] for c in groups_mock.call_args_list if c.args[0] == 'node'))
             self.assertEqual(result['count'], len(set(result['tests'])))
@@ -188,6 +202,7 @@ class DshSteps(unittest.TestCase):
               patch('tests_guard.report.task_execution_sdk', return_value={'count': 2}) as task_sdk,
               patch('tests_guard.report.task_selection_sdk', return_value={'count': 1}) as selection_sdk,
               patch('tests_guard.report.owner_task_card_sdk', return_value={'count': 1}) as card_sdk,
+              patch('tests_guard.report.task_worker_sdk', return_value={'count': 3}) as worker_sdk,
               redirect_stdout(StringIO())):
             plain = run_suites(root, root, skip_m099=True)
             run.assert_not_called()
@@ -200,6 +215,8 @@ class DshSteps(unittest.TestCase):
             task_sdk.assert_not_called()
             selection_sdk.assert_not_called()
             card_sdk.assert_not_called()
+            worker_sdk.assert_not_called()
+            self.assertNotIn('task_worker_sdk', plain)
             self.assertNotIn('owner_task_card_sdk', plain)
             self.assertNotIn('task_selection_sdk', plain)
             self.assertNotIn('pg_semantic_pages', plain)
@@ -215,6 +232,10 @@ class DshSteps(unittest.TestCase):
             task_sdk.assert_called_once()
             selection_sdk.assert_called_once()
             card_sdk.assert_called_once()
+            worker_sdk.assert_called_once()
+            self.assertEqual(worker_sdk.call_args.args[:1], (root,))
+            self.assertEqual(worker_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(root))
+            self.assertEqual(with_sdk['task_worker_sdk'], {'count': 3})
             self.assertEqual(card_sdk.call_args.args[:1], (root,))
             self.assertEqual(card_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(root))
             self.assertEqual(with_sdk['owner_task_card_sdk'], {'count': 1})
@@ -530,6 +551,44 @@ class TaskCardReceiptTests(unittest.TestCase):
         for receipt in (None, [], {}, dict(status='passed')):
             with self.subTest(receipt=receipt), self.assertRaises(ValueError):
                 validate_task_card_receipt(receipt)
+
+
+class ProductTaskWorkerWrapper(unittest.TestCase):
+    def test_actual_worker_wrapper_uses_explicit_sdk_and_validates_three_scenarios(self):
+        from tests_guard.report import task_worker_sdk
+        from tests_guard.test_task_worker_sdk import receipt_fixture
+        value = receipt_fixture()
+        root = Path('.').resolve()
+        with patch('tests_guard.report.subprocess.run', return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(value, ensure_ascii=False))) as run, redirect_stdout(StringIO()):
+            group = task_worker_sdk(root, {'SYNTHETIC': '1'})
+        self.assertEqual(run.call_args.args[0], [sys.executable, '-B', '-X', 'utf8', '-m',
+                                              'tests_guard.task_worker_sdk', str(root)])
+        self.assertEqual(run.call_args.kwargs['cwd'], Path(__file__).resolve().parents[1])
+        self.assertEqual(run.call_args.kwargs['env'], {'SYNTHETIC': '1'})
+        self.assertIs(run.call_args.kwargs['check'], True)
+        self.assertEqual(run.call_args.kwargs['timeout'], 180)
+        self.assertEqual(group['count'], 3)
+        self.assertEqual(len(set(group['tests'])), 3)
+        self.assertEqual(group['diagnostics'], [dict(row, stage='synthetic-sdk-product-task-worker',
+            synthetic=True, formal_deployment=False, boundaries=value['boundaries'],
+            sourceUnchanged=True) for row in value['scenarios']])
+
+    def test_failed_or_incomplete_actual_worker_run_is_not_counted(self):
+        from tests_guard.report import task_worker_sdk
+        from tests_guard.test_task_worker_sdk import receipt_fixture
+        root = Path('.').resolve()
+        for change in (lambda r: r.update(realModelCalls=1), lambda r: r.update(sourceUnchanged=False),
+                       lambda r: r['scenarios'].pop(), lambda r: r['boundaries']['scenarios'][1].update(rejected=8),
+                       lambda r: r['scenarios'][2]['final'].update(processStarts=2)):
+            value = receipt_fixture()
+            change(value)
+            with patch('tests_guard.report.subprocess.run', return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(value))), self.assertRaises(ValueError):
+                task_worker_sdk(root, {})
+        error = subprocess.CalledProcessError(1, ['synthetic-worker'])
+        with patch('tests_guard.report.subprocess.run', side_effect=error), self.assertRaises(subprocess.CalledProcessError):
+            task_worker_sdk(root, {})
 
 
 class SuiteOutput(unittest.TestCase):

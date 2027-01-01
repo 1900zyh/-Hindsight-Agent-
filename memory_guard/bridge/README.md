@@ -412,7 +412,17 @@ pg_codex_restart 在同一 Python 引擎进程中重新打开实际存储，分�
 
 pg_codex_app_restart 将上述各阶段的 Python 应用宿主也依次关闭并重新启动。每项用例拥有五个新的 Python 工作进程和五个 Node 宿主，每个工作进程独立初始化和关闭真实 MemoryEngine，重新打开受保护准备索引、outbox 与账本。父测试仅持有独立只读 SQL 连接，并用 Windows 实际进程句柄核对旧工作进程已经退出。正常恢复及引擎提交后丢失回执两项均核对一次提取、一个原件及一条事实。数据库持续运行。独立 pg_codex_app_abrupt 组向同一模块传入 --abrupt-prepare，在持久准备完成、原件提取尚未开始时终止实际 Python 工作进程，核对退出码93、没有正常关闭消息和最终回执，再运行后续四个新宿主。此项只覆盖这个固定终止点，任意位置强杀、断电和数据库重启仍需另验。
 
-旧 Codex 独立读取与 reference 路径现按原生 agent_id、agent_type 排除子代理，并在异步读取返回后复查来源。MCP 工具也在前后检查显式执行元数据。真实子代理测试使用实际 CLI 的 spawn_agent 与 wait_agent，脚本 Responses 与合成读取标记用于检验是否注入，不运行生成模型。报告保留经过字段筛选的父子会话、回合、钩子与 spawn/wait 关联，逐次请求仅记录合成标记次数，避免依赖临时 HTTP 正文。此项仍限新建默认子线程，继承上下文的 fork 路径、双会话并发及全服务异常退出仍需实链测试。正式客户端配置、安装和业务库未由隔离测试修改。
+pg_codex_server_restart 另在临时 PostgreSQL 集群上验证数据库服务重启。五阶段应用正常退出后，分别在持久准备完成及恢复提交后执行 pg_ctl 的 fast restart。每次核实临时 data_directory、旧 postmaster 句柄退出、新 PID 与启动时间、原只读连接失效和新只读连接归属。本地 SQLite 记忆文件摘要保持一致，丢失回执场景重启后继续按原件核对为 duplicate。此项覆盖独立新应用连接到正常重启后的数据库，在线引擎自动重连、提交中的数据库强杀和断电仍未验证。
+
+旧 Codex 独立读取与 reference 路径现按原生 agent_id、agent_type 排除子代理，并在异步读取返回后复查来源。MCP 工具也在前后检查显式执行元数据。真实子代理测试使用实际 CLI 的 spawn_agent 与 wait_agent，脚本 Responses 与合成读取标记用于检验是否注入，不运行生成模型。报告保留经过字段筛选的父子会话、回合、钩子与 spawn/wait 关联，逐次请求仅记录合成标记次数，避免依赖临时 HTTP 正文。新建默认子线程与下述显式 fork 请求边界分别验证，双会话同时并发及全服务异常退出仍需实链测试。正式客户端配置、安装和业务库未由隔离测试修改。
+
+### 继承上下文的子线程
+
+实际 CLI 探针确认，fork_context=true 能继承父线程已有记忆注入，即使子线程没有自行读取。可信宿主可在当前 CodexThread 上调用 fork，固定实际子线程钩子、父线程当前回合和当前准入策略。CodexFork.prepare 对完整、无服务端会话引用的实际子请求核对 session、thread、turn、root、parent 及 subagent 元数据，只停用本父线程拥有的 reference 和独立 legacy 回执匹配的注入。缺失、变化、重复或不完整清单均拒绝。此对象不持有记忆读取或原件写入句柄。原始日志保持不变，其他用户文字和工具历史逐项保留。
+
+父线程的原生子任务完成通知使用独立 CodexTranscriptReader 打开的已登记日志建立回执。native_notification_receipts 核对当前回合、原生工具来源、client_authored=false 和完整消息摘要。发送边界仅在验证副本中排除这些已匹配通知，再对真实完整输入逐条核对，不能按正文前缀识别通知或权限。
+
+pg_codex_fork 用两个实际主线程顺序运行四次 fork_context=true，核对父子钩子、spawn/wait、原件入库与来源移除。子线程不读取也不写入，所拥有的注入在转发前清除。父线程仍按当前原件回查，来源删除后两份主线程均不交付旧值7。该能力依赖可信宿主装配完整出站请求边界，单独安装钩子不会自动清理继承内容。它不删除用户原话、工具结果或第三方写入的任意记忆，也不证明模型最终回答正确。
 
 codex_native_cancel 在新建隐藏 Windows 控制台中启动实际 CLI，官方钩子准备合成更正后，仅向该控制台发送 Ctrl+C。它核对实际用户回合、generic.turn_aborted 通知和 interrupted 事件的顺序，未调用宿主 cancel。完整用户原件已经消费时，严格日志折叠允许携带 turn_aborted、interrupted 和通知序号的消费回执。complete_ordinal 在该分支表示回合终止位置，不证明助手任务或工具执行成功。通知缺失、伪造、错序、错回合及未知中止原因继续返回 review。
 
@@ -435,6 +445,14 @@ task_selection_sdk 通过实际 SDK 的六次用户消息和十次下游输入�
 Python 的 TaskCardSelectionHost.approve_card 使用独立卡片调用事件编号，复用现有提案与确认事务。可信宿主将明确的 owner 卡片确认映射到现有 live_user 策略，卡片调用不作为 SDK user/message。确认本身不启动操作，后续空参数任务工具仍到 TaskExecutionHost 的最终执行检查。宿主还应提供真实路径身份和许可查询，固定会话编号与 owner 字段不能单独授予项目权限。确认已经提交后关闭可能保留已存审批，但当前宿主未获得可执行内存确认，新组合也不能凭旧审批自动启动。
 
 `owner_task_card_sdk` 用实际安装版 Gateway、RemoteAccess、SessionController、ActionCards、公开消息与任务工具验证隔离流程。卡片编号对应真实 assistant/message，两次工具调用仅启动一个临时计算子进程，另一任务保持未执行。模型、peer身份及Python跨进程recheck为合成夹具，不能证明真实人类同意、登录认证、跨进程即时撤权或正式桌面加载。单元测试另覆盖回调关闭、属性读取重入、peer与header替换和取消。
+
+### 既有项目工作进程的任务操作
+
+可信启动工厂可在 WorkerBindings 中显式提供 TaskWorkerBindings，固定实际 TaskSelectionHost 或 TaskCardSelectionHost。默认 tasks=None 时拒绝任务操作。原有私有 project_worker 通道增加 task 操作，其载荷精确包含 operation 和 input，支持 receive、propose、approve、start 与 continue。执行与继续的 input 必须为空，传输载荷不能选择命令、操作编号或另一项目。当前用户和卡片来源仍须由实际父宿主核实，任意模型或历史文本不能直接构造可信输入。
+
+dispatch_task_call 使用同一请求的 ContextVar，在自有线程运行同步任务接口，使工作进程事件循环继续接收取消、失效和权限回复。task_request_current 将同步检查接到现有父进程 permission-request，回复必须为 True，并在提交前后重新核对已经送达的控制状态。拒绝、超时、取消在本次调用内持续生效，调用结束后留下的回调失效。多次取消等待同一个实际同步回调结束，不声称线程已经被强制终止。任务请求串行处理，最终交付再次核对原任务绑定、存储对象、作用域及会话。
+
+TaskWorkerBindings 固定任务存储原对象、路径、client/project、session 和启动回调身份，等待任务锁后及交付时均重新核对。父进程仍应对每个入站调用检查现行项目身份与授权。最后一次父许可回复与实际提交之间存在进程调度窗口，本机制不建立跨进程原子撤权。同步调用必须协作使用 recheck，长时间不响应取消的回调仍需由宿主监督。
 
 关闭注册或实际 agent 销毁时移除工具并取消其信号。忽略取消的宿主请求仍计入 pending，whenIdle 等待实际回调结束，不声称取消已经回滚。task_execution_sdk 已改为使用此产品注册器，成功和失败两例继续通过真实 SDK 工具、真实子进程结果及更新后的检查点验证。
 

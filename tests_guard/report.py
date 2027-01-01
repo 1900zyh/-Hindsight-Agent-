@@ -458,13 +458,30 @@ def owner_task_card_sdk(sdk, env):
                 diagnostics=[dict(row, stage='synthetic-sdk-owner-task-card', suiteCounted=True)])
 
 
-def codex_original(codex, package, binaries, env, expected_cli=None, *, restart=False, application=False, abrupt=False, interrupted=False):
+def task_worker_sdk(sdk, env):
+    """Actual product task transport, current parent permission queries and SDK cards."""
+    from .task_worker_sdk import validate_receipt
+    command = [sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.task_worker_sdk',
+               str(sdk.resolve(strict=True))]
+    run = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         encoding='utf8', check=True, timeout=180)
+    receipt = json.loads(run.stdout)
+    validate_receipt(receipt)
+    rows = [dict(row, stage='synthetic-sdk-product-task-worker', synthetic=True, formal_deployment=False,
+                 boundaries=receipt['boundaries'], sourceUnchanged=receipt['sourceUnchanged'])
+            for row in receipt['scenarios']]
+    print('task_worker_sdk', len(rows), flush=True)
+    return dict(count=3, tests=['M007 M008 M012 M050 product worker ' + row['mode'] for row in rows],
+                diagnostics=rows)
+
+
+def codex_original(codex, package, binaries, env, expected_cli=None, *, restart=False, application=False, abrupt=False, interrupted=False, server=False, fork=False):
     """Native CLI hooks and consumed originals reach a disposable real engine."""
     from .codex_wire import CLIIdentity, executable_sha256
     expected = expected_cli or CLIIdentity()
-    if abrupt and interrupted:
+    if sum((bool(abrupt), bool(interrupted), bool(server), bool(fork))) > 1:
         raise ValueError('choose one explicit interruption scenario')
-    group = ('pg_codex_interrupted' if interrupted else 'pg_codex_app_abrupt' if abrupt else
+    group = ('pg_codex_fork' if fork else 'pg_codex_server_restart' if server else 'pg_codex_interrupted' if interrupted else 'pg_codex_app_abrupt' if abrupt else
              'pg_codex_app_restart' if application else 'pg_codex_restart' if restart else 'pg_codex_original')
     module = 'pg_codex_app_restart' if abrupt else group
     with TemporaryDirectory(prefix='guard-native-original-report-') as output:
@@ -641,6 +658,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['task_execution_sdk'] = task_execution_sdk(dsh_sdk_root, package, env)
         results['task_selection_sdk'] = task_selection_sdk(dsh_sdk_root, env)
         results['owner_task_card_sdk'] = owner_task_card_sdk(dsh_sdk_root, env)
+        results['task_worker_sdk'] = task_worker_sdk(dsh_sdk_root, env)
         results['pg_semantic_pages'] = suite('pg_semantic_pages', args +
             ['tests_guard.pg_semantic_pages', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
@@ -678,6 +696,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['pg_codex_app_restart'] = codex_original(codex_cli, package, binaries, env, expected_cli, application=True)
         results['pg_codex_app_abrupt'] = codex_original(codex_cli, package, binaries, env, expected_cli, abrupt=True)
         results['pg_codex_interrupted'] = codex_original(codex_cli, package, binaries, env, expected_cli, interrupted=True)
+        results['pg_codex_server_restart'] = codex_original(codex_cli, package, binaries, env, expected_cli, server=True)
+        results['pg_codex_fork'] = codex_original(codex_cli, package, binaries, env, expected_cli, fork=True)
         results['codex_native_child'] = codex_native_child(codex_cli, package, env, expected_cli)
         results['codex_native_cancel'] = codex_native_cancel(codex_cli, package, env, expected_cli)
     if ui_root is not None:

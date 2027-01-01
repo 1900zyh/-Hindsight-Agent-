@@ -28,7 +28,8 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
                 patch.object(reports, 'dsh_owner_intake', return_value=placeholder), \
                 patch.object(reports, 'task_execution_sdk', return_value=placeholder) as task_sdk, \
                 patch.object(reports, 'task_selection_sdk', return_value=placeholder) as selection_sdk, \
-                patch.object(reports, 'owner_task_card_sdk', return_value=placeholder) as card_sdk:
+                patch.object(reports, 'owner_task_card_sdk', return_value=placeholder) as card_sdk, \
+                patch.object(reports, 'task_worker_sdk', return_value=placeholder) as worker_sdk:
             results = reports.run_suites(package, binaries, dsh_sdk_root=sdk_root if sdk else None,
                                          skip_m099=skip_m099)
             if sdk:
@@ -42,10 +43,16 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
                 self.assertEqual(card_sdk.call_args.args[:1], (sdk_root,))
                 self.assertEqual(card_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
                 self.assertEqual(results['owner_task_card_sdk'], placeholder)
+                worker_sdk.assert_called_once()
+                self.assertEqual(worker_sdk.call_args.args[:1], (sdk_root,))
+                self.assertEqual(worker_sdk.call_args.args[1]['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
+                self.assertEqual(results['task_worker_sdk'], placeholder)
             else:
                 task_sdk.assert_not_called()
                 selection_sdk.assert_not_called()
                 card_sdk.assert_not_called()
+                worker_sdk.assert_not_called()
+                self.assertNotIn('task_worker_sdk', results)
                 self.assertNotIn('owner_task_card_sdk', results)
                 self.assertNotIn('task_selection_sdk', results)
         return calls, results, package, binaries, sdk_root
@@ -190,7 +197,10 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
             self.assertFalse(Path(command[command.index('--output-root')+1]).exists())
         for options,group,module,count in (
                 (dict(abrupt=True),'pg_codex_app_abrupt','pg_codex_app_restart',2),
-                (dict(interrupted=True),'pg_codex_interrupted','pg_codex_interrupted',1)):
+                (dict(interrupted=True),'pg_codex_interrupted','pg_codex_interrupted',1),
+                (dict(server=True),'pg_codex_server_restart','pg_codex_server_restart',2),
+                (dict(fork=True),'pg_codex_fork','pg_codex_fork',1),
+                (dict(server=True,application=True,restart=True),'pg_codex_server_restart','pg_codex_server_restart',2)):
             with self.subTest(group=group),patch.object(reports,'suite',return_value={'count':count}) as exercise:
                 result=reports.codex_original('explicit-cli',package,binaries,{},expected,**options)
             name,command,_=exercise.call_args.args
@@ -198,7 +208,17 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
             self.assertIn('tests_guard.'+module,command)
             self.assertEqual('--abrupt-prepare' in command,options.get('abrupt',False))
             self.assertEqual(command[command.index('--expected-cli-sha256')+1],expected.sha256)
+            self.assertEqual(command[command.index('--pg-bin')+1],str(binaries.resolve()))
+            self.assertEqual(command[command.index('--package')+1],str(package.resolve()))
+            self.assertEqual(command[command.index('--repository')+1],str(reports.ROOT))
             self.assertFalse(Path(command[command.index('--output-root')+1]).exists())
+
+        with patch.object(reports,'suite') as exercise:
+            for options in (dict(server=True,abrupt=True),dict(server=True,interrupted=True),dict(abrupt=True,interrupted=True),
+                            dict(fork=True,server=True),dict(fork=True,abrupt=True),dict(fork=True,interrupted=True)):
+                with self.subTest(options=options),self.assertRaises(ValueError):
+                    reports.codex_original('explicit-cli',package,binaries,{},expected,**options)
+            exercise.assert_not_called()
 
     def test_M017_M020_native_cli_group_is_optional_and_both_node_checks_are_registered(self):
         calls, results, *_ = self.run_registered(sdk=False)
@@ -206,6 +226,8 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertNotIn('pg_codex_app_restart', results)
         self.assertNotIn('pg_codex_app_abrupt', results)
         self.assertNotIn('pg_codex_interrupted', results)
+        self.assertNotIn('pg_codex_server_restart', results)
+        self.assertNotIn('pg_codex_fork', results)
         self.assertNotIn('codex_native_cancel', results)
         self.assertIn('pg_service_integration', calls)
         self.assertIn('pg_async_maintenance', calls)
