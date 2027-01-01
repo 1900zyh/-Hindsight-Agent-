@@ -160,6 +160,7 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
         raise ValueError('Invalid scan options')
     rows, positions, outcomes = [], [], []
     previous, snapshots, originals, failures = {}, {}, {}, {}
+    missing = set()
     for candidate in candidates:
         if not isinstance(candidate, PreferenceCandidate):
             raise TypeError('Expected a PreferenceCandidate')
@@ -195,6 +196,7 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
         if source is None and not dry_run:
             store._retire_turn_revision(ref, previous[ref])
         if source is None:
+            missing.add(ref)
             # Missing originals still produce an unverified result, but must
             # never overwrite a newer source published during this lookup.
             row['_revision'] = previous[ref]
@@ -239,6 +241,9 @@ def scan_turns(store: PrivacyStore, candidates: Iterable[PreferenceCandidate],
     # content snapshot cannot attest to any sibling from the older source.
     conflicts = {ref for ref, sources in originals.items()
                  if any(replace(source, key='') != replace(sources[0], key='') for source in sources[1:])}
+    # A missing original is also a source observation. It cannot attest to
+    # a sibling captured while the same host turn was present in this batch.
+    conflicts.update(missing.intersection(originals))
     if conflicts:
         for ref in conflicts:
             snapshots.pop(ref, None)
