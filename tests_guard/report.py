@@ -240,6 +240,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             unit.append('--skip-m099')
         results = {'python': suite('python', unit, env)}
         modules = ('pg_refresh', 'pg_cost', 'pg_sources', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
+                   'pg_retain_host_recheck',
                    'pg_host_send', 'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
                    'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
                    'pg_trace_policy_catalog', 'pg_session_erasure', 'pg_prompt')
@@ -264,6 +265,9 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['dsh_owner_intake'] = dsh_owner_intake(dsh_sdk_root, package, env)
         results['pg_dsh_owner_retain'] = suite('pg_dsh_owner_retain', args +
             ['tests_guard.pg_dsh_owner_retain', '--pg-bin', str(binaries.resolve()),
+             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
+        results['pg_dsh_retain_control'] = suite('pg_dsh_retain_control', args +
+            ['tests_guard.pg_dsh_retain_control', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
     if codex_cli:
         results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)

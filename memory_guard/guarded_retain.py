@@ -10,6 +10,7 @@ retry. No CLI, model tool or installation switches are provided.
 from __future__ import annotations
 
 from os.path import samestat
+from inspect import iscoroutine
 
 from .hindsight import HindsightSources
 from .ledger import Ledger, identifier
@@ -71,10 +72,39 @@ class GuardedRetain:
         self.path = ledger.directory.parent / 'privacy.sqlite3'
         self.engine, self.request = sources.engine, sources.request
 
-    async def retain(self, turn: HostTurn):
+    async def retain(self, turn: HostTurn, *, recheck=None):
+        """Optionally recheck a live host grant/cancellation state at each await.
+
+        The trusted host supplies a synchronous no-argument callable. Only
+        literal True permits progress. None preserves caller-attested use.
+        A host change after a submission was attempted requires review because
+        the engine may already have committed. This cannot roll back a write.
+        """
+        if recheck is not None and not callable(recheck):
+            raise TypeError('Expected a trusted synchronous host recheck')
+        host_changed = False
+
+        def host_allowed():
+            nonlocal host_changed
+            if host_changed:
+                return False
+            if recheck is None:
+                return True
+            try:
+                verdict = recheck()
+                if iscoroutine(verdict):
+                    verdict.close()
+                permitted = verdict is True
+            except Exception:
+                permitted = False
+            host_changed = not permitted
+            return permitted
+
         if (not isinstance(turn, HostTurn) or turn.project != self.scope.project or
                 turn.source_client != self.scope.client or turn.session_client != self.scope.client):
             return dict(status='blocked', reason='source_mismatch')
+        if not host_allowed():
+            return dict(status='blocked', reason='host_changed')
         key = turn_key(turn.project, turn.turn_id)
         parents = tuple(turn_key(turn.project, s) for s in turn.sources)
         if not self.path.is_file() or self.path.resolve() != self.path:
@@ -105,6 +135,8 @@ class GuardedRetain:
 
         def allowed():
             # Reopen after awaiting the host to see live parent exclusions.
+            if not host_allowed():
+                return False
             if (not self.path.is_file() or self.path.resolve() != self.path or
                     not identity.st_ino or not samestat(identity, self.path.stat()) or trace_mode(self.engine) != mode):
                 return False
@@ -119,9 +151,11 @@ class GuardedRetain:
         receipt = dict(document_id=document_id, trace_mode=mode)
         attempted = False
         try:
+            if not allowed():
+                return dict(status='blocked', reason='host_changed' if host_changed else 'policy_changed')
             previous = await self.engine.get_document(document_id, self.bank, **args)
             if not allowed():
-                return dict(status='blocked', reason='policy_changed')
+                return dict(status='blocked', reason='host_changed' if host_changed else 'policy_changed')
             if previous is not None:
                 return dict(status='duplicate' if matches(previous) else 'conflict', **receipt)
             attempted = True
@@ -133,6 +167,7 @@ class GuardedRetain:
                     return dict(status='retained', **receipt)
         except Exception:
             # Never include an engine message or a received document in a diagnostic.
+            host_allowed()
             if not attempted:
-                return dict(status='blocked', reason='lookup_unavailable')
-        return dict(status='review', **receipt)
+                return dict(status='blocked', reason='host_changed' if host_changed else 'lookup_unavailable')
+        return dict(status='review', **receipt, **({'reason': 'host_changed'} if host_changed else {}))

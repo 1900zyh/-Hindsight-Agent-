@@ -75,6 +75,7 @@ class DshSteps(unittest.TestCase):
             run.assert_not_called()
             self.assertNotIn('dsh_steps', plain)
             self.assertNotIn('pg_dsh_owner_retain', plain)
+            self.assertNotIn('pg_dsh_retain_control', plain)
             intake.assert_not_called()
             self.assertIn('tests_guard/test_dsh_steps.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_intake.mjs', plain['node'])
@@ -84,6 +85,9 @@ class DshSteps(unittest.TestCase):
             self.assertEqual(intake.call_args.args[:2], (root, root))
             self.assertEqual(with_sdk['pg_dsh_owner_retain'], [
                 sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_dsh_owner_retain',
+                '--pg-bin', str(root), '--package', str(root), '--dsh-sdk-root', str(root)])
+            self.assertEqual(with_sdk['pg_dsh_retain_control'], [
+                sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_dsh_retain_control',
                 '--pg-bin', str(root), '--package', str(root), '--dsh-sdk-root', str(root)])
         self.assertEqual(with_sdk['node'], plain['node'])
         run.assert_called_once()
