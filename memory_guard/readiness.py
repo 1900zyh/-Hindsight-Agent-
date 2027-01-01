@@ -86,7 +86,35 @@ def _pair(metric):
     return numerator, denominator
 
 
-def _answer_receipts(case, row, diagnostic):
+def _answer_identity(diagnostic, expected_candidate=None):
+    """Check one declared provider binding, without attesting its provenance."""
+    generic = {'answer_protocol', 'provider_identity', 'collector', 'provider_binding',
+               'source_candidate_digest', 'timing_scope', 'replay'}
+    if not generic.intersection(diagnostic):
+        return all(_digest(diagnostic.get(k)) for k in ('model_sha256', 'executable_sha256'))
+    if (not generic <= diagnostic.keys()
+            or diagnostic['answer_protocol'] != 'memory-guard-answer-protocol-v1'
+            or diagnostic['timing_scope'] != 'collector_callback' or diagnostic['replay'] is not True
+            or not _digest(expected_candidate)
+            or diagnostic['source_candidate_digest'] != expected_candidate
+            or not _digest(diagnostic['provider_binding'])):
+        return False
+    identity, collector = diagnostic['provider_identity'], diagnostic['collector']
+    if (type(identity) is not dict or set(identity) != {'provider', 'model', 'revision', 'version_pinning'}
+            or type(collector) is not dict or set(collector) != {'name', 'version'}):
+        return False
+    def named(value):
+        return type(value) is str and bool(value) and value == value.strip()
+    if (not all(named(identity[k]) for k in ('provider', 'model'))
+            or not all(named(collector[k]) for k in ('name', 'version'))
+            or identity['version_pinning'] not in ('immutable', 'reported', 'unfixed')
+            or not (named(identity['revision']) or
+                    identity['revision'] is None and identity['version_pinning'] == 'unfixed')):
+        return False
+    return diagnostic['provider_binding'] == fingerprint(dict(provider_identity=identity, collector=collector))
+
+
+def _answer_receipts(case, row, diagnostic, expected_candidate=None):
     """Validate the report's joined receipts without changing its automatic scores."""
     if type(row.get('answer')) is not bool or type(row.get('joint', False)) is not bool:
         return False
@@ -94,7 +122,7 @@ def _answer_receipts(case, row, diagnostic):
         return False
     if not row['answer']:
         return 'responses' not in row and not row.get('reviews')
-    if not all(_digest(diagnostic.get(k)) for k in ('frozen', 'model_sha256', 'executable_sha256')):
+    if not _digest(diagnostic.get('frozen')) or not _answer_identity(diagnostic, expected_candidate):
         return False
     batch = row.get('responses', {})
     ids, raw, missed = (batch.get(k) for k in ('ids', 'raw_misses', 'misses'))
@@ -176,6 +204,9 @@ def _regression(report, reasons, *, trial_scope='full'):
         if report.get(name + '_reads_verified') is not True or not verify(suites):
             reasons.append(name + '_reads_incomplete')
     diagnostic = report.get('diagnostic', {})
+    files = report.get('files')
+    expected_candidate = fingerprint(files) if (isinstance(files, dict) and files
+                                               and all(_digest(v) for v in files.values())) else None
     if report.get('stop') is not False:
         reasons.append('regression_stop_or_unknown')
     index = _test_index(suites, reasons)
@@ -195,7 +226,7 @@ def _regression(report, reasons, *, trial_scope='full'):
                 or status not in ('通过', '未通过') or (row.get('gap') and status == '通过')):
             missing.append(case)
             continue
-        if status == '通过' and not _answer_receipts(case, row, diagnostic):
+        if status == '通过' and not _answer_receipts(case, row, diagnostic, expected_candidate):
             missing.append(case)
             continue
         listed = row.get('tests', {})

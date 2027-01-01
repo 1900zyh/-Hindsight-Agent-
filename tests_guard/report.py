@@ -20,6 +20,7 @@ from memory_guard.experience_receipts import validate_experience_reads
 from memory_guard.resume_receipts import validate_task_reads
 from memory_guard.decision_receipts import validate_decision_reads
 from memory_guard.readiness import M099_SUITES
+from memory_guard.ledger import fingerprint
 from .unit_receipts import erasure_only
 from memory_guard.erasure_status import (controlled_erasure, database_trace_prevention, integrated_erasure, summarize_erasure,
                                          trace_first_erasure)
@@ -306,6 +307,11 @@ def source_hashes():
 
 
 def report(results, answers=None, reviews=None, *, initial=None, drills=None, skip_m099=False):
+    if answers and 'answer_protocol' in answers:
+        from .answer_protocol import FORMAT
+        if (answers['answer_protocol'] != FORMAT or
+                answers.get('source_candidate_digest') != fingerprint(source_hashes())):
+            raise ValueError('model diagnostics belong to a different candidate; use offline replay only')
     root = Path(__file__).parent
     notes = json.loads((root / 'coverage_notes.json').read_text(encoding='utf-8'))
     if list(notes) != ['M%03d' % i for i in range(1, 101)]:
@@ -376,8 +382,8 @@ if __name__ == '__main__':
     parser.add_argument('--codex-cli', type=Path, help='reviewed native CLI executable for loopback resume tests')
     parser.add_argument('--expected-cli-version', help='reviewed version, paired with --expected-cli-sha256')
     parser.add_argument('--expected-cli-sha256', help='reviewed executable SHA256, paired with --expected-cli-version')
-    parser.add_argument('--answer-receipt', type=Path, help='unchanged suite used to freeze local inputs')
-    parser.add_argument('--answers', type=Path, help='local_eval .jsonl plus sibling .inputs.json')
+    parser.add_argument('--answer-receipt', type=Path, help='unchanged source suite used to freeze diagnostic inputs')
+    parser.add_argument('--answers', type=Path, help='legacy local_eval or host-model diagnostic .jsonl with sibling .inputs.json')
     parser.add_argument('--joint', type=Path, help='pg_local results for the same model and runner')
     parser.add_argument('--reviews', type=Path, help='explicit, answer-specific manual checks')
     args = parser.parse_args()

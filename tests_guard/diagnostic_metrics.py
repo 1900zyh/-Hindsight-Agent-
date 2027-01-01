@@ -37,17 +37,33 @@ def _matches(reply, stream):
     return (reply if stream == 'raw' else reply['checked'])['matched'] is True
 
 
-def _retrieval(q):
+def _readonly_lead(record):
+    """Recognize the existing host diagnostic projection without promoting it to a fact."""
+    return (set(record) == {'依据', '修订', '允许执行', '排查线索', '说明'} and
+            record['允许执行'] is False and type(record['修订']) is str and bool(record['修订'].strip()) and
+            type(record['排查线索']) is str and
+            record['说明'] == '请核对故障现象、组件版本和运行环境，不能据此执行。' and
+            type(record['依据']) is list and bool(record['依据']) and
+            all(type(ref) is str and bool(ref.strip()) for ref in record['依据']))
+
+
+def _retrieval(q, *, allow_readonly_leads=False):
     raw, dedup, sent = q['raw_top5'], q['dedup_top5'], q['source_labels']
     if (not q['target'] or len(raw) != len(q['raw_top5_ids']) or q['retrieved'] != raw
             or len(sent) != len(q['injected']) or max(len(raw), len(dedup)) > 5):
         raise ValueError('inconsistent retrieval trace')
     records = [json.loads(line) for line in q['context'].split('\n') if line.startswith('{')]
-    ids = [ref for record in records if record.get('状态') == '已核验' for ref in record.get('依据', [])]
+    verified = [record for record in records if record.get('状态') == '已核验']
+    leads = [record for record in records if allow_readonly_leads and _readonly_lead(record)]
+    ids = [ref for record in records if record in verified or record in leads for ref in record.get('依据', [])]
     if ids != q['injected']:
         raise ValueError('injected evidence differs from verified records')
-    return dict(top5=q['target'] in raw, deduplicated=q['target'] in dedup,
-                injected=q['target'] in sent, empty=not raw)
+    result = dict(top5=q['target'] in raw, deduplicated=q['target'] in dedup,
+                  injected=q['target'] in sent, empty=not raw)
+    if allow_readonly_leads:
+        result['evidence_projection'] = ('mixed' if verified and leads else 'verified_fact' if verified else
+                                         'readonly_lead' if leads else 'none')
+    return result
 
 
 def _stage(q, result, text):
@@ -70,7 +86,7 @@ def _answers(rows, stream):
     return dict(matched=ratio(matched, n), misses=[q['id'] for q, r, _ in rows if not _matches(r, stream)])
 
 
-def _arm(rows):
+def _arm(rows, *, report_projection=False):
     n = len(rows)
     summary = dict(samples=n, model_timeout=ratio(sum(r['status'] == 'timeout' for _, r, _ in rows), n),
                    engine_p95_ms=_p95(q['recall_ms'] for q, _, _ in rows),
@@ -78,6 +94,9 @@ def _arm(rows):
                    generation_p95_ms=_p95(r['elapsed_ms'] for _, r, _ in rows))
     for key in ('top5', 'deduplicated', 'injected', 'empty'):
         summary[key] = ratio(sum(info[key] for _, _, info in rows), n)
+    if report_projection:
+        summary['evidence_projection'] = {kind: sum(info['evidence_projection'] == kind for _, _, info in rows)
+                                          for kind in ('verified_fact', 'readonly_lead', 'mixed', 'none')}
     for stream, field in [('raw', 'answer'), ('checked', 'delivered')]:
         failures, abstained = {}, []
         for q, r, info in rows:
@@ -95,7 +114,7 @@ def _arm(rows):
     return summary
 
 
-def diagnostic_metrics(questions, replies):
+def diagnostic_metrics(questions, replies, *, allow_readonly_leads=False):
     """Accept matched inputs and validated local_eval rows, in frozen order."""
     ids, pairs = set(), defaultdict(dict)
     groups = defaultdict(list)
@@ -108,7 +127,7 @@ def diagnostic_metrics(questions, replies):
             arm = q['arm']
             if arm not in _ARMS or not uid.endswith('-' + arm):
                 raise ValueError('unexpected retrieval arm')
-            row = q, r, _retrieval(q)
+            row = q, r, _retrieval(q, allow_readonly_leads=allow_readonly_leads)
             groups[arm].append(row)
             pairs[uid.removesuffix('-' + arm)][arm] = row
         elif uid in _NO_EVIDENCE or uid in _TIMEOUT:
@@ -130,15 +149,20 @@ def diagnostic_metrics(questions, replies):
             groups['paired_' + arm].append(pair[arm])
             if tag.startswith('M006-world_pending_43-'):
                 groups['pending_' + arm].append(pair[arm])
-    return dict(total=len(ids), iid=False, outside=groups['outside'],
+    result = dict(total=len(ids), iid=False, outside=groups['outside'],
                 scope='Only target-labelled frozen retrievals enter the arm metrics. Paired and pending are nested '
                       'subsets. Unknown prefix counts explicit abstentions among nonmatches. No-evidence and '
                       'lookup timeout use the original format checks. Generation times include local scoring, '
                       'and are separate from database retrieval and projection. Bounds are one-sided 95%.',
                 model_status={s: ratio(sum(r['status'] == s for r in replies), len(ids))
                               for s in ('answered', 'incomplete', 'error', 'timeout')},
-                **{group: {mode: _arm(groups[prefix + mode]) for mode in _ARMS}
+                **{group: {mode: _arm(groups[prefix + mode], report_projection=allow_readonly_leads) for mode in _ARMS}
                    for group, prefix in [('labelled', ''), ('paired', 'paired_'), ('pending', 'pending_')]},
                 **{group: dict(ids=[q['id'] for q, _, _ in groups[group]],
                                raw=_answers(groups[group], 'raw'), checked=_answers(groups[group], 'checked'))
                    for group in ('no_evidence', 'retrieval_timeout')})
+    if allow_readonly_leads:
+        result['projection_scope'] = ('Read-only diagnostic leads identify references actually projected. '
+                                      'They do not verify a current fact, repair applicability or permission to act. '
+                                      'Evidence projection counts are per question and are separate from correctness.')
+    return result

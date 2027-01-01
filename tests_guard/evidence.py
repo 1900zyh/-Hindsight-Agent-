@@ -109,6 +109,10 @@ def _choice_replay(original, current):
 def read_answers(receipt, answers, joint=None):
     inputs = answers.with_suffix('.inputs.json')
     frozen = _load(inputs)
+    if 'format' in frozen:
+        from .answer_protocol import FORMAT
+        _require(frozen['format'] == FORMAT, 'unsupported answer protocol')
+        return _read_provider_answers(receipt, answers, joint)
     header = {k: v for k, v in frozen.items() if k not in ('digest', 'frozen_at')}
     _require(fingerprint(header) == frozen['digest'] and frozen['receipts_sha256'] == digest(receipt),
              'freeze or evidence changed')
@@ -148,6 +152,51 @@ def read_answers(receipt, answers, joint=None):
                 cases={k: dict(**_summary(v), ids=[r['id'] for r in v],
                                **({'current_program_only': v[0]['current_program_only']}
                                   if k == 'M008' and current_choice else {}),
+                               replay_changes={r['id']: r['replay'] for r in v if
+                                               (r['delivered'], r['method']) != (r['replay']['text'], r['replay']['method'])},
+                               raw_misses=[r['id'] for r in v if not r['matched']],
+                               misses=[r['id'] for r in v if not r['checked']['matched'] or not r['replay']['matched']],
+                               answer_digests={r['id']: fingerprint(r['delivered']) for r in v
+                                               if r['checked']['matched'] is False and r['status'] == 'answered'
+                                               and r['replay']['text'] == r['delivered']}) for k, v in grouped.items()})
+
+
+def _read_provider_answers(receipt, answers, joint):
+    """Import current isolated diagnostics while preserving their source candidate.
+
+    Generic model identity does not establish the legacy engine integration
+    scenarios. Current delivery is replayed and never called a new model run.
+    """
+    from .answer_protocol import FORMAT, TIMING_SCOPE, read_protocol
+    _require(joint is None, 'provider-neutral joint evidence is not supported')
+    frozen, replies = read_protocol(receipt, answers)
+    reconstructed = frozen['inputs']
+    grouped, variants = defaultdict(list), defaultdict(list)
+    for q, row in zip(reconstructed, replies, strict=True):
+        current = deliver(q['context'], q['query'], row['answer'] if row['status'] == 'answered' else '')
+        row['replay'] = dict(text=current.text, method=current.method,
+                             matched=row['status'] == 'answered' and assess(q, current.text)['matched'])
+        if q['id'].startswith('M006-world_pending_43-'):
+            variants[q['arm']].append(row)
+        if q.get('arm') not in ('observations', 'baseline'):
+            grouped[q['id'][:4]].append(row)
+    _require(all(len(variants[k]) == 43 for k in ('mixed', 'observations')), 'incomplete comparison')
+    paths = [receipt, answers.with_suffix('.inputs.json'), answers]
+    _require(len({p.name for p in paths}) == len(paths), 'ambiguous evidence file names')
+    metrics = diagnostic_metrics(reconstructed, replies, allow_readonly_leads=True)
+    metrics['scope'] = ('Only target-labelled frozen retrievals enter arm metrics. Paired and pending are nested '
+                        'subsets. Unknown prefix counts explicit abstentions among nonmatches. No-evidence and '
+                        'lookup timeout use original format checks. Generation duration fields contain only the '
+                        'trusted collector callback and response validation, ending before delivery and scoring. '
+                        'They exclude production-client timing. Bounds are one-sided 95%.')
+    return dict(files={p.name: digest(p) for p in paths}, frozen=frozen['digest'],
+                answer_protocol=FORMAT, provider_identity=frozen['provider_identity'],
+                collector=frozen['collector'], provider_binding=frozen['provider_binding'],
+                source_candidate_digest=frozen['source_candidate_digest'], timing_scope=TIMING_SCOPE, replay=True,
+                metrics=metrics,
+                controls={k: _summary(v) for k, v in variants.items()}, joint={},
+                candidate=_summary([r for batch in grouped.values() for r in batch]),
+                cases={k: dict(**_summary(v), ids=[r['id'] for r in v],
                                replay_changes={r['id']: r['replay'] for r in v if
                                                (r['delivered'], r['method']) != (r['replay']['text'], r['replay']['method'])},
                                raw_misses=[r['id'] for r in v if not r['matched']],
