@@ -4,7 +4,7 @@ import uuid
 from contextlib import closing, ExitStack
 from dataclasses import replace
 
-from .ledger import fingerprint
+from .ledger import fingerprint, identifier
 from .pages import Pages, Snapshot
 
 
@@ -16,7 +16,7 @@ class CrossProjectPublication(ValueError):
 
 
 class Maintenance:
-    def __init__(self, ledger, *, daily_limit, per_refresh, lease=300):
+    def __init__(self, ledger, *, daily_limit, per_refresh, lease=300, active_pages=None):
         if any(type(n) is not int or n <= 0 for n in (daily_limit, per_refresh, lease)):
             raise ValueError('positive limits required')
         self.pages = Pages(ledger)
@@ -24,6 +24,36 @@ class Maintenance:
         self.daily = daily_limit
         self.maximum = per_refresh
         self.lease = lease
+        if active_pages is not None and not callable(active_pages):
+            raise ValueError('expected a host activity lookup')
+        self._active_pages = active_pages
+
+    def _ordered(self, jobs):
+        # The host owns task-to-page attribution. It is a scheduling hint,
+        # never permission to add a page, bypass its due time or read a task.
+        if self._active_pages is None:
+            return jobs
+        try:
+            active = self._active_pages()
+            if type(active) is not tuple:
+                raise ValueError('expected an immutable page list')
+            active = {identifier(page) for page in active}
+        except Exception:
+            # Activity is only a ranking hint. Its absence must not disable
+            # ordinary authorized maintenance or change read-time guards.
+            return jobs
+        urgent = set()
+        with self.db.connect() as db:
+            for job in jobs:
+                if job['page'] not in active:
+                    continue
+                # A correction in obsolete history cannot raise priority.
+                # Read-time invalidation still protects unpublishable pages.
+                facts = self.pages._project(db, job['page'])
+                if any(row['status'] == 'verified' and row.get('action') == 'correct' for row in facts):
+                    urgent.add(job['page'])
+        # Stable sort preserves Pages' existing due/revision order per group.
+        return sorted(jobs, key=lambda job: job['page'] not in urgent)
 
     def usage(self):
         with self.db.connect() as db:
@@ -138,6 +168,7 @@ class Maintenance:
         jobs = self.pages.pending(due_only=True)
         if not jobs:
             return 'idle'
+        jobs = self._ordered(jobs)
         for job in jobs:
             draft = self.pages.draft(job['page'], name)
             if draft:

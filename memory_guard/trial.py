@@ -168,7 +168,7 @@ class SingleBankTrial:
     """
     def __init__(self, ledger: Ledger, *, bank_id, config, baseline, authorization, pages=(),
                  daily_limit=4096, per_refresh=1024, branch='', time_zone=None, sources=None, manifest=(),
-                 allow_decision_recall=None):
+                 allow_decision_recall=None, active_pages=None):
         self._ledger, self._scope, self._bank = ledger, ledger.scope, identifier(bank_id)
         self._branch, self._zone = branch, time_zone
         self._baseline, self._authorization = baseline, authorization
@@ -179,7 +179,7 @@ class SingleBankTrial:
             raise ValueError('dedicated configuration and page list required')
         self._config_digest = _digest(self._config)
         self._pages = frozenset(identifier(p) for p in pages)
-        self._worker = Maintenance(ledger, daily_limit=daily_limit, per_refresh=per_refresh)
+        self._worker = Maintenance(ledger, daily_limit=daily_limit, per_refresh=per_refresh, active_pages=active_pages)
         self._worker.pages = _TargetPages(ledger, self._pages)
         self._sources, self._manifest = sources, tuple(manifest)
         if allow_decision_recall is not None and (not callable(allow_decision_recall) or sources is None):
