@@ -1,0 +1,79 @@
+"""Exercise runner registration with intercepted commands and no subprocesses."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from tests_guard import report as reports
+from tests_guard.unit_receipts import scoped_tests
+
+
+class DshLifecycleRegistrationTests(unittest.TestCase):
+    def run_registered(self, *, sdk=True, skip_m099=True):
+        home = Path(self.enterContext(TemporaryDirectory(prefix='dsh-registration-')))
+        package, binaries, sdk_root = (home / name for name in ('package', 'pg', 'sdk'))
+        for folder in (package, binaries, sdk_root):
+            folder.mkdir()
+        calls = {}
+
+        def suite(name, command, env, **options):
+            if name in calls:
+                raise AssertionError('duplicate suite registration')
+            calls[name] = dict(command=command, env=env.copy(), options=options)
+            return dict(count=1, tests=['M020 synthetic registration probe'], diagnostics=[])
+
+        placeholder = dict(count=1, tests=['M020 synthetic SDK registration probe'], diagnostics=[])
+        with patch.object(reports, 'suite', side_effect=suite), \
+                patch.object(reports, 'dsh_steps', return_value=placeholder), \
+                patch.object(reports, 'dsh_owner_intake', return_value=placeholder):
+            results = reports.run_suites(package, binaries, dsh_sdk_root=sdk_root if sdk else None,
+                                         skip_m099=skip_m099)
+        return calls, results, package, binaries, sdk_root
+
+    def test_M020_node_lifecycle_is_registered_once_in_the_actual_command(self):
+        calls, results, *_ = self.run_registered()
+        command = calls['node']['command']
+        self.assertEqual(command[:3], ['node', '--test', '--test-reporter=tap'])
+        self.assertEqual(command.count('tests_guard/test_dsh_lifecycle.mjs'), 1)
+        self.assertIn('tests_guard/test_dsh_prepared.mjs', command)
+        self.assertEqual(calls['node']['options'], dict(node=True))
+        self.assertIn('node', results)
+
+    def test_M020_real_lifecycle_suite_receives_frozen_package_sdk_and_pg_paths(self):
+        calls, results, package, binaries, sdk_root = self.run_registered()
+        command = calls['pg_dsh_lifecycle']['command']
+        self.assertEqual(command[1:5], ['-B', '-X', 'utf8', '-m'])
+        self.assertEqual(command[5:], ['tests_guard.pg_dsh_lifecycle', '--pg-bin', str(binaries.resolve()),
+                                      '--package', str(package.resolve()),
+                                      '--dsh-sdk-root', str(sdk_root.resolve())])
+        self.assertEqual(calls['pg_dsh_lifecycle']['env']['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
+        self.assertIn('pg_dsh_lifecycle', results)
+        self.assertIn('pg_dsh_prepared', results)
+
+    def test_M020_scoped_runner_keeps_shared_lifecycle_and_write_policy_probes(self):
+        calls, results, *_ = self.run_registered(skip_m099=True)
+        self.assertIn('--skip-m099', calls['python']['command'])
+        self.assertFalse(reports.ERASURE_SUITES.intersection(calls))
+        self.assertFalse(reports.ERASURE_SUITES.intersection(results))
+        for name in ('pg_dsh_lifecycle', 'pg_guarded', 'pg_original_outbox', 'pg_retain_host_recheck'):
+            self.assertIn(name, calls)
+        self.assertNotIn('pg_dsh_lifecycle', reports.ERASURE_SUITES)
+
+    def test_M020_sdk_optional_runner_keeps_node_lifecycle_without_starting_sdk_group(self):
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertIn('tests_guard/test_dsh_lifecycle.mjs', calls['node']['command'])
+        self.assertNotIn('pg_dsh_lifecycle', calls)
+        self.assertNotIn('pg_dsh_lifecycle', results)
+
+    def test_M020_storage_tests_are_discovered_and_preserved_by_the_scope_filter(self):
+        root = Path(__file__).resolve().parent
+        discovered = unittest.defaultTestLoader.discover(str(root), pattern='test_dsh_storage.py',
+                                                        top_level_dir=str(root.parent))
+        tests = list(scoped_tests(discovered))
+        self.assertGreaterEqual(len(tests), 17)
+        self.assertTrue(all('test_dsh_storage.' in item.id() and 'M020' in item.id() for item in tests))
+        self.assertFalse(any(reports.erasure_only(item.id()) for item in tests))
+
+
+if __name__ == '__main__':
+    unittest.main()

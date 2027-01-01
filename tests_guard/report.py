@@ -196,8 +196,17 @@ def _codex_boundary(executable, env, identity, expected_cli):
                '--codex', str(executable.resolve(strict=True))]
     if expected_cli is not None:
         command += ['--expected-cli-version', expected_cli.version, '--expected-cli-sha256', expected_cli.sha256]
-    run = subprocess.run(command, cwd=ROOT, env=env,
-                         stdout=subprocess.PIPE, encoding='utf-8', timeout=180, check=True)
+    try:
+        run = subprocess.run(command, cwd=ROOT, env=env,
+                             stdout=subprocess.PIPE, encoding='utf-8', timeout=180, check=True)
+    except subprocess.CalledProcessError as error:
+        # Preserve the child's original diagnostic before propagating failure.
+        # This fixture uses synthetic input and its stdout is already public
+        # report material. No successful receipt is created on this path.
+        if error.stdout:
+            output = error.stdout.decode('utf-8', errors='replace') if isinstance(error.stdout, bytes) else error.stdout
+            print(output, file=sys.stderr, end='' if output.endswith('\n') else '\n', flush=True)
+        raise
     data = json.loads(run.stdout)
     expected = dict(initial=['6'], freshCorrection=['7'], resumedCorrection=['7'], legacyCorrection=['7'],
                     unavailable=['unavailable'], resumedRemoval=['unknown'], freshRemoval=['unknown'],
@@ -235,7 +244,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         node = ['node', '--test', '--test-reporter=tap', 'tests_guard/test_bridge.mjs',
                 'tests_guard/test_dsh_steps.mjs', 'tests_guard/test_codex_reference.mjs',
                 'tests_guard/test_dsh_owner_intake.mjs', 'tests_guard/test_dsh_owner_skip.mjs',
-                'tests_guard/test_dsh_controller.mjs', 'tests_guard/test_dsh_prepared.mjs']
+                'tests_guard/test_dsh_controller.mjs', 'tests_guard/test_dsh_prepared.mjs',
+                'tests_guard/test_dsh_lifecycle.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
         if skip_m099:
@@ -276,6 +286,9 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
         results['pg_dsh_prepared'] = suite('pg_dsh_prepared', args +
             ['tests_guard.pg_dsh_prepared', '--pg-bin', str(binaries.resolve()),
+             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
+        results['pg_dsh_lifecycle'] = suite('pg_dsh_lifecycle', args +
+            ['tests_guard.pg_dsh_lifecycle', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
     if codex_cli:
         results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)

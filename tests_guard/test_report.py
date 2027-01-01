@@ -55,6 +55,27 @@ class CodexBoundary(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Codex'):
                     codex_boundary(self.executable, {})
 
+    def test_failed_native_process_preserves_original_stdout_and_raises(self):
+        from tests_guard.report import _codex_boundary
+        for output in ('{"error": "ValueError"}\n', b'{"error": "ValueError"}\n'):
+            error = subprocess.CalledProcessError(1, ['synthetic-codex-boundary'], output=output)
+            captured = StringIO()
+            with patch('tests_guard.report.subprocess.run', side_effect=error), redirect_stderr(captured):
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    _codex_boundary(self.executable, {}, wire.CLIIdentity(), None)
+            self.assertIs(raised.exception, error)
+            self.assertEqual(captured.getvalue(), '{"error": "ValueError"}\n')
+
+    def test_failed_native_process_without_stdout_does_not_invent_a_receipt(self):
+        from tests_guard.report import _codex_boundary
+        error = subprocess.CalledProcessError(1, ['synthetic-codex-boundary'])
+        captured = StringIO()
+        with patch('tests_guard.report.subprocess.run', side_effect=error), redirect_stderr(captured):
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                _codex_boundary(self.executable, {}, wire.CLIIdentity(), None)
+        self.assertIs(raised.exception, error)
+        self.assertEqual(captured.getvalue(), '')
+
 
 class DshSteps(unittest.TestCase):
     samples = [dict(scenario=name, stale=False, modelCalls=2, toolCalls=1, before='driver / version = 6', after=after)

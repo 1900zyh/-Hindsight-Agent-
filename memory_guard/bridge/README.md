@@ -292,6 +292,50 @@ if ($LASTEXITCODE -ne 0) { throw '未确认目录身份' }
 - 每次交付前复查项目指纹、分支和网关快照标识。DSH 只采用最后一条用户或目标消息作为提问。检索跳过已标记的历史区块，超长输入优先保留末尾的新问题。已进入宿主历史的文字无法由适配器撤回。能识别的子会话不读取记忆。若 MCP 宿主没有子会话标识，需为子会话单独启动进程并设置 `MEMORY_GUARD_SUBAGENT=1`，或不给子会话绑定该工具。
 - 停用时在启动入口副本前设置 `$env:MEMORY_GUARD_ENABLED = '0'`，已运行的 MCP 或插件进程需由宿主结束后再以新环境启动。该开关只控制副本的读取，不能停止独立的宿主写入与后台任务。上面的手工示例结束后，关闭示例窗口，按需保留或清理本次生成的 `$base` 目录。
 
+## 可运行的 DSH 隔离宿主
+
+`memory_guard.dsh_host.DshHostRuntime` 现在负责真实 Python 父进程与 SDK 子进程的启动和关闭。子进程执行 `dsh_runtime.mjs`，由启动时指定的可信 JavaScript `createHost(options)` 提供实际 SDK 服务、分阶段生成的控制器、唯一主会话及当前授权。它创建 `createDshLifecycle`，启动时自动发现准备原件，并通过 `ctx.sessionPersistence.open(session_id, 'read')` 独立读取完整持久日志。
+
+恢复按准备描述符核对会话、消息、请求、版本和正文摘要。只有日志证实已经消费且当前重新授权的原件，才经 `DshHostStorage` 确认、加密入队及 `GuardedRetain` 交付。仍在排队、已编辑、已移除或无法核实的项目保持原状态。单项待复核结果保留，不妨碍宿主检查其他项目。未知引擎结果沿用只读核对，不自动开启 `retry_absent`。
+
+### 启动装配
+
+Python 启动工厂应使用已独立核实的 `Ledger`、`HindsightSources`、项目与库对应关系创建 `DshHostStorage`，传入 `scope_identity` 和同步 `is_authorized(admission)`。后者每次查询当前的主用户记录许可，保存的旧 admission 不会恢复许可。`DshHostRuntime` 另需同步无参 `is_authorized`，用于确认父进程绑定、取消及关闭状态。两种检查均须严格返回 `True`。
+
+运行时构造参数还包括 Node 可执行文件和 JavaScript bootstrap 的绝对路径、独立工作目录、显式环境字典、启动选项及可配置的等待时限。默认等待时限为 30 秒。环境不会自动继承正式客户端配置或提供模型凭据。启动选项作 JSON 副本，进程中的输入命令不能更换 bootstrap、存储对象或授权函数。
+
+JavaScript `createHost(options)` 返回以下已绑定对象与函数。
+
+| 成员 | 职责 |
+| --- | --- |
+| `ctx`、`controller`、`agent` | 实际 SDK 上下文、经核验的 staged public controller 和唯一主会话 |
+| `ownerPrimarySession`、`project`、`cwd`、`scopeStamp`、`identity` | 独立确认主会话及稳定项目目录身份 |
+| `isAuthorized(admission)` | 同步查询本次允许记录的原件身份，恢复时重新决定 |
+| `reviewOriginal(request, message)` | 由可信宿主审查来源、版本、敏感字面量和禁记策略 |
+| `ownerContext` | 实际 owner 调用上下文，显式 prompt、updateQueue 和 resumeQueue 使用它 |
+| `close()` | 关闭本实例拥有的 SDK 服务及句柄，释放等待中的工作 |
+| 可选 `command(payload, {signal})` | 由启动工厂选择的宿主扩展命令，入口消息不能指定脚本或函数 |
+
+已有可信 Python 工厂可以直接调用 `await runtime.start()`，就绪结果包含恢复逐项结果和生命周期状态。也可令独立 Python 文件导出 `create_host()` 返回该运行时，再通过命令行启动。可选 `close_host()` 在退出时关闭工厂拥有的引擎。
+
+~~~powershell
+python -B -X utf8 -m memory_guard.dsh_host --bootstrap C:/isolated-host/startup.py
+~~~
+
+命令行从标准输入接收逐行 JSON，含 `id`、`operation` 和 `payload`。支持 `prompt`、`updateQueue`、`resumeQueue`、`recover`、`flush`、`status`、`host` 及 `shutdown`。它是可信本机启动接口，没有网络监听器。不要把它直接暴露给模型或未经授权的进程。启动文件和 SDK 服务装配由宿主提供，仓库没有自动发现或复制正式 DSH 配置的安装器。
+
+### 取消、关闭与证据范围
+
+私有父子通道核对每次启动的随机标识、操作及递增编号。父进程持续读取协议并监测 SDK 退出，与实际存储并发执行。丢失通道、进程退出或关闭会先使本实例许可失效，再取消未完成存储。显式恢复命令的取消信号传入日志核验与交付。等待超时不会重发原请求，发送失步后该实例关闭。
+
+关闭先撤销生命周期，再并行关闭 SDK 与等待存储收尾。进程创建尚未返回时收到关闭或启动取消，仍会等待取得进程句柄并回收，不会继续发送初始化。多个关闭调用共享实际收尾任务，取消某个等待者不会取消收尾。超过配置时限仍未退出的 SDK 子进程会被终止。已经尝试的远端写入可能已提交，关闭和取消均不报告回滚成功，下次启动仍需新许可及独立核对。`flush` 的取消只检查本次等待，不取消其他调用者的工作。现有准备回调没有逐条 prompt signal 参数，取消时可能留下本地加密准备记录，控制器会在返回后拒绝继续派发。
+
+`tests_guard.pg_dsh_lifecycle` 通过启动实际运行时验证完整流程。五个独立 Python 宿主和八个 SDK 进程使用共享的临时 JSONL 日志与临时真实 Hindsight 引擎。无授权启动不交付，重新授权后只保存已消费原件，再次重启不重复提取。队列编辑和移除使用真实公开控制器，父测试不手工调用确认、入队或交付。语言、向量回复及本次测试许可均为合成实现。
+
+同一套件另有独立的实时输入用例，使用另一份临时项目和库。空闲主会话收到 `mode=queue` 的新请求后，由 SDK 的 `followup` 自动开始消费。运行中的生命周期在消费持久屏障后独立读取日志并保存原件，不经过启动恢复命令。用例以两个文本块输入，并核对保存正文保留两块内容及块间换行。同一请求再次提交时，只有一条用户消息、一份原件和一次脚本化事实提取。这个用例与前述五阶段恢复证据分别记录。
+
+此验证覆盖隔离宿主的自动恢复。正式 DSH 桌面加载、Codex 原件生命周期、编辑后新版本自动重新批准、任意断电、真实模型效果及单库正式试用仍待完成。它不会修改现有正式安装，也没有新增内置生成模型。
+
 ## 项目身份与迁移
 
 - mapPathToBank 采用显式绝对路径和稳定库标识，目录显示名不参与路由。可以分别放在 harnesses.codex 与 harnesses.dsh 下。同名目录使用独立标识，内层明确映射优先。矛盾别名、空的内层映射、未登记的嵌套 Git 仓库及未知标识都会拒绝读取。普通子目录沿用父目录映射，需要隔离的子项目应显式登记或设为空字符串禁用。
