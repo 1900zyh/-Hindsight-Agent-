@@ -3,6 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { isDeepStrictEqual } from 'node:util'
 import { bindDshOwnerIntake } from './dsh_owner_intake.mjs'
+import { preparedMessageDigest } from './dsh_recovery.mjs'
 
 const staged = new WeakSet(), bindings = new WeakMap(), invocation = new AsyncLocalStorage()
 // Cordis public services trace calls through per-invocation proxies. Preserve
@@ -33,15 +34,31 @@ export function registerStagedController(controller) {
 }
 
 export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySession, project, cwd, scopeStamp,
-  identity, isAuthorized, storeOriginal, reviewOriginal, applyExcludedOriginal, onMemoryFailure = () => {} }) {
+  identity, isAuthorized, storeOriginal, reviewOriginal, applyExcludedOriginal, prepareOriginal = null,
+  onMemoryFailure = () => {} }) {
   const key = original(controller)
   if (!staged.has(key) || !controller?.commands || !controller.ctx || bindings.has(key) ||
       typeof reviewOriginal !== 'function' || typeof applyExcludedOriginal !== 'function' ||
-      typeof onMemoryFailure !== 'function' || typeof isAuthorized !== 'function' || typeof storeOriginal !== 'function') {
+      typeof onMemoryFailure !== 'function' || typeof isAuthorized !== 'function' || typeof storeOriginal !== 'function' ||
+      (prepareOriginal !== null && (typeof prepareOriginal !== 'function' || typeof ctx.sessions?.flush !== 'function'))) {
     throw new TypeError('Expected an unbound staged public controller and trusted host callbacks')
   }
-  const binding = { controller, key, commands: original(controller.commands), agent, disposed: false,
-    calls: new Set(), tickets: new Map(), flights: new Map(), nonOwnerFiltered: 0 }
+  const binding = { controller, key, commands: original(controller.commands), agent, session: agent?.session, disposed: false,
+    calls: new Set(), tickets: new Map(), flights: new Map(), acceptances: new Map(), nonOwnerFiltered: 0,
+    prepared: 0, durableAccepted: 0, acceptanceReview: 0, consumptionDurable: 0 }
+  binding.prepareOriginal = prepareOriginal
+  binding.identity = identity
+  binding.project = project
+  binding.cwd = cwd
+  binding.scopeStamp = scopeStamp
+  binding.authorized = isAuthorized
+  binding.flushSession = async () => {
+    if (agent.session !== binding.session) throw new Error('Session persistence unconfirmed')
+    const flushed = await ctx.sessions.flush(binding.session)
+    if (agent.session !== binding.session || flushed !== true) {
+      throw new Error('Session persistence unconfirmed')
+    }
+  }
   binding.report = code => {
     try { syncResult(() => onMemoryFailure(code)) } catch {}
   }
@@ -70,6 +87,18 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
     async storeOriginal(payload, options) {
       const ticket = currentTicket(payload.admission)
       if (!ticket || binding.disposed) throw new Error('Controller memory permission unavailable')
+      if (prepareOriginal !== null) {
+        await binding.flushSession()
+        options.signal.throwIfAborted()
+        if (!currentTicket(payload.admission) || binding.disposed ||
+            original(controller.commands) !== binding.commands ||
+            identity('dsh', project, cwd) !== scopeStamp ||
+            identity('dsh', project, agent.session.header.cwd) !== scopeStamp ||
+            syncResult(() => isAuthorized(payload.admission)) !== true) {
+          throw new Error('Controller memory permission unavailable')
+        }
+        binding.consumptionDurable++
+      }
       return storeOriginal(payload, options)
     },
   })
@@ -106,7 +135,10 @@ export function bindDshControllerIntake({ controller, ctx, agent, ownerPrimarySe
       }
     },
     status: () => Object.freeze({ ...intake.status(), controllerBound: !binding.disposed,
-      activePrompts: binding.calls.size, nonOwnerFiltered: binding.nonOwnerFiltered }),
+      activePrompts: binding.calls.size, nonOwnerFiltered: binding.nonOwnerFiltered, prepared: binding.prepared,
+      durableAccepted: binding.durableAccepted, acceptanceReview: binding.acceptanceReview,
+      consumptionDurable: binding.consumptionDurable }),
+    acceptance(requestId) { return Object.freeze({ state: binding.acceptances.get(requestId)?.acceptance ?? 'unknown' }) },
     dispose,
   })
 }
@@ -148,7 +180,14 @@ export function enterPrompt(controller, request, signal, operation) {
   binding.calls.add(call)
   const requestId = request.requestId
   const work = invocation.run(call, async () => {
-    try { return await operation() }
+    try {
+      const result = await operation()
+      const previous = binding.acceptances.get(requestId)
+      if (!call.ticket && previous?.prepared && previous.acceptance !== 'durable' && result?.accepted === true) {
+        await completePrompt(previous, binding.agent)
+      }
+      return result
+    }
     finally {
       binding.calls.delete(call)
       call.request = call.snapshot = call.ownerInvocation = null
@@ -168,6 +207,11 @@ export function admitPrompt(commands, request, source, agent, message) {
       original(call.controller.commands) !== original(commands) || original(agent) !== original(binding.agent)) return null
   const failed = () => {
     if (call.ticket) {
+      if (binding.prepareOriginal !== null) {
+        if (call.ticket.acceptance !== 'review') binding.acceptanceReview++
+        call.ticket.acceptance = 'review'
+        binding.acceptances.set(call.ticket.requestId, call.ticket)
+      }
       binding.tickets.delete(call.ticket.messageId)
       call.ticket.cancelled = true
       call.ticket.release()
@@ -175,20 +219,55 @@ export function admitPrompt(commands, request, source, agent, message) {
     binding.report('controller_memory_admission_failed')
     return null
   }
+  const valid = () => !binding.disposed && bindings.get(original(call.controller)) === binding &&
+    !call.cancelled && !call.signal.aborted && owner(call.ownerInvocation) && owner(call.controller.ctx.invocation) &&
+    request === call.request && isDeepStrictEqual(request, call.snapshot) &&
+    original(call.controller.commands) === original(commands) && original(agent) === original(binding.agent) &&
+    request.sessionId === agent.id && binding.identity('dsh', binding.project, binding.cwd) === binding.scopeStamp &&
+    binding.identity('dsh', binding.project, agent.session.header.cwd) === binding.scopeStamp
   try {
-    if (call.cancelled || call.signal.aborted || !owner(call.ownerInvocation) || request !== call.request ||
-        !isDeepStrictEqual(request, call.snapshot) || source?.kind !== 'user' || source.principal !== undefined ||
+    if (!valid() || source?.kind !== 'user' || source.principal !== undefined ||
         source.rpcId !== request.requestId || !isDeepStrictEqual(message?.source, source) || request.sessionId !== agent.id) {
       throw new Error('Unverified actual controller admission')
     }
     const approval = syncResult(() => binding.reviewOriginal(request, message))
+    const approvalSnapshot = structuredClone(approval), messageDigest = preparedMessageDigest(message)
     const ticket = { binding, requestId: request.requestId, messageId: message.id, tracked: false,
-      cancelled: false, settled: false, release: call.release }
+      cancelled: false, settled: false, release: call.release, prepared: false, acceptance: 'unprepared',
+      admission: { session_id: agent.id, message_id: message.id, request_id: request.requestId,
+        owner: true, primary_session: true, scope_identity: binding.scopeStamp } }
     call.ticket = ticket
     binding.tickets.set(message.id, ticket)
     if (approval?.policy?.record === true && approval.policy.withdrawn === false && approval.policy.subagent === false) {
-      binding.intake.admit(request, message, approval)
-      ticket.tracked = true
+      const admit = () => {
+        if (!valid() || !isDeepStrictEqual(approval, approvalSnapshot) || preparedMessageDigest(message) !== messageDigest ||
+            syncResult(() => binding.authorized(ticket.admission)) !== true) throw new Error('Prepared input changed')
+        // Another accepted command can race only across a real async callback.
+        if (commands.hasPromptRequest?.(agent.session, request.requestId) === true) {
+          ticket.acceptance = 'review'
+          ticket.settled = true
+          ticket.release()
+          return ticket
+        }
+        binding.intake.admit(request, message, approval)
+        ticket.tracked = true
+        return ticket
+      }
+      if (binding.prepareOriginal !== null) {
+        if (syncResult(() => binding.authorized(ticket.admission)) !== true) throw new Error('Preparation permission unavailable')
+        return Promise.resolve(binding.prepareOriginal(request, message, approval)).then(receipt => {
+          if (receipt?.prepared !== true || receipt.session_id !== agent.id || receipt.message_id !== message.id ||
+              receipt.request_id !== request.requestId || receipt.source_version !== approvalSnapshot.provenance.version) {
+            throw new Error('Original preparation unconfirmed')
+          }
+          ticket.prepared = true
+          ticket.acceptance = 'prepared'
+          binding.prepared++
+          binding.acceptances.set(request.requestId, ticket)
+          return admit()
+        }).catch(failed)
+      }
+      return admit()
     } else {
       return Promise.resolve(binding.applyExcludedOriginal(request, message, approval)).then(() => {
         if (call.cancelled || binding.disposed || call.signal.aborted) throw new Error('Memory admission cancelled')
@@ -208,4 +287,30 @@ export function rejectPrompt(ticket) {
   if (ticket.tracked) { try { ticket.binding.intake.cancel(ticket.messageId) } catch {} }
   ticket.release()
   ticket.binding.report('controller_dispatch_rejected')
+}
+
+// Called by the staged command only after actual dispatch and receipt commit.
+// An unsuccessful durable barrier cannot undo the SDK's accepted input.
+export function completePrompt(ticket, agent) {
+  if (!ticket?.prepared) return undefined
+  const binding = ticket.binding
+  return (async () => {
+    try {
+      const current = () => !binding.disposed && original(agent) === original(binding.agent) && !ticket.cancelled &&
+        bindings.get(binding.key) === binding && agent.session === binding.session &&
+        original(binding.controller.commands) === binding.commands &&
+        binding.identity('dsh', binding.project, binding.cwd) === binding.scopeStamp &&
+        binding.identity('dsh', binding.project, agent.session.header.cwd) === binding.scopeStamp &&
+        syncResult(() => binding.authorized(ticket.admission)) === true
+      if (!current()) throw new Error()
+      await binding.flushSession()
+      if (!current()) throw new Error()
+      if (ticket.acceptance !== 'durable') binding.durableAccepted++
+      ticket.acceptance = 'durable'
+    } catch {
+      ticket.acceptance = 'review'
+      binding.acceptanceReview++
+      binding.report('controller_acceptance_unconfirmed')
+    }
+  })()
 }

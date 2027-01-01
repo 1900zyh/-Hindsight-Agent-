@@ -83,6 +83,11 @@ export function stageDshController(sourcePackageDir, outputFile) {
     '\t\t\t\t\t\tif (!this.hasPromptRequest(agent.session, request.requestId)) __memoryController.rejectPrompt(__memoryTicket);',
     '\t\t\t\t\t\tthrow __memoryError;', '\t\t\t\t\t}',
   ].join('\n'))
+  source = once(source, '\t\t\t\t\tbinding.commit();', [
+    '\t\t\t\t\tbinding.commit();',
+    '\t\t\t\t\tconst __memoryComplete = __memoryController.completePrompt(__memoryTicket, agent);',
+    '\t\t\t\t\tif (__memoryComplete && typeof __memoryComplete.then === "function") await __memoryComplete;',
+  ].join('\n'))
   const adapter = new URL('./dsh_controller.mjs', import.meta.url).href
   source = 'import * as __memoryController from ' + JSON.stringify(adapter) + ';\n' + source
   // A byte-pinned installed bundle has a fixed license. Preserve its notice.

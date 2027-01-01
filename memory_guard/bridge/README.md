@@ -123,7 +123,7 @@ async def store_original(payload, *, outbox, writer, recheck):
 
 [`dsh_controller_stage.mjs`](dsh_controller_stage.mjs) 可以为已复核的本机 DSH `0.4.0-rc.2` 公共控制器 bundle 生成新的外部副本。它同时校验包名、版本、MIT 许可和 `lib/index.js` 的 SHA256，仅接受已审查的具体构建。输出旁保留原许可，第三方源码不进入本仓库。生成文件继续引用该安装中的依赖和当前仓库的适配器，移动或升级后须重新核对并生成。它没有修改正式 SDK 或注册到桌面应用。
 
-连接发生在实际 `SessionController.prompt` 与其构造器创建的 `SessionCommandController` 内。原有附件准入、消息创建、队列、steer 与 requestId 去重仍由该控制器处理。适配器不替换 `commands.prompt`，也不改写 agent 的方法。普通准入保持同步，禁记限制需要等待时才暂停，重查原有去重后再派发。同一绑定的并发相同请求共用一次准入。
+连接发生在实际 `SessionController.prompt` 与其构造器创建的 `SessionCommandController` 内。原有附件准入、消息创建、队列、steer 与 requestId 去重仍由该控制器处理。适配器不替换 `commands.prompt`，也不改写 agent 的方法。未配置持久准备时，普通准入保持同步。禁记处理或持久准备需要等待时，重查原有去重后再派发。同一绑定的并发相同请求共用一次准入。
 
 以下流程用于宿主启动时选择受控控制器副本，执行前该上下文尚未注册其他 `SessionController`。`host` 表示独立持有授权、隐私和保存能力的可信宿主，不能由模型或用户消息构造。
 
@@ -162,9 +162,42 @@ try {
 
 准入、保存或回执错误只报告固定记忆错误码，普通输入继续遵循控制器接收规则。成功接收输入不表示保存完成。`flush()` 的成功回执才确认本绑定实际消费的原件处理结束，读取扩展计数请用 `status()`。卸载移除绑定与监听，后续命令继续执行原有流程。取消会通知尚未结束的保存，已经提交的内容仍需独立核对，不能声称回滚。
 
-**输入接收至消费期间仍有持久化缺口。** 当前原件入队发生在匹配 `user/message` 事件之后。消息仅进入 SDK inbox、尚未消费时，可能还没有加密队列记录。宿主在这一窗口退出、编辑或移除排队输入的完整恢复仍需结合持久会话和当前队列状态实现。本连接不会把仅被接收的排队项提升为已保存原件。
+未配置下述持久准备回调时，输入接收至消费期间仍有持久化缺口。原件入队发生在匹配 `user/message` 事件之后，仅进入 SDK inbox 的消息可能尚无加密队列记录。本连接不会把仅被接收的排队项提升为已保存原件。
 
 `pg_dsh_controller` 使用实际公共控制器及其真实 commands、临时 JSONL 会话后端、`OriginalOutbox` 和临时 Hindsight 引擎，检查普通 queue、并发重复 requestId、steer 模式、显式非 owner、禁记、卸载及提交后未知回执核对。该 steer 检查从空闲智能体提交，不证明运行中抢占行为。语言流与向量响应均为脚本，附件与 UI 依赖为必要的受控夹具，不证明真实附件系统、桌面加载、远端权限或最终模型回答。官方读取插件须继续使用受控 `stage` 或 `stageHostCopy` 副本，其上游自动写入保持关闭，避免另一条未经本准入核验的上传路径。
+
+### 持久准备与跨进程恢复
+
+可信宿主可显式创建 [`PreparedOriginals`](../prepared_originals.py)，并在 `bindDshControllerIntake` 中提供可等待的 `prepareOriginal(request, message, approval)`。回调在实际消息创建后、原控制器派发前保存准备身份。准备与引擎交付使用独立索引，准备成功不表示 SDK 已接收或消费输入。未传回调时保持原有行为。
+
+Python 宿主调用 `PreparedOriginals(ledger, bank_id=bank_id)`，再调用 `prepare(turn, admission, message_digest=message_digest, recheck=...)`。`turn` 为宿主从实际请求核定的 `HostTurn`，`admission` 含 `session_id`、`message_id`、`request_id`、`owner`、`primary_session` 和 `scope_identity`。轮次编号必须与会话及消息组合一致。实际消息摘要由 [`preparedMessageDigest(message)`](dsh_recovery.mjs) 对完整 id、role、content 和 source 规范化后计算，不能从抽取摘要或模型输出重建。
+
+索引使用 Windows 当前账户 DPAPI 保护脱敏原件、身份、原始全文摘要和消息摘要，保护失败无明文降级。它绑定当前客户端、项目、库与独立隐私库身份，不保存可在重启后恢复的授权。`prepare` 返回 `prepared` 或一致 `duplicate` 后，JavaScript 宿主才返回匹配的准备回执。
+
+~~~javascript
+return { prepared: true, session_id: request.sessionId, message_id: message.id,
+  request_id: request.requestId, source_version: approval.provenance.version }
+~~~
+
+准备回调返回后重新核对原请求、消息摘要、批准内容、owner 上下文、当前目录、许可与取消状态。真实 dispatch 及上传回执提交成功后，受控控制器等待 `ctx.sessions.flush(session)`，严格要求返回 `true`。宿主还须确认该服务绑定实际持久后端，仅有同名回调不能证明物理保存。普通 `{accepted:true}` 仍表示原控制器已接收，新增 `binding.acceptance(requestId).state` 单独返回 `prepared`、`durable`、`review` 或 `unknown` 等记忆状态。准备失败或持久屏障失败不能声称输入已回滚，也不能报告持久保证。
+
+已消费原件在调用 `storeOriginal` 前还会等待该会话持久屏障，并复查授权与取消。屏障失败时不会调用保存回调。当前 `status()` 附带 `prepared`、`durableAccepted`、`acceptanceReview` 和 `consumptionDurable` 计数，属于本绑定诊断，不作为跨重启接受凭据。对已准备、接受持久状态未确认的同号重试，可在原控制器去重后补核持久屏障，不重新派发输入。
+
+重启后在 fresh grant 下调用 `prepared.pending(recheck=...)`，取得受保护准备清单。宿主通过 SDK 公共 `sessionPersistence.open(id, 'read')`、handle 的 header 与 inheritedEventCount 以及 `handle.read().events` 构建完整日志，再调用 `foldPreparedMessage(log, descriptor)`。descriptor 使用清单中的会话、消息、请求、版本和摘要，日志必须来自独立核验的正确存储。折叠器只读，不授予恢复权限。
+
+| 折叠状态 | 原件交接规则 |
+| --- | --- |
+| `queued` | 输入仍在 next-turn 或 next-step，继续由 SDK 管理，不交付记忆引擎。 |
+| `consumed` | 完整消息摘要匹配且有自有会话消费事件，可交当前宿主进一步核验。 |
+| `changed` | 同编号正文或 source 已变，旧准备不能用于保存新文或旧文。 |
+| `removed` | 已移除且没有重新插入或消费，不交付。steer 的移除再插入按完整顺序处理。 |
+| `review` | 缺少接受、继承原件、日志不完整或互相矛盾，均不交付。 |
+
+只有宿主独立核验持久存储、当前来源和完整消费证据后，才能构建 `PreparedObservation(client, project, bank_id, admission, source_version, message_digest, state, text, durable)` 并调用 `prepared.confirm(turn_id, observation, recheck=...)`。严格 `durable=True`、`state='consumed'`、作用域、版本、准入身份、完整消息摘要和原全文摘要都必须匹配，才返回已保存的脱敏 `HostTurn`，其余返回 `None`。这个类型是可信宿主契约，不应作为模型或外部请求可直接调用的授权入口。
+
+宿主将确认后的轮次交给既有 `OriginalOutbox.enqueue` 和 `deliver`。准备记录在 confirm 后仍可发现，以便交接中断后重试，outbox 继续按同一轮次核对重复与未知提交。新增准备索引没有自动恢复授权、后台扫描、网络服务、保留期或清理调度。它与会话日志、隐私库和引擎不共享原子事务。隐私限制应独立保留，不能随旧索引回滚。
+
+`pg_dsh_prepared` 使用三次实际 SDK 进程与同一临时 JSONL 存储，前两次直接退出并跳过清理，再由新进程公共只读接口分别核对排队与消费状态。真实控制器处理编辑与移除，旧准备均不能放行。仅完全匹配的已消费输入在 fresh grant 下补入加密 outbox 并写入临时真实引擎，重复不再提取。正文编辑的新批准版本自动接线、生产加载、真实模型回答和 M099 擦除验收仍需分别完成。
 
 ## 在隔离宿主中回查原件
 
