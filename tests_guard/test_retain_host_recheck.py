@@ -1,5 +1,6 @@
 """Synthetic host revalidation at each GuardedRetain suspension boundary."""
 import asyncio
+from dataclasses import replace
 import gc
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -258,6 +259,69 @@ class RetainHostRecheckTests(unittest.IsolatedAsyncioTestCase):
                     await self.gate.retain(self.turn, recheck=self.recheck)
                 self.assertEqual(self.engine.retain_batch_async.await_count, int(stage != 'initial'))
                 self.assertEqual(bool(self.document), stage != 'initial')
+
+    async def test_reconcile_absent_never_submits_an_original(self):
+        self.install_document_store()
+        result = await self.gate.reconcile(self.turn, recheck=self.recheck)
+        self.assertEqual(result['status'], 'absent')
+        self.assertTrue(result['document_id'].startswith('turn-'))
+        self.engine.get_document.assert_awaited_once()
+        self.engine.retain_batch_async.assert_not_awaited()
+        self.assertEqual(self.document, {})
+
+    async def test_reconcile_matches_prior_commit_and_reports_conflict_without_writing(self):
+        self.install_document_store()
+        first = await self.gate.retain(self.turn, recheck=self.recheck)
+        self.engine.retain_batch_async.reset_mock()
+        duplicate = await self.gate.reconcile(self.turn, recheck=self.recheck)
+        conflict = await self.gate.reconcile(replace(self.turn, version='changed'), recheck=self.recheck)
+        self.assertEqual((duplicate['status'], conflict['status']), ('duplicate', 'conflict'))
+        self.assertEqual(duplicate['document_id'], first['document_id'])
+        self.engine.retain_batch_async.assert_not_awaited()
+        self.assertNotIn('PRIVATE_CONTENT', str((duplicate, conflict, self.document)))
+
+    async def test_reconcile_host_change_while_lookup_is_paused_rejects_readback(self):
+        lookup, _ = self.install_document_store()
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def paused(*args, **kwargs):
+            result = await lookup(*args, **kwargs)
+            entered.set()
+            await resume.wait()
+            return result
+
+        self.engine.get_document.side_effect = paused
+        task = asyncio.create_task(self.gate.reconcile(self.turn, recheck=self.recheck))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.current = False
+            resume.set()
+            result = await asyncio.wait_for(task, 2)
+        finally:
+            resume.set()
+            if not task.done():
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(result, dict(status='blocked', reason='host_changed'))
+        self.engine.retain_batch_async.assert_not_awaited()
+
+    async def test_reconcile_lookup_failure_and_cancellation_never_submit(self):
+        self.engine.get_document.side_effect = RuntimeError('PRIVATE_EXCEPTION')
+        result = await self.gate.reconcile(self.turn, recheck=self.recheck)
+        self.assertEqual(result, dict(status='blocked', reason='lookup_unavailable'))
+        self.engine.get_document.side_effect = asyncio.CancelledError('PRIVATE_EXCEPTION')
+        with self.assertRaises(asyncio.CancelledError):
+            await self.gate.reconcile(self.turn, recheck=self.recheck)
+        self.engine.retain_batch_async.assert_not_awaited()
+
+    async def test_reconcile_checks_host_and_privacy_before_lookup(self):
+        self.assertEqual(await self.gate.reconcile(self.turn, recheck=lambda: False),
+                         dict(status='blocked', reason='host_changed'))
+        excluded = await self.gate.reconcile(replace(self.turn, record=False), recheck=self.recheck)
+        self.assertEqual(excluded, dict(status='excluded'))
+        self.engine.get_document.assert_not_awaited()
+        self.engine.retain_batch_async.assert_not_awaited()
 
 
 if __name__ == '__main__':

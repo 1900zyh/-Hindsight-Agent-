@@ -117,6 +117,16 @@ class SuiteOutput(unittest.TestCase):
     prefix = 'test_read (__main__.Source.test_read) ... '
     warning = '[DB POOL] Slow acquire: 0.060s\n'
 
+    def test_original_outbox_real_engine_suite_runs_when_m099_is_skipped(self):
+        root = Path('.').resolve()
+        with (patch('tests_guard.report.suite', side_effect=lambda name, args, env, **kwargs: args),
+              redirect_stdout(StringIO())):
+            groups = run_suites(root, root, skip_m099=True)
+        self.assertEqual(groups['pg_original_outbox'], [
+            sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_original_outbox',
+            '--pg-bin', str(root)])
+        self.assertNotIn('pg_erasure', groups)
+
     def collect(self, body, *, code=0, total=1):
         result = subprocess.CompletedProcess([], code, body + f'\nRan {total} tests in 1.0s\nOK\n')
         with patch('tests_guard.report.subprocess.run', return_value=result), redirect_stderr(StringIO()), \

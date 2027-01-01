@@ -80,6 +80,18 @@ class GuardedRetain:
         A host change after a submission was attempted requires review because
         the engine may already have committed. This cannot roll back a write.
         """
+        return await self._run(turn, recheck=recheck, submit=True)
+
+    async def reconcile(self, turn: HostTurn, *, recheck=None):
+        """Read back a possible prior submission without submitting anything.
+
+        An absent document is only a current observation. It does not prove a
+        previous remote request has finished or cannot commit later. The host
+        must settle that request before explicitly permitting a retry.
+        """
+        return await self._run(turn, recheck=recheck, submit=False)
+
+    async def _run(self, turn: HostTurn, *, recheck, submit):
         if recheck is not None and not callable(recheck):
             raise TypeError('Expected a trusted synchronous host recheck')
         host_changed = False
@@ -158,6 +170,8 @@ class GuardedRetain:
                 return dict(status='blocked', reason='host_changed' if host_changed else 'policy_changed')
             if previous is not None:
                 return dict(status='duplicate' if matches(previous) else 'conflict', **receipt)
+            if not submit:
+                return dict(status='absent', **receipt)
             attempted = True
             doc = dict(content=clean, document_id=document_id, metadata=metadata)
             await self.engine.retain_batch_async(self.bank, [doc], **args)

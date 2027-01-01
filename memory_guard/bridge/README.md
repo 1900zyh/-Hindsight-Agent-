@@ -88,6 +88,37 @@ node tests_guard/dsh_owner_intake_sdk.mjs $repo $sdk $package $python $output
 
 该组合使用新建临时 PostgreSQL 集群和元数据级追踪，语言与向量响应固定为脚本。`GuardedRetain` 的 `retained` 或精确 `duplicate` 才能映射为登记器的保存成功回执，`conflict`、`review`、`blocked` 和 `excluded` 均不能伪报成功。完整生产队列、崩溃恢复、正式接线及真实模型能力仍需分别核验。
 
+### 用持久交接队列连接保存回调
+
+Python 宿主可显式使用 [`OriginalOutbox`](../original_outbox.py) 保存脱敏后的加密副本。以下函数可放入已有宿主，参数中的 `outbox`、`writer` 与 `recheck` 都由该宿主独立绑定。`recheck` 是同步无参函数，应持续查询本次 `admission` 对应的当前许可、项目身份、原件版本和取消状态。跨进程调用方式及取消状态传递仍由宿主提供，本模块没有生产写入 RPC。
+
+~~~python
+from memory_guard.turns import HostTurn
+
+
+async def store_original(payload, *, outbox, writer, recheck):
+    source = dict(payload["source"])
+    source["sources"] = tuple(source.get("sources", ()))
+    source["sensitive"] = tuple(source.get("sensitive", ()))
+    turn = HostTurn(**source)
+    queued = outbox.enqueue(turn, recheck=recheck)
+    if queued.get("status") not in {"pending", "duplicate"}:
+        raise RuntimeError("Original handoff rejected")
+    receipt = await outbox.deliver(turn.turn_id, writer, recheck=recheck)
+    if (receipt.get("status") not in {"retained", "duplicate"}
+            or receipt.get("turn_id") != turn.turn_id
+            or receipt.get("source_version") != turn.version):
+        raise RuntimeError("Original storage unconfirmed")
+    return {"stored": True, "turn_id": turn.turn_id,
+            "source_version": turn.version}
+~~~
+
+该函数只处理 `payload.source`。`candidate` 仍由既有偏好流程独立核验。JavaScript 宿主的 `storeOriginal(payload, { signal })` 应把本次信号持续传入其 Python 宿主维护的状态，不能仅在启动时复制一次许可。只有函数取得实际 `retained` 或精确 `duplicate` 时，才把回执映射为登记器接受的 `stored=true`。本地 `pending`、`busy`、`review`、冲突、取消和拒绝均不能伪报保存成功。
+
+保存过程中进程退出或丢失回执后，新宿主须重新核实当前授权，可用 `pending(recheck=...)` 发现按序排列的待交付或待核对轮次，再逐项重新授权并调用 `deliver`。清单只含序号、轮次、版本和状态，已保存及已排除项不列入。队列先做只读回查，缺失时仍保留 `review`。只有确认先前远端请求已结束的可信宿主才能显式选择 `retry_absent=True`。该选择保留原轮次及文档身份，不赋予新授权，也不能代替远端请求状态核查。
+
+上述只读回查仅指远端引擎查询，本地预检和队列状态仍可能写入隐私、来源关系与核对结果。副本使用 Windows DPAPI，无明文降级，独立隐私库应保留在队列备份与恢复之外。队列 API 和宿主调用示例不会自动接入正式安装，也没有提供全客户端单调变更流、长期完整原文存储或跨进程原子提交。M099、彻底擦除和新增副本的逐层清理验收不在本轮范围。
+
 ## 在隔离宿主中回查原件
 
 默认本地网关每次查询启动一个短时 Python 进程。`checked_context` 先读取上下文，再重新打开账本核对修订，任一步失败都不输出候选。网关接收两份回执后另核对修订和项目映射。一次调用共用 4 秒时限，不跨请求保留进程或缓存。绑定宿主的副本仍分两次请求，以便复查外部原件。
