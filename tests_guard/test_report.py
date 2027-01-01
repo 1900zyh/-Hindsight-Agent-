@@ -76,10 +76,12 @@ class DshSteps(unittest.TestCase):
             self.assertNotIn('dsh_steps', plain)
             self.assertNotIn('pg_dsh_owner_retain', plain)
             self.assertNotIn('pg_dsh_retain_control', plain)
+            self.assertNotIn('pg_dsh_controller', plain)
             intake.assert_not_called()
             self.assertIn('tests_guard/test_dsh_steps.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_intake.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_skip.mjs', plain['node'])
+            self.assertIn('tests_guard/test_dsh_controller.mjs', plain['node'])
             with_sdk = run_suites(root, root, skip_m099=True, dsh_sdk_root=root)
             intake.assert_called_once()
             self.assertEqual(intake.call_args.args[:2], (root, root))
@@ -88,6 +90,9 @@ class DshSteps(unittest.TestCase):
                 '--pg-bin', str(root), '--package', str(root), '--dsh-sdk-root', str(root)])
             self.assertEqual(with_sdk['pg_dsh_retain_control'], [
                 sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_dsh_retain_control',
+                '--pg-bin', str(root), '--package', str(root), '--dsh-sdk-root', str(root)])
+            self.assertEqual(with_sdk['pg_dsh_controller'], [
+                sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_dsh_controller',
                 '--pg-bin', str(root), '--package', str(root), '--dsh-sdk-root', str(root)])
         self.assertEqual(with_sdk['node'], plain['node'])
         run.assert_called_once()
