@@ -76,7 +76,20 @@ class CorrectionIntentReviewer:
                 'new value copied verbatim from the original. It must appear exactly once in the original. '
                 'Return only that value, without a field label, surrounding explanation, punctuation or whitespace. '
                 'Other intents require null value_quote. If the exact new value is ambiguous, use unknown and null. '
-                'Do not normalize, calculate or invent a value. The host will locate the unique exact quote itself.',
+                'Do not normalize, calculate or invent a value. The host will locate the unique exact quote itself. '
+                'Interpret intent independently from negation and old/new value contrasts. Use correction only '
+                'when the user explicitly identifies previously communicated or recorded information as mistaken. '
+                'A present-state statement rejecting an alternative value remains assertion unless it also '
+                'explicitly corrects that earlier information. Do not infer a prior error from a negative '
+                'comparison, a contrasting value or the host stored state. Use change for a completed '
+                'transition from a previously true value. '
+                'The quote contains only the complete value of the fixed claim attribute. Attribute labels, '
+                'relational words and explanations are outside that value. Preserve prefixes, suffixes, '
+                'punctuation and leading zeros that belong to the value identifier itself. '
+                'Copy the quote at the exact Unicode codepoint level. Combining mark sequences and '
+                'precomposed letters are different strings. Never apply NFC or NFD normalization, change '
+                'character width or case, or remove combining marks or variation selectors. Return only '
+                'a quote that is literally present in the original with that identical codepoint sequence.',
             response_schema=dict(intent='assertion | correction | change | question | quoted | plan | historical | unknown',
                 currentness='current | past | future | unknown',value_quote='exact original substring or null'))
         request = dict(body, input_binding=fingerprint(body))

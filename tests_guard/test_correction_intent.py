@@ -211,8 +211,66 @@ class IntentTests(DshStorageTests):
         with self.assertRaises(PermissionError):await self.adapter(self.turn,self.admission,recheck=lambda:True)
 
 
+class MeaningInstructionsTests(IntentTests):
+    async def test_complete_request_explains_value_labels_action_and_unicode_without_extra_authority(self):
+        result=await self.adapter(self.turn,self.admission,recheck=lambda:True)
+        self.assertEqual(result.value,'7')
+        request,=self.calls
+        self.assertEqual(set(request),{'format','scope','claim','original','reviewer_version','rules_version',
+            'instructions','response_schema','input_binding'})
+        self.assertEqual(request['format'],'user-correction-intent-v2')
+        self.assertEqual(request['claim'],asdict(self.claim))
+        self.assertEqual(request['scope'],asdict(self.ledger.scope))
+        for instruction in ('Interpret intent independently from negation and old/new value contrasts',
+            'previously communicated or recorded information as mistaken',
+            'present-state statement rejecting an alternative value remains assertion',
+            'Attribute labels, relational words and explanations are outside that value',
+            'prefixes, suffixes, punctuation and leading zeros',
+            'Never apply NFC or NFD normalization', 'identical codepoint sequence'):
+            self.assertIn(instruction,request['instructions'])
+        self.assertEqual(set(request['response_schema']),{'intent','currentness','value_quote'})
+        self.assertEqual(self.ledger.revision,0)
+
+    async def test_host_action_mapping_stays_fixed_for_scripted_semantic_categories(self):
+        scenarios=[
+            ('driver当前不为R3，当前确认为R8。','assertion','fact'),
+            ('我先前提供的driver为R3是误报，现在更正为R8。','correction','correct'),
+            ('driver先前实际运行R3，本次升级已经完成，现运行R8。','change','change')]
+        for text,intent,action in scenarios:
+            self.reply=dict(intent=intent,currentness='current',value_quote='R8')
+            result=await self.adapter(replace(self.turn,text=text),self.admission,recheck=lambda:True)
+            self.assertEqual((result.value,result.action,result.expected),('R8',action,0))
+        self.assertEqual(self.ledger.revision,0)
+
+    async def test_verbatim_identifier_preserves_value_punctuation_width_and_combining_marks(self):
+        value='v０８.０-e\u0301'
+        text='driver当前版本标识为'+value+'。'
+        self.reply=dict(intent='assertion',currentness='current',value_quote=value)
+        result=await self.adapter(replace(self.turn,text=text),self.admission,recheck=lambda:True)
+        self.assertEqual(result.value,value)
+        self.assertEqual(result.value.encode('utf8'),value.encode('utf8'))
+        self.reply['value_quote']='v０８.０-é'
+        with self.assertRaises(PermissionError):
+            await self.adapter(replace(self.turn,text=text),self.admission,recheck=lambda:True)
+
+    async def test_added_instructions_keep_unique_quote_schema_and_permission_checks(self):
+        for text,reply in [
+            ('driver运行R8，记录也写R8。',dict(intent='assertion',currentness='current',value_quote='R8')),
+            ('aaa',dict(intent='assertion',currentness='current',value_quote='aa')),
+            ('driver运行R8。',dict(intent='assertion',currentness='current',value_quote='R8',action='fact')),
+            ('driver运行R8。',dict(intent='assertion',currentness='current',value_quote=' R8'))]:
+            self.reply=reply
+            with self.assertRaises(PermissionError):
+                await self.adapter(replace(self.turn,text=text),self.admission,recheck=lambda:True)
+        self.authorized=False
+        with self.assertRaises(PermissionError):
+            await self.adapter(self.turn,self.admission,recheck=lambda:True)
+        self.assertEqual(self.ledger.revision,0)
+
+
 def load_tests(loader,tests,pattern):
-    return unittest.TestSuite(IntentTests(name)for name in vars(IntentTests)if name.startswith('test_'))
+    return unittest.TestSuite(cls(name)for cls in (IntentTests,MeaningInstructionsTests)
+        for name in vars(cls)if name.startswith('test_'))
 
 
 if __name__=='__main__':unittest.main(verbosity=2)
