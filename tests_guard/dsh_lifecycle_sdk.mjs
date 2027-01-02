@@ -1,6 +1,8 @@
 // A trusted synthetic bootstrap for the actual DSH host runtime.
 // SDK controllers, persistence, queue commands and event folding remain real.
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+const bootNonce = randomUUID()
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { Socket } from 'node:net'
@@ -12,8 +14,8 @@ export async function createHost(options) {
 }
 
 async function createFixtureHost(options) {
-  const { root, sdk, upstream, repo, project, phase, kind } = options
-  const receipt = { phase, kind: kind ?? null, nodePid: process.pid, networkAttempts: 0,
+  const { root, sdk, upstream, repo, project, phase, kind, launchNonce } = options
+  const receipt = { phase, kind: kind ?? null, nodePid: process.pid, execution: { launchNonce, bootNonce, pid: process.pid, parentPid: process.ppid }, networkAttempts: 0,
     scriptedCalls: 0, realModelCalls: 0, actualCommands: false, streamErrors: [],
     actualUserMessages: [], queueFlushes: 0, versions: {}, cleanupBypassed: false }
   const cwd = join(root, 'checkout'), home = join(root, 'home')

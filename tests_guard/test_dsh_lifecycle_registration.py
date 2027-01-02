@@ -71,6 +71,17 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertNotIn('pg_codex_simultaneous', results)
         self.assertNotIn('pg_codex_simultaneous', reports.ERASURE_SUITES)
 
+    def test_isolated_factory_is_optional_and_receives_fixed_pg_package_sdk(self):
+        calls, results, package, binaries, sdk = self.run_registered()
+        self.assertEqual(calls['pg_dsh_isolated_factory']['command'][5:], [
+            'tests_guard.pg_dsh_isolated_factory', '--pg-bin', str(binaries.resolve()),
+            '--package', str(package.resolve()), '--dsh-sdk-root', str(sdk.resolve())])
+        self.assertIn('pg_dsh_isolated_factory', results)
+        self.assertNotIn('pg_dsh_isolated_factory', reports.ERASURE_SUITES)
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_dsh_isolated_factory', calls)
+        self.assertNotIn('pg_dsh_isolated_factory', results)
+
     def test_subtask_scope_requires_explicit_reviewed_startup_inventory(self):
         from tests_guard.codex_wire import CLIIdentity
         home=Path(self.enterContext(TemporaryDirectory(prefix='subtask-registration-')))

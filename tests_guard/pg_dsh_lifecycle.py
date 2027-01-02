@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import sys
 import unittest
+from uuid import uuid4
+from .lifecycle_process import execution, executions
 
 from . import pg_reprocess
 
@@ -44,8 +46,9 @@ class HostLifecycle(pg_reprocess.Reprocess):
         try:
             self.assertEqual(await self.db.fetchval('SHOW transaction_read_only'), 'on')
             self.assertEqual(await self.db.fetchval('SELECT count(*) FROM documents WHERE bank_id=$1', self.bank), 0)
+            launch_nonce = str(uuid4())
             child = await asyncio.create_subprocess_exec(sys.executable, '-B', '-m',
-                'tests_guard.dsh_lifecycle_worker', str(config_path), 'live', cwd=repo, env=dict(os.environ),
+                'tests_guard.dsh_lifecycle_worker', str(config_path), 'live', launch_nonce, cwd=repo, env=dict(os.environ),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             try:
@@ -57,6 +60,11 @@ class HostLifecycle(pg_reprocess.Reprocess):
             self.assertEqual(child.returncode, 0, err.decode('utf8', errors='replace')[-12000:] +
                              out.decode('utf8', errors='replace')[-4000:])
             value = json.loads((root / 'worker-live.json').read_text(encoding='utf8'))
+            self.assertEqual(value['hostPid'], value['execution']['pid'])
+            host_execution = execution(value['execution'], launch_nonce=launch_nonce, launcher_pid=child.pid,
+                returncode=child.returncode, expected_exit=0, parent_pid=os.getpid(), allow_redirector=True)
+            executions([host_execution], 1)
+            executions([row['execution'] for row in value['results']], 1)
             self.assertEqual(value['phase'], 'live')
             self.assertEqual(value['extractionCalls'], ['retain_extract_facts'])
             self.assertEqual(value['ledgerRevision'], 0)
@@ -83,7 +91,7 @@ class HostLifecycle(pg_reprocess.Reprocess):
             self.assertEqual(self.script.calls, [])
             self.evidence.append(dict(scenario='M020', stage='dsh-live-host-real-pg', synthetic=True,
                 providers='scripted', realModelCalls=0, result=value, launcherPid=child.pid,
-                readonly_sql_documents=1, live_prompt_consumed=True, duplicate_request_extraction_calls=0,
+                readonly_sql_documents=1, hostExecution=host_execution, nodeExecutions=[row['execution'] for row in value['results']], live_prompt_consumed=True, duplicate_request_extraction_calls=0,
                 parent_manually_confirmed_or_enqueued_or_delivered=False, full_desktop_integration=False))
         finally:
             self.assertTrue(root.resolve().is_relative_to(self.database[0].parent.resolve()))
@@ -116,8 +124,9 @@ class HostLifecycle(pg_reprocess.Reprocess):
             return await self.db.fetch('SELECT id,original_text FROM documents WHERE bank_id=$1', self.bank)
 
         async def run_phase(phase):
+            launch_nonce = str(uuid4())
             child = await asyncio.create_subprocess_exec(sys.executable, '-B', '-m',
-                'tests_guard.dsh_lifecycle_worker', str(config_path), phase, cwd=repo, env=dict(os.environ),
+                'tests_guard.dsh_lifecycle_worker', str(config_path), phase, launch_nonce, cwd=repo, env=dict(os.environ),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             try:
@@ -134,6 +143,10 @@ class HostLifecycle(pg_reprocess.Reprocess):
             self.assertIs(type(value['hostPid']), int)
             self.assertNotEqual(value['hostPid'], os.getpid())
             value['launcherPid'] = child.pid
+            self.assertEqual(value['hostPid'], value['execution']['pid'])
+            value['hostExecution'] = execution(value['execution'], launch_nonce=launch_nonce, launcher_pid=child.pid,
+                returncode=child.returncode, expected_exit=0, parent_pid=os.getpid(), allow_redirector=True)
+            executions([row['execution'] for row in value['results']], 4 if phase == 'prepare' else 1)
             self.assertEqual(value['phase'], phase)
             self.assertEqual(value['ledgerRevision'], 0)
             self.assertEqual(value['realModelCalls'], 0)
@@ -189,12 +202,12 @@ class HostLifecycle(pg_reprocess.Reprocess):
             self.assertEqual(await documents(), rows)
             host_pids = [value['hostPid'] for value in results]
             node_pids = [row['receipt']['nodePid'] for value in results for row in value['results']]
-            self.assertEqual(len(set(host_pids)), 5)
-            self.assertEqual(len(set(node_pids)), 8)
+            host_executions = executions([value['hostExecution'] for value in results], 5)
+            node_executions = executions([row['execution'] for value in results for row in value['results']], 8)
             self.assertEqual(self.script.calls, [])
             self.evidence.append(dict(scenario='M020', stage='dsh-actual-host-startup-real-pg',
                 synthetic=True, providers='scripted', realModelCalls=0, hostPids=host_pids, nodePids=node_pids,
-                phases=results, prepared=4, retained=1, readonly_sql_documents=1,
+                hostExecutions=host_executions, nodeExecutions=node_executions, phases=results, prepared=4, retained=1, readonly_sql_documents=1,
                 host_and_sdk_restarted=True, startup_recovery_automatic=True,
                 parent_manually_confirmed_or_enqueued_or_delivered=False,
                 fresh_authorization_required=True, public_sdk_log_fold=True,

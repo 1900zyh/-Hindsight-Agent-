@@ -226,6 +226,7 @@ class DshSteps(unittest.TestCase):
             self.assertNotIn('pg_semantic_maintenance', plain)
             self.assertNotIn('pg_semantic_correction',plain)
             self.assertNotIn('pg_compact_reviewer', plain)
+            self.assertNotIn('pg_dsh_isolated_factory', plain)
             self.assertNotIn('pg_codex_subtask_scope',plain)
             self.assertEqual(plain['pg_lexical_candidates'],[sys.executable,'-B','-X','utf8','-m',
                 'tests_guard.pg_lexical_candidates','--pg-bin',str(root)])
@@ -263,6 +264,9 @@ class DshSteps(unittest.TestCase):
                 'tests_guard.pg_semantic_correction','--pg-bin',str(root),'--package',str(root),'--dsh-sdk-root',str(root)])
             self.assertEqual(with_sdk['pg_compact_reviewer'], [sys.executable, '-B', '-X', 'utf8', '-m',
                 'tests_guard.pg_compact_reviewer', '--pg-bin', str(root), '--package', str(root),
+                '--dsh-sdk-root', str(root)])
+            self.assertEqual(with_sdk['pg_dsh_isolated_factory'], [sys.executable, '-B', '-X', 'utf8', '-m',
+                'tests_guard.pg_dsh_isolated_factory', '--pg-bin', str(root), '--package', str(root),
                 '--dsh-sdk-root', str(root)])
             self.assertEqual(task_sdk.call_args.args[:2], (root, root))
             self.assertEqual(with_sdk['task_execution_sdk'], {'count': 2})
@@ -610,6 +614,23 @@ class ProductTaskWorkerWrapper(unittest.TestCase):
 class SuiteOutput(unittest.TestCase):
     prefix = 'test_read (__main__.Source.test_read) ... '
     warning = '[DB POOL] Slow acquire: 0.060s\n'
+
+    def test_source_review_pg_runs_once_with_explicit_binaries_without_sdk(self):
+        with tempfile.TemporaryDirectory(prefix='guard-source-review-registration-') as folder:
+            root = Path(folder)
+            binaries = root / 'postgres-binaries'
+            binaries.mkdir()
+            with (patch('tests_guard.report.suite', side_effect=lambda name, args, env, **kwargs: args) as run,
+                  redirect_stdout(StringIO())):
+                groups = run_suites(root, binaries, skip_m099=True)
+            calls = [call for call in run.call_args_list if call.args[0] == 'pg_source_review']
+            self.assertEqual(len(calls), 1)
+            command = [sys.executable, '-B', '-X', 'utf8', '-m',
+                       'tests_guard.pg_source_review', '--pg-bin', str(binaries.resolve())]
+            self.assertEqual(calls[0].args[1], command)
+            self.assertEqual(groups['pg_source_review'], command)
+            self.assertNotIn('--dsh-sdk-root', command)
+            self.assertNotIn('pg_dsh_isolated_factory', groups)
 
     def test_original_outbox_real_engine_suite_runs_when_m099_is_skipped(self):
         root = Path('.').resolve()

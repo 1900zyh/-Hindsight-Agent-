@@ -25,10 +25,10 @@ class DshHostReads:
     """
 
     def __init__(self, ledger, sources, *, reader_factory, home, branch='', zone='',
-                 is_authorized):
+                 is_authorized, prepare_context=None):
         if (not isinstance(ledger, Ledger) or ledger.scope.client != 'dsh' or
                 sources.scope != ledger.scope or not callable(reader_factory) or
-                not callable(is_authorized) or not isinstance(branch, str) or
+                not callable(is_authorized) or (prepare_context is not None and not callable(prepare_context)) or not isinstance(branch, str) or
                 not isinstance(zone, str)):
             raise ValueError('expected a trusted DSH reader binding')
         path = Path(home)
@@ -45,6 +45,7 @@ class DshHostReads:
         self._ledger_file_identity = self._ledger_path.stat()
         self.branch, self.zone = branch, zone
         self._factory, self._authorize = reader_factory, is_authorized
+        self._prepare_context = prepare_context
         self._reader = None
         self._last_result = None
         self._busy = self._closed = False
@@ -104,6 +105,16 @@ class DshHostReads:
             if operation == 'context':
                 if not isinstance(query, str) or len(query) > 4000:
                     raise ValueError('invalid DSH memory question')
+                if self._prepare_context is not None:
+                    def recheck_preparation():
+                        current()
+                        return True
+                    preparation = self._prepare_context(recheck=recheck_preparation)
+                    if not inspect.isawaitable(preparation):
+                        raise TypeError('expected an asynchronous context preparation')
+                    if await preparation is not None:
+                        raise ValueError('context preparation must complete without a result')
+                    current()
                 reader = self._factory()
                 if inspect.isawaitable(reader):
                     if inspect.iscoroutine(reader):

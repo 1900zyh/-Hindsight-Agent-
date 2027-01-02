@@ -657,7 +657,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         if skip_m099:
             unit.append('--skip-m099')
         results = {'python': suite('python', unit, env)}
-        modules = ('pg_refresh', 'pg_cost', 'pg_provider_cost', 'pg_sources', 'pg_reviewed_fact_text', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
+        modules = ('pg_refresh', 'pg_cost', 'pg_provider_cost', 'pg_sources', 'pg_source_review', 'pg_reviewed_fact_text', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
                    'pg_service_integration', 'pg_async_maintenance',
                    'pg_retain_host_recheck', 'pg_original_outbox', 'pg_lexical_candidates',
                    'pg_host_send', 'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
@@ -699,6 +699,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             results['pg_dsh_read'] = optional_pool.submit(suite, 'pg_dsh_read', args + ['tests_guard.pg_dsh_read', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_multi'] = optional_pool.submit(suite, 'pg_dsh_multi', args + ['tests_guard.pg_dsh_multi', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_loader'] = optional_pool.submit(suite, 'pg_dsh_loader', args + ['tests_guard.pg_dsh_loader', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_isolated_factory'] = optional_pool.submit(suite, 'pg_dsh_isolated_factory', args + ['tests_guard.pg_dsh_isolated_factory', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
         if codex_cli:
             results['codex_boundary'] = optional_pool.submit(codex_boundary, codex_cli, env.copy(), expected_cli=expected_cli)
             results['pg_codex_original'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli)

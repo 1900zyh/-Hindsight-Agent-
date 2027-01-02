@@ -11,6 +11,10 @@ from pathlib import Path
 import shutil
 import sys
 from types import SimpleNamespace
+from uuid import uuid4
+from .lifecycle_process import execution, executions
+
+BOOT_NONCE = str(uuid4())
 
 from memory_guard import Ledger, Scope
 from memory_guard.hindsight import HindsightSources
@@ -18,7 +22,7 @@ from .pg_fixture import restrict_network
 from .pg_reprocess import FixtureReplies, FixtureVectors
 
 
-async def run(config, phase):
+async def run(config, phase, launch_nonce):
     from hindsight_api.engine.cross_encoder import RRFPassthroughCrossEncoder
     from hindsight_api.engine.memory_engine import MemoryEngine
     from hindsight_api.engine.task_backend import SyncTaskBackend
@@ -48,7 +52,7 @@ async def run(config, phase):
     try:
         for kind in (['queued', 'consumed', 'changed', 'removed'] if phase == 'prepare' else [None]):
             options = dict(root=str(root), sdk=config['sdk'], upstream=config['package'],
-                repo=config['repo'], project=scope.project, phase=phase, kind=kind)
+                repo=config['repo'], project=scope.project, phase=phase, kind=kind, launchNonce=str(uuid4()))
             environment = {key: value for key, value in os.environ.items()
                            if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC'}}
             environment.update({key: str(root) for key in ('HOME', 'USERPROFILE', 'APPDATA',
@@ -97,14 +101,21 @@ async def run(config, phase):
                     await runtime.shutdown()
                     code = runtime.child.returncode
                     assert code == 0, code
-                results.append(dict(ready=ready, status=status, receipt=receipt,
+                assert receipt['nodePid'] == runtime.child.pid
+                process_receipt = execution(receipt['execution'], launch_nonce=options['launchNonce'],
+                    launcher_pid=runtime.child.pid, returncode=code, expected_exit=81 if phase == 'prepare' else 82 if phase == 'consume' else 0,
+                    parent_pid=os.getpid())
+                results.append(dict(ready=ready, status=status, receipt=receipt, execution=process_receipt,
                                     checkpoint=checkpoint, nodeExit=code))
             finally:
                 if runtime.child is not None and runtime.child.returncode is None:
                     runtime.child.kill()
                     await runtime.child.wait()
                 await runtime.shutdown()
-        output = dict(phase=phase, hostPid=os.getpid(), results=results, extractionCalls=script.calls,
+        executions([row['execution'] for row in results], 4 if phase == 'prepare' else 1)
+        output = dict(phase=phase, hostPid=os.getpid(),
+            execution=dict(launchNonce=launch_nonce, bootNonce=BOOT_NONCE, pid=os.getpid(), parentPid=os.getppid()),
+            results=results, extractionCalls=script.calls,
                       ledgerRevision=ledger.revision, providers='scripted', realModelCalls=0)
         target = root / ('worker-' + phase + '.json')
         with target.open('x', encoding='utf8') as stream:
@@ -117,5 +128,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', type=Path)
     parser.add_argument('phase', choices=('prepare', 'consume', 'noauth', 'recover', 'replay', 'live'))
+    parser.add_argument('launch_nonce')
     args = parser.parse_args()
-    asyncio.run(run(json.loads(args.config.read_text(encoding='utf8')), args.phase))
+    asyncio.run(run(json.loads(args.config.read_text(encoding='utf8')), args.phase, args.launch_nonce))
