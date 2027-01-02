@@ -239,4 +239,27 @@ class WorkerTaskDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.host.session='replaced';self.assertFalse(worker.task_current())
 
 
+    async def test_host_identity_replacement_cannot_reuse_old_task_binding(self):
+        original=self.host
+        other=TaskCardSelectionHost(self.store,session=original.session,is_current=original.is_current,
+            environment=original.environment,action_for=original.action_for,create_execution=original.create_execution,
+            execution_for=original.execution_for,probe=original.probe)
+        forged=[]
+        other.receive=lambda event:forged.append(event)or{'status':'forged'}
+        object.__setattr__(self.binding,'host',other)
+        self.assertFalse(self.binding.current())
+        with self.assertRaises(PermissionError):
+            await self.call('receive',dict(session='fixed-session',turn='turn',source='sdk',text='继续',reply_to=''))
+        self.assertEqual(forged,[])
+
+    async def test_bound_host_method_replacement_cannot_skip_live_checks(self):
+        for name in ('receive','propose_selected','request','approve_card','close'):
+            old=getattr(self.host,name);forged=[]
+            setattr(self.host,name,lambda *a,**k:forged.append(True)or{'status':'forged'})
+            self.assertFalse(self.binding.current())
+            with self.assertRaises(PermissionError):
+                await self.call('receive',dict(session='fixed-session',turn='turn',source='sdk',text='继续',reply_to=''))
+            self.assertEqual(forged,[]);setattr(self.host,name,old)
+        self.assertTrue(self.binding.current())
+
 if __name__=='__main__':unittest.main(verbosity=2)

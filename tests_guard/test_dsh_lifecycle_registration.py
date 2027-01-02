@@ -22,6 +22,19 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertNotIn('pg_dsh_latest_progress', calls)
         self.assertNotIn('pg_dsh_latest_progress', results)
 
+    def test_optional_task_factory_is_registered_once_with_fixed_dependencies_and_optional_sdk(self):
+        calls, results, package, binaries, sdk = self.run_registered()
+        self.assertEqual(calls['pg_dsh_task_factory']['command'], [
+            reports.sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_dsh_task_factory',
+            '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve()),
+            '--dsh-sdk-root', str(sdk.resolve())])
+        self.assertEqual(list(calls).count('pg_dsh_task_factory'), 1)
+        self.assertIn('pg_dsh_task_factory', results)
+        self.assertNotIn('pg_dsh_task_factory', reports.ERASURE_SUITES)
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_dsh_task_factory', calls)
+        self.assertNotIn('pg_dsh_task_factory', results)
+
     def test_async_correction_intent_is_optional_and_explicit_sdk_scope(self):
         calls, results, package, binaries, sdk = self.run_registered()
         self.assertEqual(calls['pg_dsh_correction_intent']['command'][5:], [

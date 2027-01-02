@@ -25,6 +25,8 @@ def task_request_current():
 class TaskWorkerBindings:
     """One startup-owned task host, never selected by a transport payload."""
     host: object
+    _host: object=field(init=False,repr=False)
+    _methods: tuple=field(init=False,repr=False)
     _store: object=field(init=False,repr=False)
     _path: object=field(init=False,repr=False)
     _scope: tuple=field(init=False,repr=False)
@@ -36,6 +38,9 @@ class TaskWorkerBindings:
         from .task_card_selection import TaskCardSelectionHost
         if type(self.host)not in(TaskSelectionHost,TaskCardSelectionHost):
             raise TypeError('expected a fixed actual task selection host')
+        object.__setattr__(self,'_host',self.host)
+        object.__setattr__(self,'_methods',tuple(getattr(self.host,name,None)for name in
+            ('receive','propose_selected','request','approve_card','close')))
         object.__setattr__(self,'_store',self.host.store)
         object.__setattr__(self,'_path',self.host.store.path)
         object.__setattr__(self,'_scope',(self.host.store.client,self.host.store.project))
@@ -45,7 +50,9 @@ class TaskWorkerBindings:
 
     def current(self):
         host=self.host
-        return (not host.closed and host.store is self._store and host.store.path==self._path and
+        return (host is self._host and
+                tuple(getattr(host,name,None)for name in ('receive','propose_selected','request','approve_card','close'))==self._methods and
+                not host.closed and host.store is self._store and host.store.path==self._path and
                 (host.store.client,host.store.project)==self._scope and host.session==self._session and
                 all(getattr(host,name)is callback for name,callback in zip(
                     ('is_current','environment','action_for','create_execution','execution_for','probe'),self._callbacks)))
