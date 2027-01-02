@@ -12,6 +12,8 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from uuid import uuid4
+from .structured_results import ENVIRONMENT_KEY, completed_tests
 
 from .chains import run_drills, validate_drills
 from memory_guard.cycle_evidence import validate_client_cycles, validate_host_dispatch
@@ -31,9 +33,18 @@ ROOT = Path(__file__).resolve().parent.parent
 # must run together for the same M020 scorer in either mode.
 ERASURE_SUITES = M099_SUITES
 
+# Parent-owned registration of suites whose runner emits completion records.
+# Missing records cannot downgrade these suites to legacy text parsing.
+STRUCTURED_PG_SUITES = frozenset(('pg_codex_app_abrupt', 'pg_codex_app_restart', 'pg_codex_fork', 'pg_codex_interrupted', 'pg_codex_original', 'pg_codex_restart', 'pg_codex_server_restart', 'pg_codex_simultaneous', 'pg_dsh_controller', 'pg_dsh_correction_intent', 'pg_dsh_intent_factory', 'pg_dsh_isolated_factory', 'pg_dsh_latest_progress', 'pg_dsh_lifecycle', 'pg_dsh_loader', 'pg_dsh_multi', 'pg_dsh_owner_retain', 'pg_dsh_prepared', 'pg_dsh_progress_entry', 'pg_dsh_read', 'pg_dsh_retain_control', 'pg_missing', 'pg_original_outbox', 'pg_provider_cost', 'pg_retain_host_recheck', 'pg_session_erasure'))
+
 
 def suite(name, args, env, *, node=False):
-    run = subprocess.run(args, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    child_env = env
+    receipt_nonce = None
+    if name.startswith('pg_') and not node:
+        receipt_nonce = uuid4().hex
+        child_env = dict(env, **{ENVIRONMENT_KEY: receipt_nonce})
+    run = subprocess.run(args, cwd=ROOT, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          timeout=240, encoding='utf-8', errors='replace')
     tests, diagnostics = [], []
     output = run.stdout
@@ -66,6 +77,18 @@ def suite(name, args, env, *, node=False):
         if match:
             tests.append(match[1] if node else match[2].replace('__main__', name))
     total = re.search(r'^# tests (\d+)' if node else r'^Ran (\d+) tests? in ', run.stdout, re.M)
+    if receipt_nonce is not None:
+        try:
+            completions = completed_tests(run.stdout, receipt_nonce, None)
+        except (ValueError, TypeError, KeyError):
+            completions = []
+        if completions is None and name in STRUCTURED_PG_SUITES:
+            tests = []
+        elif completions is not None:
+            if any(not uid.startswith(('__main__.', 'tests_guard.' + name + '.', name + '.')) for uid in completions):
+                completions = []
+            tests = [uid.replace('__main__', name) for uid in completions]
+            total = ('structured-final-total', str(len(completions)))
     if (run.returncode or not total or not tests or int(total[1]) != len(tests) or len(set(tests)) != len(tests)
             or node and ('# skipped 0' not in run.stdout or '# todo 0' not in run.stdout)):
         lines = [line for line in run.stdout.splitlines() if not line.startswith(('# guard-receipt ', '# guard-evidence '))]
@@ -702,6 +725,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             results['pg_dsh_isolated_factory'] = optional_pool.submit(suite, 'pg_dsh_isolated_factory', args + ['tests_guard.pg_dsh_isolated_factory', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_progress_entry'] = optional_pool.submit(suite, 'pg_dsh_progress_entry', args + ['tests_guard.pg_dsh_progress_entry', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_correction_intent'] = optional_pool.submit(suite, 'pg_dsh_correction_intent', args + ['tests_guard.pg_dsh_correction_intent', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_intent_factory'] = optional_pool.submit(suite, 'pg_dsh_intent_factory', args + ['tests_guard.pg_dsh_intent_factory', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_latest_progress'] = optional_pool.submit(suite, 'pg_dsh_latest_progress', args + ['tests_guard.pg_dsh_latest_progress', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
         if codex_cli:
             results['codex_boundary'] = optional_pool.submit(codex_boundary, codex_cli, env.copy(), expected_cli=expected_cli)
             results['pg_codex_original'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli)

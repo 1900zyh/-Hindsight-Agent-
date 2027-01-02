@@ -264,6 +264,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pg-bin',type=Path,required=True)
     options=parser.parse_args();ProviderCostIntegration.pg_bin=options.pg_bin.resolve(strict=True)
-    result=unittest.main(argv=[sys.argv[0]],verbosity=2,exit=False).result
+    from .structured_results import CompletionRunner
+    result=unittest.main(argv=[sys.argv[0]],verbosity=2,exit=False,testRunner=CompletionRunner).result
     if not result.wasSuccessful()or result.skipped:raise SystemExit(1)
     for row in ProviderCostIntegration.evidence:print('# guard-evidence '+json.dumps(row,ensure_ascii=False))

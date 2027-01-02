@@ -45,6 +45,9 @@ def run_isolated(case, description, *, metadata=False):
                        PYTHON_DOTENV_DISABLED='1', HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     if metadata:
         environment['HINDSIGHT_API_LLM_TRACE_DETAIL'] = 'metadata'
+        from .structured_results import ENVIRONMENT_KEY
+        if ENVIRONMENT_KEY in os.environ:
+            environment[ENVIRONMENT_KEY] = os.environ[ENVIRONMENT_KEY]
     with patch.dict(os.environ, environment, clear=True), _cluster(options.pg_bin.resolve()) as database:
         case.database = database
         case.pg_bin = options.pg_bin.resolve()
@@ -52,7 +55,11 @@ def run_isolated(case, description, *, metadata=False):
 
         restrict_network(database[1]['port'])
         logging.basicConfig(level=logging.ERROR)
-        program = unittest.main(argv=[sys.argv[0]], verbosity=2, exit=False)
+        runner_options = {}
+        if metadata:
+            from .structured_results import CompletionRunner
+            runner_options['testRunner'] = CompletionRunner
+        program = unittest.main(argv=[sys.argv[0]], verbosity=2, exit=False, **runner_options)
         if not program.result.wasSuccessful() or program.result.skipped:
             sys.exit(1)
     for record in case.evidence:

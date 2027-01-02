@@ -9,6 +9,19 @@ from tests_guard.unit_receipts import scoped_tests
 
 
 class DshLifecycleRegistrationTests(unittest.TestCase):
+    def test_latest_progress_is_registered_once_with_fixed_dependencies_and_optional_sdk(self):
+        calls, results, package, binaries, sdk = self.run_registered()
+        self.assertEqual(calls['pg_dsh_latest_progress']['command'], [
+            reports.sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_dsh_latest_progress',
+            '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve()),
+            '--dsh-sdk-root', str(sdk.resolve())])
+        self.assertEqual(list(calls).count('pg_dsh_latest_progress'), 1)
+        self.assertIn('pg_dsh_latest_progress', results)
+        self.assertNotIn('pg_dsh_latest_progress', reports.ERASURE_SUITES)
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_dsh_latest_progress', calls)
+        self.assertNotIn('pg_dsh_latest_progress', results)
+
     def test_async_correction_intent_is_optional_and_explicit_sdk_scope(self):
         calls, results, package, binaries, sdk = self.run_registered()
         self.assertEqual(calls['pg_dsh_correction_intent']['command'][5:], [
@@ -19,6 +32,17 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         calls, results, *_ = self.run_registered(sdk=False)
         self.assertNotIn('pg_dsh_correction_intent', calls)
         self.assertNotIn('pg_dsh_correction_intent', results)
+
+    def test_isolated_intent_factory_is_optional_and_explicit_sdk_scope(self):
+        calls, results, package, binaries, sdk = self.run_registered()
+        self.assertEqual(calls['pg_dsh_intent_factory']['command'][5:], [
+            'tests_guard.pg_dsh_intent_factory', '--pg-bin', str(binaries.resolve()),
+            '--package', str(package.resolve()), '--dsh-sdk-root', str(sdk.resolve())])
+        self.assertIn('pg_dsh_intent_factory', results)
+        self.assertNotIn('pg_dsh_intent_factory', reports.ERASURE_SUITES)
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_dsh_intent_factory', calls)
+        self.assertNotIn('pg_dsh_intent_factory', results)
 
     def test_new_semantic_and_lexical_groups_receive_explicit_dependencies(self):
         calls,results,package,binaries,sdk=self.run_registered()
