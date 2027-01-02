@@ -20,7 +20,7 @@ _NEXT_STEPS = (
 )
 
 
-def correction_progress(ledger, event_id, branch=''):
+def _correction_snapshot(ledger, event_id, branch=''):
     """Return a redacted local receipt for a trusted host, or None if ineligible.
 
     The host must authorize the scope and select the event. It must re-query
@@ -36,22 +36,22 @@ def correction_progress(ledger, event_id, branch=''):
             FROM events WHERE id=? AND action IN ('correct','withdraw') AND recorded<=?
               AND NOT blocked(json_extract(payload,'$.turn_ref'))''', (event_id, now)).fetchone()
         if event is None:
-            return None
+            return None, None
         claim = Claim(**json.loads(event['claim']))
         if claim.branch and claim.branch != branch:
-            return None
+            return None, None
         # An excluded source, including a shared source with a private turn,
         # must not be exposed through the existence of a correction receipt.
         source = event['source']
         if db.execute('''SELECT 1 FROM events WHERE json_extract(payload,'$.source')=?
             AND (blocked(json_extract(payload,'$.turn_ref')) OR action='remove_source')
             UNION SELECT 1 FROM source_holds WHERE source=? LIMIT 1''', (source, source)).fetchone():
-            return None
+            return None, None
         # Revocation barriers apply even if the replacement later becomes
         # unavailable. Never show the superseded event in that case.
         if db.execute('''SELECT 1 FROM events WHERE claim=? AND rev>? AND recorded<=? AND effective<=?
             AND action IN ('correct','withdraw') LIMIT 1''', (claim.key, event['rev'], now, now)).fetchone():
-            return None
+            return None, None
 
         affected = db.execute('''SELECT b.page, j.rev AS job_revision, j.state, j.reason,
                 p.rev AS page_revision, p.evidence, p.status, p.stamp, p.digest
@@ -77,9 +77,12 @@ def correction_progress(ledger, event_id, branch=''):
             reasons.add('live_readback_required')
         if not affected:
             reasons.add('no_bound_pages')
+        root_reasons=set(reasons)
+        inventory=[]
         verified = 0
         for page in affected:
             if not disabled:
+                inventory.append(dict(page=dict(page),canonical_verified=False,reasons=['not_effective'],external=False,projection=None))
                 continue
             # Match Pages' evidence fingerprint at the time of this *read*,
             # without calling reconcile or rewriting an out-of-date job.
@@ -87,24 +90,34 @@ def correction_progress(ledger, event_id, branch=''):
                 'SELECT claim FROM bindings WHERE page=? ORDER BY claim', (page['page'],))]
             external = any(ref.startswith('hs-') for item in projection for ref in item['evidence'])
             missing = any(item['status'] != 'verified' for item in projection)
+            page_reasons=set();canonical_verified=False
             if external:
-                reasons.add('live_readback_required')
+                page_reasons.add('live_readback_required')
             if missing:
-                reasons.add('missing_evidence')
+                page_reasons.add('missing_evidence')
             if page['state'] != 'verified' or page['status'] != 'verified':
                 reason = page['reason']
-                reasons.add(reason if reason in _KNOWN_FAILURES else 'readback_pending')
+                page_reasons.add(reason if reason in _KNOWN_FAILURES else 'readback_pending')
             elif (not page['evidence'] or not page['stamp'] or not page['digest']
                     or page['job_revision'] < event['rev']
                     or page['page_revision'] is None or page['page_revision'] < page['job_revision']
                     or page['page_revision'] > head or page['evidence'] != fingerprint(projection)):
-                reasons.add('evidence_changed')
+                page_reasons.add('evidence_changed')
             elif not (external or missing):
                 verified += 1
+                canonical_verified=True
+            reasons.update(page_reasons)
+            inventory.append(dict(page=dict(page),canonical_verified=canonical_verified,reasons=sorted(page_reasons),external=external,projection=fingerprint(projection)))
 
         next_step = next((text for flag, text in _NEXT_STEPS if flag in reasons), None)
         if next_step is None:
             next_step = ('请核对其他读取入口是否仍会采用旧结论。' if verified == len(affected)
                          else '请核对受影响页面的失败原因，定向刷新后独立回读。')
-        return dict(saved=True, old_disabled=disabled, affected_pages=len(affected),
-                    verified_pages=verified, reasons=sorted(reasons), next_step=next_step)
+        return (dict(saved=True, old_disabled=disabled, affected_pages=len(affected),
+                    verified_pages=verified, reasons=sorted(reasons), next_step=next_step),
+                dict(claim=claim.key,event_revision=event['rev'],head=head,root_reasons=sorted(root_reasons),pages=inventory))
+
+
+def correction_progress(ledger, event_id, branch=''):
+    """Return the unchanged redacted local/canonical receipt without writes."""
+    return _correction_snapshot(ledger,event_id,branch)[0]

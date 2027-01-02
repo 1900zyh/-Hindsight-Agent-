@@ -9,6 +9,31 @@ from tests_guard.unit_receipts import scoped_tests
 
 
 class DshLifecycleRegistrationTests(unittest.TestCase):
+    def test_new_semantic_and_lexical_groups_receive_explicit_dependencies(self):
+        calls,results,package,binaries,sdk=self.run_registered()
+        self.assertEqual(calls['pg_semantic_correction']['command'][5:],[
+            'tests_guard.pg_semantic_correction','--pg-bin',str(binaries.resolve()),
+            '--package',str(package.resolve()),'--dsh-sdk-root',str(sdk.resolve())])
+        self.assertEqual(calls['pg_lexical_candidates']['command'][5:],[
+            'tests_guard.pg_lexical_candidates','--pg-bin',str(binaries.resolve())])
+        plain,results,*_=self.run_registered(sdk=False)
+        self.assertNotIn('pg_semantic_correction',results)
+        self.assertIn('pg_lexical_candidates',results)
+
+    def test_subtask_scope_requires_explicit_reviewed_startup_inventory(self):
+        from tests_guard.codex_wire import CLIIdentity
+        home=Path(self.enterContext(TemporaryDirectory(prefix='subtask-registration-')))
+        package=home/'package';package.mkdir();manifest=home/'startup.json';manifest.write_text('{}')
+        expected=CLIIdentity('0.180.0','a'*64)
+        with patch.object(reports,'suite',return_value={'count':3})as run:
+            result=reports.codex_subtask_scope('explicit-cli',package,{},expected,manifest)
+        name,command,env=run.call_args.args
+        self.assertEqual(name,'pg_codex_subtask_scope');self.assertEqual(result,{'count':3})
+        self.assertEqual(command[:6],[reports.sys.executable,'-B','-X','utf8','-m','tests_guard.pg_codex_subtask_scope'])
+        self.assertEqual(command[command.index('--startup-manifest')+1],str(manifest.resolve()))
+        self.assertEqual(command[command.index('--expected-cli-sha256')+1],expected.sha256)
+        self.assertFalse(Path(command[command.index('--output-root')+1]).exists())
+        with self.assertRaises(ValueError):reports.run_suites(package,package,codex_startup_manifest=manifest)
     def run_registered(self, *, sdk=True, skip_m099=True):
         home = Path(self.enterContext(TemporaryDirectory(prefix='dsh-registration-')))
         package, binaries, sdk_root = (home / name for name in ('package', 'pg', 'sdk'))

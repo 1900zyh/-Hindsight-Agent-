@@ -62,6 +62,7 @@ _PROGRESS_REASONS = {
     'expired': '依据已过期', 'contradiction': '页面结论与依据冲突', 'invalid_reference': '页面引用无效',
     'readback_mismatch': '回读结果与提交版本不符', 'unverified_text': '正文待核验',
     'missing_document': '缺少原始文档', 'missing_fact': '缺少原始事实', 'missing_page': '页面未查到',
+    'semantic_readback_pending':'语义页面实时回读待核验',
     'stale_page': '页面已过时', 'source_changed': '原件已变更', 'excluded_source': '来源不可使用',
     'timeout': '回读超时', 'superseded': '刷新任务已被替换', 'wrong_scope': '回读范围不符',
 }
@@ -70,7 +71,7 @@ _PROGRESS_REASONS = {
 class VerifiedHostReader:
     def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None,
                  experience_lookup=None, reviewed_diagnostics=None, task_lookup=None, allow_decision_recall=None,
-                 correction_lookup=None, branch_labels=(), branch_label_lookup=None,semantic_lookup=None):
+                 correction_lookup=None, branch_labels=(), branch_label_lookup=None,semantic_lookup=None,correction_semantic_hosts=(),lexical_index=None):
         """Optionally rank reviewed sources for queries the host clears for search.
 
         The predicate runs before sending any query to the engine, which may
@@ -96,6 +97,14 @@ class VerifiedHostReader:
         self._task_lookup = task_lookup
         self._correction_lookup = correction_lookup
         self._semantic_lookup = semantic_lookup
+        if lexical_index is not None and allow_mixed_recall is None:
+            raise ValueError('local lexical ranking requires explicit mixed recall policy')
+        if type(correction_semantic_hosts) is not tuple:raise ValueError('expected fixed correction host tuple')
+        self._correction_reader=None
+        if correction_semantic_hosts:
+            from .semantic_correction import SemanticCorrectionReader
+            self._correction_reader=SemanticCorrectionReader(ledger,sources,correction_semantic_hosts,branch=branch)
+        self._fixed_correction_reader=self._correction_reader
         self._busy = False
         self._pending = None
         if (not isinstance(branch, str) or sources.scope != self._scope or
@@ -112,7 +121,7 @@ class VerifiedHostReader:
         self._decisions = decisions if allow_decision_recall is not None else ()
         self._pinned = decisions if allow_decision_recall is None else ()
         self._recall = (RecallGate(ledger, sources, self._specs, branch=branch,
-                                   reviewed_diagnostics=reviewed_diagnostics, include_tasks=task_lookup is None)
+                                   reviewed_diagnostics=reviewed_diagnostics, include_tasks=task_lookup is None,lexical_index=lexical_index)
                         if allow_mixed_recall is not None or reviewed_diagnostics is not None else None)
 
     def _live_labels(self):
@@ -152,6 +161,37 @@ class VerifiedHostReader:
                 (request.scope, request.branch) != (self._scope, self._branch)):
             raise PermissionError('wrong correction scope')
         progress = correction_progress(self._ledger, request.event_id, self._branch)
+        return self._render_correction(request,progress,revision)
+
+    async def _live_correction(self,query):
+        if self._correction_reader is not self._fixed_correction_reader:
+            raise PermissionError('correction semantic reader replaced')
+        if self._correction_reader is None:return self._correction(query)
+        if not query.strip() or self._correction_lookup is None:return None
+        revision=_state(self._ledger)
+        selected=self._correction_lookup(query)
+        channel=self._fixed_correction_reader
+        if self._correction_reader is not channel:
+            raise PermissionError('correction semantic reader replaced by selection')
+        if selected is None:return None
+        if (type(selected) is not CorrectionProgressRequest or
+                (selected.scope,selected.branch)!=(self._scope,self._branch)):
+            raise PermissionError('wrong correction scope')
+        result=await channel.read(selected.event_id)
+        self._check(self._scope.client,self._scope.project,self._branch)
+        if (self._correction_lookup(query)!=selected or self._correction_reader is not channel or
+                _state(self._ledger)!=revision):
+            raise RuntimeError('correction selection changed during live read')
+        self._check(self._scope.client,self._scope.project,self._branch)
+        progress=None if result is None else result['progress']
+        snapshot=self._render_correction(selected,progress,revision,semantic=True)
+        channel.confirm(result)
+        snapshot.pop('correction_binding')
+        snapshot['live_correction_binding']=fingerprint([selected.event_id,result])
+        snapshot['live_correction_confirmation']=(channel,result)
+        return snapshot
+
+    def _render_correction(self,request,progress,revision,*,semantic=False):
         if progress is None:
             answer = '此次更正进度待核验。'
             row = {'更正进度': '待核验', '允许执行': False}
@@ -161,10 +201,17 @@ class VerifiedHostReader:
             pages = ('关联页面本地回读通过 '
                      + str(progress['verified_pages']) + '/' + str(progress['affected_pages'])
                      if progress['affected_pages'] else '当前范围内未查到关联页面')
+            if semantic:
+                pages=('关联页面当前核验通过 '+str(progress['current_verified_pages'])+'/'+str(progress['affected_pages'])
+                    +'，其中规范页面本地 '+str(progress['canonical_verified_pages'])
+                    +'，语义页面实时 '+str(progress['semantic_verified_pages'])) if progress['affected_pages'] else pages
             reasons = [_PROGRESS_REASONS[reason] for reason in progress['reasons']]
             row = {'更正已保存': progress['saved'], '旧结论已停用': progress['old_disabled'],
                    '关联页面': progress['affected_pages'], '本地回读通过': progress['verified_pages'],
                    '原因': reasons, '下一步': progress['next_step'], '允许执行': False}
+            if semantic:
+                row.update({'规范页面本地通过':progress['canonical_verified_pages'],
+                    '语义页面实时通过':progress['semantic_verified_pages'],'当前核验通过':progress['current_verified_pages']})
             answer = '。'.join([saved, disabled, pages] + (['、'.join(reasons)] if reasons else []))
             answer += '。' + progress['next_step']
         if revision != _state(self._ledger):
@@ -332,6 +379,13 @@ class VerifiedHostReader:
         return dict(context=context,answer='',method='context',revision=state,semantic=stamp)
 
     async def _confirm(self, pending):
+        if 'live_correction' in pending:
+            query,binding=pending['live_correction']
+            current=await self._live_correction(query)
+            if (current is None or current['live_correction_binding']!=binding or
+                    current['revision']!=pending['revision']):
+                raise RuntimeError('live correction progress changed before delivery')
+            return
         if 'semantic' in pending:
             query,selection,binding,digest=pending['semantic']
             current=await self._semantic(query)
@@ -428,7 +482,7 @@ class VerifiedHostReader:
             # Semantic pages are full contextual evidence. This short-answer
             # path has no independent natural-language answer verification.
             # Consume the provisional pair without emitting a derived answer.
-            if 'semantic' in pending:
+            if 'semantic' in pending or 'live_correction' in pending:
                 return False
             def recheck():
                 self._check_pending(pending)
@@ -465,7 +519,7 @@ class VerifiedHostReader:
             if pending is not None or operation != 'context' or not isinstance(query, str) or len(query) > 4000:
                 raise ValueError('invalid host read')
             # Never use current source data to fill a historical gap.
-            snapshot = self._correction(query)
+            snapshot = await self._live_correction(query)
             if snapshot is None:
                 snapshot = self._calendar_or_task(query)
             if isinstance(snapshot, DecisionPlan):
@@ -493,6 +547,9 @@ class VerifiedHostReader:
             self._check(client, project, branch)
             if _state(self._ledger) != snapshot['revision']:
                 raise RuntimeError('stale host read')
+            if 'live_correction_confirmation' in snapshot:
+                channel,proof=snapshot['live_correction_confirmation']
+                channel.confirm(proof)
             self._pending = dict(revision=snapshot['revision'], injected=tuple(snapshot.get('injected', ())),
                                  live_sources=tuple(snapshot.get('live_sources', ())))
             if 'semantic' in snapshot:
@@ -503,6 +560,8 @@ class VerifiedHostReader:
                 self._pending['diagnosis'] = query, snapshot['binding']
             if 'task_binding' in snapshot:
                 self._pending['task'] = query, snapshot['task_binding']
+            if 'live_correction_binding' in snapshot:
+                self._pending['live_correction']=query,snapshot['live_correction_binding']
             if 'correction_binding' in snapshot:
                 self._pending['correction'] = query, snapshot['correction_binding']
             return response

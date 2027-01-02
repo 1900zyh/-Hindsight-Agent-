@@ -75,7 +75,7 @@ class RecallGate:
     """One authorized bank. No write, automatic retry or fallback to another client."""
 
     def __init__(self, ledger: Ledger, sources: HindsightSources, manifest, *, branch='', reviewed_diagnostics=None,
-                 include_tasks=True):
+                 include_tasks=True,lexical_index=None):
         """Bind optional host-reviewed observational excerpts to immutable source IDs.
 
         These must come from the trusted host's independent review, never a
@@ -83,6 +83,13 @@ class RecallGate:
         """
         if ledger.scope != sources.scope:
             raise ValueError('resolver scope mismatch')
+        if lexical_index is not None:
+            from .lexical_candidates import LocalLexicalIndex
+            if type(lexical_index)is not LocalLexicalIndex or not lexical_index.bound_to(ledger.scope,sources.bank):
+                raise ValueError('lexical index scope mismatch')
+        self._lexical_index=self._registered_lexical_index=lexical_index
+        self._lexical_binding=((ledger,sources,sources.engine,sources.request,ledger.scope,sources.bank,branch)
+                               if lexical_index is not None else None)
         self.ledger, self.sources, self.branch = ledger, sources, branch
         self._include_tasks = include_tasks
         self.specs = {}
@@ -210,6 +217,17 @@ class RecallGate:
         output['rejected'] = rejected
         return output
 
+    def _check_lexical_binding(self):
+        if self._registered_lexical_index is None:
+            if self._lexical_index is not None:raise ValueError('lexical index was not registered')
+            return
+        ledger,sources,engine,request,scope,bank,branch=self._lexical_binding
+        if (self.ledger is not ledger or self.sources is not sources or sources.engine is not engine or
+            sources.request is not request or self.ledger.scope!=scope or sources.scope!=scope or sources.bank!=bank or
+            self.branch!=branch or self._lexical_index is not self._registered_lexical_index or
+            not self._lexical_index.bound_to(scope,bank)):
+            raise ValueError('lexical startup binding changed')
+
     async def recall(self, query, *, mixed=False, timeout=10, budget=1800, overlay=True):
         """One explicitly requested search. The caller filters the turn before use.
 
@@ -222,13 +240,34 @@ class RecallGate:
         started = perf_counter()
         try:
             async with asyncio.timeout(timeout):
+                self._check_lexical_binding()
                 result = await self.sources.engine.recall_async(
                     self.sources.bank, query, fact_type=kinds, max_tokens=MAX_TOKENS,
                     request_context=self.sources.request)
+                self._check_lexical_binding()
                 hits = [Hit(hit.id, hit.fact_type) for hit in result.results[:MAX_TOKENS]]
                 if any(hit.fact_type not in kinds for hit in hits):
                     raise ValueError('invalid recall type')
+                raw_top5=[hit.id for hit in hits[:5]];lexical_ids=[];fused_ids=[]
+                index=self._lexical_index
+                if index is not self._registered_lexical_index:raise ValueError('lexical index replaced')
+                if index is not None:
+                    from .lexical_candidates import reciprocal_rank_fusion
+                    initial=_state(self.ledger)
+                    if not index.bound_to(self.ledger.scope,self.sources.bank):raise ValueError('lexical scope changed')
+                    local=await asyncio.to_thread(index.rank,query,kinds=tuple(kinds),limit=5)
+                    self._check_lexical_binding()
+                    merged=reciprocal_rank_fusion(tuple((hit.id,hit.fact_type)for hit in hits),local)
+                    if initial!=_state(self.ledger)or self._lexical_index is not index:
+                        raise RuntimeError('source changed during lexical ranking')
+                    lexical_ids=[uid for uid,kind in local];fused_ids=[uid for uid,kind in merged[:5]]
+                    hits=[Hit(uid,kind)for uid,kind in merged]
                 output = await self.project(hits, query, budget=budget, overlay=overlay)
+                self._check_lexical_binding()
+                output['raw_top5_ids']=raw_top5
+                output['lexical_candidate_ids']=lexical_ids
+                output['fused_top5_ids']=fused_ids
+                output['ranking_mode']='rrf60-local-lexical'if index is not None else 'engine'
                 status = 'ok' if hits else 'empty'
                 if output['source_failures']:
                     status = 'timeout' if 'timeout' in output['source_failures'].values() else 'partial'
@@ -236,10 +275,12 @@ class RecallGate:
             status = 'timeout' if isinstance(exc, TimeoutError) else 'unavailable'
             warning = '检索超时，当前状态待核验。' if status == 'timeout' else '检索未完成，当前状态待核验。'
             remaining = budget - len(warning.encode()) - 1
-            output = read(self.ledger, query, branch=self.branch, budget=max(0, remaining),
+            fallback_ledger=self._lexical_binding[0] if self._registered_lexical_index is not None else self.ledger
+            fallback_branch=self._lexical_binding[6] if self._registered_lexical_index is not None else self.branch
+            output = read(fallback_ledger, query, branch=fallback_branch, budget=max(0, remaining),
                           _include_tasks=self._include_tasks)
             output['context'] = (warning + '\n' + output['context']).strip() if remaining >= 0 else ''
             output.update(lineage={}, rejected=[], source_failures={}, amendments=[], raw_top5_ids=[],
-                          dedup_source_ids=[], source_lineage={})
+                          dedup_source_ids=[], source_lineage={},lexical_candidate_ids=[],fused_top5_ids=[],ranking_mode='unavailable')
         output.update(status=status, elapsed_ms=round((perf_counter() - started) * 1000, 3))
         return output

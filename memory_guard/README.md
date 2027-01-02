@@ -66,6 +66,28 @@ python -B -X utf8 -m tests_guard.pg_semantic_maintenance --package $pkg --dsh-sd
 
 `pg_semantic_maintenance` 使用真实临时引擎及数据库，审核、生成、向量和用量仍为合成依赖。它验证共享维护与交付检查，未验证真实审核准确率、服务商账单、长期公平性或正式服务安装。
 
+### 显式全新技术子任务范围
+
+可信完整 Responses 宿主可用 `TechnicalSubtask` 登记精确技术提示词与有限 JSON 结果，用 `TechnicalStartup` 提供构造前独立批准的启动消息 type、role、content 摘要及固定模型。`CodexSubtaskScope` 在 provider 的完整 spawn 输出进入原生 CLI 前校验，当前通道只允许登记提示词与 fork_context=false。继承父历史、额外字段或未批准任务整体拒绝，不改写原始历史或自动替换 spawn 参数。
+
+实际 child hook 与 HTTP session、thread、turn、root、parent 必须一致且 history_initialization=new。请求只允许完整已批准启动消息及唯一技术用户提示词。未知顶层 instructions 与额外消息拒绝。转发由宿主重建消息编号及固定无工具请求，源 tools 描述、client metadata、cache key 和其他未转发字段不进入下游。
+
+返回前先缓冲完整响应，限制完整 JSON 为8192字节、结果文本为4096字节，只接受封闭字段和预登记的精确有限 JSON 数据，再生成宿主编号及规范 JSON。源响应和消息编号不会转发。多余个人字段、未批准结果及工具调用在发送任何 SSE 字节前拒绝，原生 wait 只得到固定的宿主错误。wait 的真实 child ID 与完成内容继续复核，许可异常、异步策略或非 True 会锁定该对象拒绝。
+
+pg_codex_subtask_scope 的三个实际 CLI 场景使用显式 --startup-manifest，分别验证允许的 fresh 技术任务、执行前拒绝继承 fork、返回前拒绝个人字段。测试启动清单由隔离宿主预先批准并保存在运行目录之外，含真实平台启动正文，仅作为外部冻结依赖，不进源码。测试生成及准入策略均为合成，不能证明真实模型准确率或通用自然语言隐私分类。该有限结果模式要求可信宿主核实启动清单、任务及技术结果的真实性，不证明所有平台、第三方启动内容和其他数据通道都只包含必要信息。未显式安装此完整传输边界的客户端保持原行为。
+## 可选的本地词法候选
+
+可信启动方可创建固定的 `LocalLexicalIndex(scope, bank, entries)`，并通过 `lexical_index` 传给 `RecallGate` 或 `VerifiedHostReader`。每项 `LexicalEntry` 包含原始事实编号、类型和用于本地排名的文本。索引固定于单一作用域和库，最多 10,000 项，每项 65,536 字符，总计 16,777,216 字符。宿主读取入口还须显式提供原有 `allow_mixed_recall` 策略，默认配置保持原样。
+
+本地 BM25 采用 Unicode 单词切分，未提供中文分词或词干处理。每次已有引擎检索成功后，本地最多补充五个候选，以固定等权 RRF60 合并，平分时依次按词法排名和引擎排名排序。合并保留原引擎候选至既有总量上限。索引文本仅参与排名，返回的编号仍须通过原有来源解析、更正覆盖、隐私和文档数量检查。原件删除或变更后，旧索引不能作为可交付证据。
+
+回执分别记录 `raw_top5_ids`、`lexical_candidate_ids`、`fused_top5_ids` 和 `ranking_mode`。检索失败时沿用受限本地读取和待核验提示，不能单凭词法候选报告检索成功。本地排名在线程中等待，原有超时覆盖等待过程，超时不会强行终止已经运行的线程。公开历史数据上的离线对照只供诊断，实际候选准确率、中文检索效果及 PDF 的准确率目标仍需单独验收。
+
+~~~powershell
+python -B -X utf8 -m unittest tests_guard.test_lexical_candidates
+python -B -X utf8 -m tests_guard.pg_lexical_candidates --pg-bin $pg
+~~~
+
 ## 先验证更正和恢复
 
 外部题源的本地准备与检索对照见[外部评测数据说明](BENCHMARKS.md)。该入口不安装插件、不调用模型，也不把公开数据自动记为独立盲测。
@@ -185,6 +207,23 @@ DSH 的真实用户事件可通过[显式原件登记示例](bridge/README.md#�
 历史问题只在对象和范围唯一时判断时段。比如“4 月 4 日清洗时长定了多久？只给时长。”要求登记对象为“清洗时长”，并核对该时段原件中的单个正整数时长及单位。所问时段早于本地全部正常记录时，提示缺少生效记录。若查询超时、当时尚未获知、一天内发生变化或范围缺少绑定，按各自原因处理。
 
 可信宿主可在 [VerifiedHostReader](host_reader.py) 上设置 `correction_lookup`。只对本轮已授权且已明确选择的事件返回 `CorrectionProgressRequest(scope, branch, event_id)`，其他问题返回 `None`。核对入库、停用旧结论和关联页面本地回读三种状态。二次读取重新核对授权与进度，任一步变化都暂停交付。回执不包含原件或事件标识，不触发写入或刷新。外部原件以及未登记的读取入口均需另行验证。
+
+
+可信宿主已接入语义页面时，可额外设置 correction_semantic_hosts=(host, ...)。程序用固定账本、同一 Sources 对象、库及分支匹配这些 host，并拒绝重复页面。更正进度读取会逐页调用 current(reaudit=False)，独立核对当前原件、页面、审核凭据和维护结算状态，再次读取后才返回进度。它不会生成新稿、触发审核或恢复旧授权，受保护 current 会更新自己的读取摘要回执。
+
+新增模式保留原“本地回读通过”与 verified_pages 的 canonical 本地含义，另列“规范页面本地通过”“语义页面实时通过”和去重后的“当前核验通过”。只覆盖已登记且属于本次更正的页面，缺少登记或核验失败的页面继续保留其待办原因。单独直接刷新后通过 current 的语义页也可计数，无须伪造 canonical verified 状态。这里的语义通过只表示可信审核协议和当前原件检查通过，真实审核准确率需要另测。
+
+全部异步读取和宿主授权回调完成后，程序在返回前同步重查更正所影响的完整页面集合、规范页面与任务状态，并在同一账本读取事务中核对每个已计数语义页的原对象、关闭状态、隔离标记、规则版本、proof、当前读取摘要、维护票据及同日结算。后续页面或最后一次选择回调使先前页面失效时，旧聚合结果会被拒绝。远端内容仍可能在最后实际读取后变化，这些同步检查未提供跨服务原子快照。
+
+上下文与 revision 成对读取均重新实时复核，并比较私有审核绑定、候选全文和快照摘要。正文、来源、proof、pending gate、settled 状态、许可或选择发生变化时，旧 pair 会被拒绝，即使计数与账本快照号仍相同。实时进度仅通过 context/revision 交付，send_answer 消耗这一 pair 后返回 False 且不调用发送函数。原有同步更正进度及其短答流程保持不变。
+
+独立测试可运行下列命令。
+
+~~~powershell
+python -B -X utf8 -m tests_guard.pg_semantic_correction --package $pkg --dsh-sdk-root $sdk --pg-bin $pg
+~~~
+
+测试使用临时真实引擎和数据库，审核、生成、向量及用量为合成依赖，没有正式安装或真实模型效果证明。
 
 [HostTimingCapture](host_timing.py) 可采集从提交问题到确认注入的时间。调用方先冻结候选源码清单、本轮标识和有序尝试清单，每项包含唯一编号、客户端、匿名项目代号及阶段。提交时调用 `start`，确认实际注入或遇到终止错误时调用 `finish`，最后用 `export` 导出完整回执。程序默认标记为合成计时。隔离的 `pg_prompt` 同时保留插件内部耗时及采集器耗时，后者含测试进程通信和回执核验。两者均用于诊断。
 

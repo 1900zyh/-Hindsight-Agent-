@@ -602,8 +602,22 @@ def _codex_boundary(executable, env, identity, expected_cli):
                                                                 stage='synthetic-codex-model-input')])
 
 
+def codex_subtask_scope(codex,package,env,expected_cli,startup_manifest):
+    """Actual CLI scope test under an explicitly reviewed runtime startup inventory."""
+    from .codex_wire import CLIIdentity,executable_sha256
+    expected=expected_cli or CLIIdentity()
+    manifest=Path(startup_manifest).resolve(strict=True)
+    with TemporaryDirectory(prefix='gscope-') as output:
+        return suite('pg_codex_subtask_scope',[sys.executable,'-B','-X','utf8','-m',
+            'tests_guard.pg_codex_subtask_scope','--cli',str(codex),'--package',str(package.resolve(strict=True)),
+            '--output-root',output,'--startup-manifest',str(manifest),'--expected-cli-version',expected.version,
+            '--expected-cli-sha256',expected.sha256 or executable_sha256(codex)],env)
+
+
 def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=False, dsh_sdk_root=None, codex_cli=None,
-               expected_cli=None):
+               expected_cli=None,codex_startup_manifest=None):
+    if codex_startup_manifest is not None and codex_cli is None:
+        raise ValueError('explicit CLI required with startup inventory')
     if expected_cli is not None:
         from .codex_wire import CLIIdentity, identity_from_options, require
         require(isinstance(expected_cli, CLIIdentity), 'expected CLI identity')
@@ -632,7 +646,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results = {'python': suite('python', unit, env)}
         modules = ('pg_refresh', 'pg_cost', 'pg_sources', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
                    'pg_service_integration', 'pg_async_maintenance',
-                   'pg_retain_host_recheck', 'pg_original_outbox',
+                   'pg_retain_host_recheck', 'pg_original_outbox', 'pg_lexical_candidates',
                    'pg_host_send', 'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
                    'pg_delete', 'pg_pair', 'pg_linked_cleanup', 'pg_trace_first', 'pg_trace_policy',
                    'pg_trace_policy_catalog', 'pg_session_erasure', 'pg_prompt')
@@ -665,6 +679,9 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['pg_semantic_maintenance'] = suite('pg_semantic_maintenance', args +
             ['tests_guard.pg_semantic_maintenance', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
+        results['pg_semantic_correction'] = suite('pg_semantic_correction',args +
+            ['tests_guard.pg_semantic_correction','--pg-bin',str(binaries.resolve()),
+             '--package',str(package.resolve(strict=True)),'--dsh-sdk-root',str(dsh_sdk_root.resolve(strict=True))],env)
         results['pg_dsh_owner_retain'] = suite('pg_dsh_owner_retain', args +
             ['tests_guard.pg_dsh_owner_retain', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
@@ -700,6 +717,8 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['pg_codex_fork'] = codex_original(codex_cli, package, binaries, env, expected_cli, fork=True)
         results['codex_native_child'] = codex_native_child(codex_cli, package, env, expected_cli)
         results['codex_native_cancel'] = codex_native_cancel(codex_cli, package, env, expected_cli)
+        if codex_startup_manifest is not None:
+            results['pg_codex_subtask_scope']=codex_subtask_scope(codex_cli,package,env,expected_cli,codex_startup_manifest)
     if ui_root is not None:
         env['HS_WEB_ROOT'] = str(ui_root.resolve(strict=True))
         for module in ('recent_ui', 'privacy_ui'):
@@ -801,6 +820,7 @@ if __name__ == '__main__':
     parser.add_argument('--ui-python', type=Path)
     parser.add_argument('--dsh-sdk-root', type=Path, help='reviewed local @deepseek-ai SDK directory (offline tests)')
     parser.add_argument('--codex-cli', type=Path, help='reviewed native CLI executable for loopback resume tests')
+    parser.add_argument('--codex-startup-manifest',type=Path,help='explicit owner-reviewed isolated startup inventory for technical subtask scope tests')
     parser.add_argument('--expected-cli-version', help='reviewed version, paired with --expected-cli-sha256')
     parser.add_argument('--expected-cli-sha256', help='reviewed executable SHA256, paired with --expected-cli-version')
     parser.add_argument('--answer-receipt', type=Path, help='unchanged source suite used to freeze diagnostic inputs')
@@ -823,7 +843,7 @@ if __name__ == '__main__':
     reviews = json.loads(args.reviews.read_bytes()) if args.reviews else None
     data = report(run_suites(args.package, args.pg_bin, ui_root=args.ui_root, ui_python=args.ui_python,
                              skip_m099=args.skip_m099, dsh_sdk_root=args.dsh_sdk_root, codex_cli=args.codex_cli,
-                             expected_cli=expected_cli),
+                             expected_cli=expected_cli,codex_startup_manifest=args.codex_startup_manifest),
                   answers, reviews, initial=initial, drills=run_drills(),
                   skip_m099=args.skip_m099)
     args.output.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')

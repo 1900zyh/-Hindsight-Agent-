@@ -221,6 +221,10 @@ class DshSteps(unittest.TestCase):
             self.assertNotIn('task_selection_sdk', plain)
             self.assertNotIn('pg_semantic_pages', plain)
             self.assertNotIn('pg_semantic_maintenance', plain)
+            self.assertNotIn('pg_semantic_correction',plain)
+            self.assertNotIn('pg_codex_subtask_scope',plain)
+            self.assertEqual(plain['pg_lexical_candidates'],[sys.executable,'-B','-X','utf8','-m',
+                'tests_guard.pg_lexical_candidates','--pg-bin',str(root)])
             self.assertNotIn('codex_native_cancel', plain)
             self.assertIn('tests_guard/test_dsh_steps.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_intake.mjs', plain['node'])
@@ -248,6 +252,8 @@ class DshSteps(unittest.TestCase):
             self.assertEqual(with_sdk['pg_semantic_maintenance'], [sys.executable, '-B', '-X', 'utf8', '-m',
                 'tests_guard.pg_semantic_maintenance', '--pg-bin', str(root), '--package', str(root),
                 '--dsh-sdk-root', str(root)])
+            self.assertEqual(with_sdk['pg_semantic_correction'],[sys.executable,'-B','-X','utf8','-m',
+                'tests_guard.pg_semantic_correction','--pg-bin',str(root),'--package',str(root),'--dsh-sdk-root',str(root)])
             self.assertEqual(task_sdk.call_args.args[:2], (root, root))
             self.assertEqual(with_sdk['task_execution_sdk'], {'count': 2})
             self.assertEqual(intake.call_args.args[:2], (root, root))
