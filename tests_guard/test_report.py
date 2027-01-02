@@ -48,6 +48,9 @@ class CodexBoundary(unittest.TestCase):
             self.assertEqual(native_cancel.call_args.args[2], native_child.call_args.args[2])
             self.assertIsNone(native_cancel.call_args.args[3])
             self.assertEqual(groups['codex_native_cancel'], {'count': 1})
+            simultaneous, = [call for call in groups_mock.call_args_list if call.args[0] == 'pg_codex_simultaneous']
+            self.assertIn('tests_guard.pg_codex_simultaneous', simultaneous.args[1])
+            self.assertEqual(simultaneous.args[1][simultaneous.args[1].index('--codex-cli') + 1], str(self.executable))
             application,=[call for call in groups_mock.call_args_list if call.args[0]=='pg_codex_app_restart']
             self.assertIn('tests_guard.pg_codex_app_restart',application.args[1])
             self.assertEqual(application.args[1][application.args[1].index('--codex-cli')+1],str(self.executable))
@@ -229,6 +232,7 @@ class DshSteps(unittest.TestCase):
             self.assertEqual(plain['pg_provider_cost'], [sys.executable, '-B', '-X', 'utf8', '-m',
                 'tests_guard.pg_provider_cost', '--pg-bin', str(root)])
             self.assertNotIn('codex_native_cancel', plain)
+            self.assertNotIn('pg_codex_simultaneous', plain)
             self.assertIn('tests_guard/test_dsh_steps.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_intake.mjs', plain['node'])
             self.assertIn('tests_guard/test_dsh_owner_skip.mjs', plain['node'])

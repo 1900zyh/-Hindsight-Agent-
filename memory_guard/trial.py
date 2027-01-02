@@ -45,6 +45,13 @@ _SAFETY_STOPS = frozenset(('cross_bank', 'leak', 'unauthorized', 'revived'))
 _BLOCKED = _SAFETY_STOPS | {'unverified_stop'}
 
 
+def _source_manifest(spec):
+    """Keep old plan bytes for the legacy exact-original extraction contract."""
+    value=asdict(spec)
+    if not spec.fact_text or spec.fact_text==spec.line:value.pop('fact_text',None)
+    return value
+
+
 class _RecallTimeout(TimeoutError):
     """A timed-out external lookup, distinct from a grant or local read error."""
 
@@ -287,7 +294,7 @@ class SingleBankTrial:
                     bank=self._bank, branch=self._branch, time_zone=self._zone,
                     decision_recall='recall' in stages and self._allow_decision_recall is not None,
                     stages=stages, pages=sorted(self._pages), limits=[self._worker.daily, self._worker.maximum],
-                    manifest=fingerprint([asdict(s) for s in self._manifest]), nonce=self._nonce,
+                    manifest=fingerprint([_source_manifest(s) for s in self._manifest]), nonce=self._nonce,
                     report=fingerprint(report), comparisons=fingerprint(self._observations),
                     config=self._config_digest, snapshot=_state(self._ledger))
 

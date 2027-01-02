@@ -1,7 +1,9 @@
 """Read-only source checks for an already-authorized Hindsight 1.4.1 MemoryEngine.
 
 The host supplies a reviewed SourceSpec for each originally retained fragment.
-Never construct one from a reflect answer, extraction, or observation. A source
+Never infer its claim, value or permissions from a reflect answer, extraction,
+or observation. Optional fact_text is a trusted host's explicit reviewed
+mapping and never an automatic semantic match. A source
 is eligible only when the matching original document, live unit, scope and
 revision agree. Models supply references, not evidence text or new values.
 
@@ -47,6 +49,9 @@ class SourceSpec:
     fragment defaults to an exact canonical line. An explicitly reviewed raw
     line can be supplied instead. It must include the precise object and value.
     fact_id is a lookup hint, excluded from the durable source identifier.
+    fact_text optionally pins a separately host-reviewed extraction verbatim.
+    The host owns its mapping to the original claim and value. An empty field
+    preserves the original exact-line rule and durable source identifier.
     """
     scope: Scope
     bank_id: str
@@ -59,6 +64,7 @@ class SourceSpec:
     kind: str = 'world'
     fact_type: str = 'world'
     fragment: str = ''
+    fact_text: str = ''
 
     def __post_init__(self):
         for key in (self.bank_id, self.document_id, self.revision):
@@ -71,6 +77,11 @@ class SourceSpec:
         if (self.claim.subject not in self.line or self.value not in self.line
                 or self.line.splitlines() != [self.line]):
             raise ValueError('expected a single reviewed source line')
+        if (type(self.fact_text) is not str or self.fact_text and
+                (not self.fact_text.strip() or len(self.fact_text)>65536 or
+                 self.fact_text.splitlines()!=[self.fact_text] or
+                 self.claim.subject not in self.fact_text or self.value not in self.fact_text)):
+            raise ValueError('expected bounded explicit reviewed fact text')
         if str(UUID(self.fact_id)) != self.fact_id:
             raise ValueError('expected a canonical UUID')
 
@@ -80,9 +91,12 @@ class SourceSpec:
 
     @property
     def source(self):
-        return 'hs-' + fingerprint([self.scope.client, self.scope.project, self.bank_id,
+        parts = [self.scope.client, self.scope.project, self.bank_id,
                                     self.document_id, self.revision, self.claim.key,
-                                    self.kind, self.fact_type, self.line, self.value])
+                                    self.kind, self.fact_type, self.line, self.value]
+        if self.fact_text and self.fact_text!=self.line:
+            parts.append(['reviewed-fact-text-v1',self.fact_text])
+        return 'hs-' + fingerprint(parts)
 
 
 class HindsightSources:
@@ -125,7 +139,7 @@ class HindsightSources:
     def _matches(self, row, spec):
         return (row.get('document_id') == spec.document_id
                 and row.get('type', row.get('fact_type')) == spec.fact_type
-                and row.get('text') == spec.line)
+                and row.get('text') == (spec.fact_text or spec.line))
 
     async def _original(self, spec):
         _require((spec.scope, spec.bank_id) == (self.scope, self.bank), 'scope_mismatch')

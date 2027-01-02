@@ -2,7 +2,7 @@
 import argparse
 import base64
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -493,6 +493,19 @@ def codex_original(codex, package, binaries, env, expected_cli=None, *, restart=
             (['--abrupt-prepare'] if abrupt else []), env)
 
 
+def codex_simultaneous(codex, package, binaries, env, expected_cli=None):
+    """Two owned CLI sessions overlap against one temporary shared engine."""
+    from .codex_wire import CLIIdentity, executable_sha256
+    expected = expected_cli or CLIIdentity()
+    with TemporaryDirectory(prefix='gsim-') as output:
+        return suite('pg_codex_simultaneous', [sys.executable, '-B', '-X', 'utf8', '-m',
+            'tests_guard.pg_codex_simultaneous', '--pg-bin', str(binaries.resolve(strict=True)),
+            '--package', str(package.resolve(strict=True)), '--codex-cli', str(codex),
+            '--expected-cli-version', expected.version, '--expected-cli-sha256',
+            expected.sha256 or executable_sha256(codex), '--output-root', output,
+            '--repository', str(ROOT)], env)
+
+
 def codex_native_child(codex, package, env, expected_cli=None):
     """Actual child creation, fixed historical negative control and current adapter."""
     from .codex_native_child import run_native_child_ab
@@ -644,7 +657,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         if skip_m099:
             unit.append('--skip-m099')
         results = {'python': suite('python', unit, env)}
-        modules = ('pg_refresh', 'pg_cost', 'pg_provider_cost', 'pg_sources', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
+        modules = ('pg_refresh', 'pg_cost', 'pg_provider_cost', 'pg_sources', 'pg_reviewed_fact_text', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
                    'pg_service_integration', 'pg_async_maintenance',
                    'pg_retain_host_recheck', 'pg_original_outbox', 'pg_lexical_candidates',
                    'pg_host_send', 'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
@@ -656,7 +669,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             cmd = args + ['tests_guard.' + module, '--pg-bin', str(binaries.resolve())]
             if dsh_sdk_root and module in ('pg_cycle', 'pg_prompt', 'pg_host_send'):
                 cmd += ['--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))]
-            return suite(module, cmd, env)
+            return suite(module, cmd, env.copy())
         # Each module owns a different ephemeral cluster. Avoid overlapping the
         # timed semantic comparison with migrations on the other clusters.
         timed = ('pg_recall', 'pg_pair', 'pg_prompt')
@@ -666,62 +679,50 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             trials[module] = exercise(module)
         results.update((module, trials[module]) for module in modules)
         results['node'] = client.result()
-    if dsh_sdk_root:
-        results['dsh_steps'] = dsh_steps(dsh_sdk_root, env)
-        results['dsh_owner_intake'] = dsh_owner_intake(dsh_sdk_root, package, env)
-        results['task_execution_sdk'] = task_execution_sdk(dsh_sdk_root, package, env)
-        results['task_selection_sdk'] = task_selection_sdk(dsh_sdk_root, env)
-        results['owner_task_card_sdk'] = owner_task_card_sdk(dsh_sdk_root, env)
-        results['task_worker_sdk'] = task_worker_sdk(dsh_sdk_root, env)
-        results['pg_semantic_pages'] = suite('pg_semantic_pages', args +
-            ['tests_guard.pg_semantic_pages', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_semantic_maintenance'] = suite('pg_semantic_maintenance', args +
-            ['tests_guard.pg_semantic_maintenance', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_semantic_correction'] = suite('pg_semantic_correction',args +
-            ['tests_guard.pg_semantic_correction','--pg-bin',str(binaries.resolve()),
-             '--package',str(package.resolve(strict=True)),'--dsh-sdk-root',str(dsh_sdk_root.resolve(strict=True))],env)
-        results['pg_compact_reviewer'] = suite('pg_compact_reviewer', args +
-            ['tests_guard.pg_compact_reviewer', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_dsh_owner_retain'] = suite('pg_dsh_owner_retain', args +
-            ['tests_guard.pg_dsh_owner_retain', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_dsh_retain_control'] = suite('pg_dsh_retain_control', args +
-            ['tests_guard.pg_dsh_retain_control', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_dsh_controller'] = suite('pg_dsh_controller', args +
-            ['tests_guard.pg_dsh_controller', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_dsh_prepared'] = suite('pg_dsh_prepared', args +
-            ['tests_guard.pg_dsh_prepared', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_dsh_lifecycle'] = suite('pg_dsh_lifecycle', args +
-            ['tests_guard.pg_dsh_lifecycle', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_dsh_read'] = suite('pg_dsh_read', args +
-            ['tests_guard.pg_dsh_read', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_dsh_multi'] = suite('pg_dsh_multi', args +
-            ['tests_guard.pg_dsh_multi', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-        results['pg_dsh_loader'] = suite('pg_dsh_loader', args +
-            ['tests_guard.pg_dsh_loader', '--pg-bin', str(binaries.resolve()),
-             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
-    if codex_cli:
-        results['codex_boundary'] = codex_boundary(codex_cli, env, expected_cli=expected_cli)
-        results['pg_codex_original'] = codex_original(codex_cli, package, binaries, env, expected_cli)
-        results['pg_codex_restart'] = codex_original(codex_cli, package, binaries, env, expected_cli, restart=True)
-        results['pg_codex_app_restart'] = codex_original(codex_cli, package, binaries, env, expected_cli, application=True)
-        results['pg_codex_app_abrupt'] = codex_original(codex_cli, package, binaries, env, expected_cli, abrupt=True)
-        results['pg_codex_interrupted'] = codex_original(codex_cli, package, binaries, env, expected_cli, interrupted=True)
-        results['pg_codex_server_restart'] = codex_original(codex_cli, package, binaries, env, expected_cli, server=True)
-        results['pg_codex_fork'] = codex_original(codex_cli, package, binaries, env, expected_cli, fork=True)
-        results['codex_native_child'] = codex_native_child(codex_cli, package, env, expected_cli)
-        results['codex_native_cancel'] = codex_native_cancel(codex_cli, package, env, expected_cli)
-        if codex_startup_manifest is not None:
-            results['pg_codex_subtask_scope']=codex_subtask_scope(codex_cli,package,env,expected_cli,codex_startup_manifest)
+    with ThreadPoolExecutor(max_workers=3) as optional_pool:
+        if dsh_sdk_root:
+            results['dsh_steps'] = optional_pool.submit(dsh_steps, dsh_sdk_root, env.copy())
+            results['dsh_owner_intake'] = optional_pool.submit(dsh_owner_intake, dsh_sdk_root, package, env.copy())
+            results['task_execution_sdk'] = optional_pool.submit(task_execution_sdk, dsh_sdk_root, package, env.copy())
+            results['task_selection_sdk'] = optional_pool.submit(task_selection_sdk, dsh_sdk_root, env.copy())
+            results['owner_task_card_sdk'] = optional_pool.submit(owner_task_card_sdk, dsh_sdk_root, env.copy())
+            results['task_worker_sdk'] = optional_pool.submit(task_worker_sdk, dsh_sdk_root, env.copy())
+            results['pg_semantic_pages'] = optional_pool.submit(suite, 'pg_semantic_pages', args + ['tests_guard.pg_semantic_pages', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_semantic_maintenance'] = optional_pool.submit(suite, 'pg_semantic_maintenance', args + ['tests_guard.pg_semantic_maintenance', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_semantic_correction'] = optional_pool.submit(suite, 'pg_semantic_correction', args + ['tests_guard.pg_semantic_correction', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_compact_reviewer'] = optional_pool.submit(suite, 'pg_compact_reviewer', args + ['tests_guard.pg_compact_reviewer', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_owner_retain'] = optional_pool.submit(suite, 'pg_dsh_owner_retain', args + ['tests_guard.pg_dsh_owner_retain', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_retain_control'] = optional_pool.submit(suite, 'pg_dsh_retain_control', args + ['tests_guard.pg_dsh_retain_control', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_controller'] = optional_pool.submit(suite, 'pg_dsh_controller', args + ['tests_guard.pg_dsh_controller', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_prepared'] = optional_pool.submit(suite, 'pg_dsh_prepared', args + ['tests_guard.pg_dsh_prepared', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_lifecycle'] = optional_pool.submit(suite, 'pg_dsh_lifecycle', args + ['tests_guard.pg_dsh_lifecycle', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_read'] = optional_pool.submit(suite, 'pg_dsh_read', args + ['tests_guard.pg_dsh_read', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_multi'] = optional_pool.submit(suite, 'pg_dsh_multi', args + ['tests_guard.pg_dsh_multi', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_loader'] = optional_pool.submit(suite, 'pg_dsh_loader', args + ['tests_guard.pg_dsh_loader', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+        if codex_cli:
+            results['codex_boundary'] = optional_pool.submit(codex_boundary, codex_cli, env.copy(), expected_cli=expected_cli)
+            results['pg_codex_original'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli)
+            results['pg_codex_restart'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli, restart=True)
+            results['pg_codex_app_restart'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli, application=True)
+            results['pg_codex_app_abrupt'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli, abrupt=True)
+            results['pg_codex_interrupted'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli, interrupted=True)
+            results['pg_codex_server_restart'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli, server=True)
+            results['pg_codex_fork'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli, fork=True)
+            results['pg_codex_simultaneous'] = optional_pool.submit(codex_simultaneous, codex_cli, package, binaries, env.copy(), expected_cli)
+            results['codex_native_child'] = optional_pool.submit(codex_native_child, codex_cli, package, env.copy(), expected_cli)
+            results['codex_native_cancel'] = optional_pool.submit(codex_native_cancel, codex_cli, package, env.copy(), expected_cli)
+            if codex_startup_manifest is not None:
+                results['pg_codex_subtask_scope'] = optional_pool.submit(codex_subtask_scope, codex_cli, package, env.copy(), expected_cli, codex_startup_manifest)
+        optional_names = [name for name, value in results.items() if isinstance(value, Future)]
+        try:
+            for name in optional_names:
+                results[name] = results[name].result()
+        except BaseException:
+            for pending in optional_names:
+                value = results[pending]
+                if isinstance(value, Future):
+                    value.cancel()
+            raise
     if ui_root is not None:
         env['HS_WEB_ROOT'] = str(ui_root.resolve(strict=True))
         for module in ('recent_ui', 'privacy_ui'):

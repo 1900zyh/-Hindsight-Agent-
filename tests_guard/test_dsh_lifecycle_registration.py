@@ -46,6 +46,31 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
                     'pg_compact_reviewer') and not name.startswith('pg_dsh_')]
                 self.assertEqual(core[-3:], ['pg_recall', 'pg_pair', 'pg_prompt'])
 
+    def test_simultaneous_cli_receives_fixed_dependencies_and_remains_optional(self):
+        from tests_guard.codex_wire import CLIIdentity
+        home = Path(self.enterContext(TemporaryDirectory(prefix='simultaneous-registration-')))
+        package, binaries = home / 'package', home / 'pg'
+        package.mkdir()
+        binaries.mkdir()
+        expected = CLIIdentity('0.180.0-alpha.5.1', 'a' * 64)
+        with patch.object(reports, 'suite', return_value={'count': 1}) as run:
+            result = reports.codex_simultaneous('explicit-cli', package, binaries, {}, expected)
+        self.assertEqual(result, {'count': 1})
+        name, command, environment = run.call_args.args
+        self.assertEqual(name, 'pg_codex_simultaneous')
+        self.assertEqual(command[:6], [reports.sys.executable, '-B', '-X', 'utf8', '-m',
+                                      'tests_guard.pg_codex_simultaneous'])
+        for flag, value in (('--pg-bin', str(binaries.resolve())), ('--package', str(package.resolve())),
+                            ('--codex-cli', 'explicit-cli'), ('--repository', str(reports.ROOT)),
+                            ('--expected-cli-version', expected.version),
+                            ('--expected-cli-sha256', expected.sha256)):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertFalse(Path(command[command.index('--output-root') + 1]).exists())
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_codex_simultaneous', calls)
+        self.assertNotIn('pg_codex_simultaneous', results)
+        self.assertNotIn('pg_codex_simultaneous', reports.ERASURE_SUITES)
+
     def test_subtask_scope_requires_explicit_reviewed_startup_inventory(self):
         from tests_guard.codex_wire import CLIIdentity
         home=Path(self.enterContext(TemporaryDirectory(prefix='subtask-registration-')))
