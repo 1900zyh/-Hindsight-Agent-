@@ -82,6 +82,18 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertNotIn('pg_dsh_isolated_factory', calls)
         self.assertNotIn('pg_dsh_isolated_factory', results)
 
+    def test_progress_entry_is_optional_fixed_sdk_scope_and_node_command_registered(self):
+        calls, results, package, binaries, sdk = self.run_registered()
+        self.assertEqual(calls['pg_dsh_progress_entry']['command'][5:], [
+            'tests_guard.pg_dsh_progress_entry', '--pg-bin', str(binaries.resolve()),
+            '--package', str(package.resolve()), '--dsh-sdk-root', str(sdk.resolve())])
+        self.assertIn('pg_dsh_progress_entry', results)
+        self.assertNotIn('pg_dsh_progress_entry', reports.ERASURE_SUITES)
+        for use_sdk in (False, True):
+            calls, result, *_ = self.run_registered(sdk=use_sdk)
+            self.assertEqual(calls['node']['command'].count('tests_guard/test_correction_progress_command.mjs'), 1)
+            self.assertEqual('pg_dsh_progress_entry' in result, use_sdk)
+
     def test_subtask_scope_requires_explicit_reviewed_startup_inventory(self):
         from tests_guard.codex_wire import CLIIdentity
         home=Path(self.enterContext(TemporaryDirectory(prefix='subtask-registration-')))

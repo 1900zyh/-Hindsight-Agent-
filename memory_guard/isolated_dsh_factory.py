@@ -40,8 +40,19 @@ async def create_worker(runtime):
     options = json.loads(json.dumps(runtime.options,allow_nan=False))
     required = {'root', 'gateway_home', 'manifest', 'engine_factory', 'engine_options'}
     review_options = {'source_review_factory','source_review_options'}
-    need(type(options) is dict and (set(options) == required or set(options) == required | review_options),
+    progress_options = {'progress_binding'}
+    need(type(options) is dict and (set(options) in (required, required | review_options, required | progress_options, required | review_options | progress_options)),
          'fixed factory options required')
+    progress_binding = options.get('progress_binding')
+    if progress_binding is not None:
+        from .ledger import identifier
+        need(type(progress_binding) is dict and set(progress_binding) == {'event_id','query','branch'},
+             'fixed progress binding required')
+        identifier(progress_binding['event_id'])
+        identifier(progress_binding['query'])
+        need(len(progress_binding['query']) <= 256 and type(progress_binding['branch']) is str,
+             'bounded progress query and branch required')
+        if progress_binding['branch']: identifier(progress_binding['branch'])
     binding = dict(runtime.binding)
     need(set(binding) == {'client','project','bank','scope_identity'} and binding['client'] == 'dsh', 'DSH binding required')
     manifest_path, engine_path = file(options['manifest']), file(options['engine_factory'])
@@ -79,6 +90,7 @@ async def create_worker(runtime):
     if review_path:
         identity.update(source_review_factory=str(review_path),source_review_digest=review_digest,
             source_review_options_digest=fingerprint(options['source_review_options']))
+    if progress_binding is not None: identity['progress_binding'] = progress_binding
     pin = root/'factory-binding.json'
     if pin.exists():
         need(json.loads(pin.read_bytes()) == identity, 'restart binding changed')
@@ -268,11 +280,26 @@ async def create_worker(runtime):
             return result
         storage.dispatch = dispatch
 
+        def correction_lookup(query):
+            if progress_binding is None or query != progress_binding['query']:
+                return None
+            from .host_reader import CorrectionProgressRequest
+            return CorrectionProgressRequest(scope=scope,event_id=progress_binding['event_id'],branch=progress_binding['branch'])
+
+        async def prepare_query(query,*,recheck):
+            need(read_current() and recheck() is True, 'factory progress permission changed')
+            if progress_binding is not None and query == progress_binding['query']:
+                return
+            await refresh(recheck)
+
         def create_reads(channel):
-            return DshHostReads(ledger,sources,home=home,
+            branch = progress_binding['branch'] if progress_binding is not None else ''
+            return DshHostReads(ledger,sources,home=home,branch=branch,
                 is_authorized=lambda: read_current() and runtime.permissions.read_current(),
-                prepare_context=lambda *,recheck: refresh(recheck),
-                reader_factory=lambda: VerifiedHostReader(ledger,sources,inventory))
+                **({'prepare_context':lambda *,recheck: refresh(recheck)} if progress_binding is None else
+                   {'prepare_query_context':prepare_query}),
+                reader_factory=lambda: VerifiedHostReader(ledger,sources,inventory,branch=branch,
+                    correction_lookup=correction_lookup))
 
         async def close():
             nonlocal closed

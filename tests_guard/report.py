@@ -650,7 +650,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
                 'tests_guard/test_dsh_project_worker.mjs', 'tests_guard/test_dsh_project_host.mjs',
                 'tests_guard/test_dsh_recall_retirement.mjs', 'tests_guard/test_codex_original_host.mjs',
                 'tests_guard/test_codex_hook_ipc.mjs', 'tests_guard/test_task_execution_tools.mjs',
-                'tests_guard/test_task_card_actions.mjs',
+                'tests_guard/test_task_card_actions.mjs', 'tests_guard/test_correction_progress_command.mjs',
                 'tests_guard/test_codex_restart.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
@@ -700,6 +700,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             results['pg_dsh_multi'] = optional_pool.submit(suite, 'pg_dsh_multi', args + ['tests_guard.pg_dsh_multi', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_loader'] = optional_pool.submit(suite, 'pg_dsh_loader', args + ['tests_guard.pg_dsh_loader', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_isolated_factory'] = optional_pool.submit(suite, 'pg_dsh_isolated_factory', args + ['tests_guard.pg_dsh_isolated_factory', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_progress_entry'] = optional_pool.submit(suite, 'pg_dsh_progress_entry', args + ['tests_guard.pg_dsh_progress_entry', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
         if codex_cli:
             results['codex_boundary'] = optional_pool.submit(codex_boundary, codex_cli, env.copy(), expected_cli=expected_cli)
             results['pg_codex_original'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli)
