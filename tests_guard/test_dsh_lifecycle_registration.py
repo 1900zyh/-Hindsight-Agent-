@@ -20,6 +20,32 @@ class DshLifecycleRegistrationTests(unittest.TestCase):
         self.assertNotIn('pg_semantic_correction',results)
         self.assertIn('pg_lexical_candidates',results)
 
+    def test_compact_reviewer_receives_fixed_dependencies_and_remains_optional(self):
+        calls, results, package, binaries, sdk_root = self.run_registered()
+        self.assertEqual(calls['pg_compact_reviewer']['command'][5:], [
+            'tests_guard.pg_compact_reviewer', '--pg-bin', str(binaries.resolve()),
+            '--package', str(package.resolve()), '--dsh-sdk-root', str(sdk_root.resolve())])
+        self.assertEqual(calls['pg_compact_reviewer']['env']['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
+        self.assertIn('pg_compact_reviewer', results)
+        self.assertNotIn('pg_compact_reviewer', reports.ERASURE_SUITES)
+        plain, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_compact_reviewer', plain)
+        self.assertNotIn('pg_compact_reviewer', results)
+
+    def test_provider_cost_is_registered_once_with_pg_and_without_optional_sdk(self):
+        for use_sdk in (False, True):
+            with self.subTest(sdk=use_sdk):
+                calls, results, package, binaries, _ = self.run_registered(sdk=use_sdk)
+                self.assertEqual(calls['pg_provider_cost']['command'][5:], [
+                    'tests_guard.pg_provider_cost', '--pg-bin', str(binaries.resolve())])
+                self.assertEqual(calls['pg_provider_cost']['env']['MEMORY_GUARD_TEST_PACKAGE'], str(package.resolve()))
+                self.assertIn('pg_provider_cost', results)
+                self.assertNotIn('pg_provider_cost', reports.ERASURE_SUITES)
+                core = [name for name in calls if name.startswith('pg_') and name not in (
+                    'pg_semantic_pages', 'pg_semantic_maintenance', 'pg_semantic_correction',
+                    'pg_compact_reviewer') and not name.startswith('pg_dsh_')]
+                self.assertEqual(core[-3:], ['pg_recall', 'pg_pair', 'pg_prompt'])
+
     def test_subtask_scope_requires_explicit_reviewed_startup_inventory(self):
         from tests_guard.codex_wire import CLIIdentity
         home=Path(self.enterContext(TemporaryDirectory(prefix='subtask-registration-')))

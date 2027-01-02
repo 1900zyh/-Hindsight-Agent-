@@ -168,8 +168,9 @@ def _read_provider_answers(receipt, answers, joint):
     scenarios. Current delivery is replayed and never called a new model run.
     """
     from .answer_protocol import FORMAT, TIMING_SCOPE, read_protocol
-    _require(joint is None, 'provider-neutral joint evidence is not supported')
     frozen, replies = read_protocol(receipt, answers)
+    from .joint_protocol import read_joint
+    joint_outcomes = read_joint(joint, frozen) if joint is not None else {}
     reconstructed = frozen['inputs']
     grouped, variants = defaultdict(list), defaultdict(list)
     for q, row in zip(reconstructed, replies, strict=True):
@@ -182,6 +183,8 @@ def _read_provider_answers(receipt, answers, joint):
             grouped[q['id'][:4]].append(row)
     _require(all(len(variants[k]) == 43 for k in ('mixed', 'observations')), 'incomplete comparison')
     paths = [receipt, answers.with_suffix('.inputs.json'), answers]
+    if joint is not None:
+        paths.extend((joint, joint.with_suffix('.inputs.json'), joint.with_suffix('.attempts.jsonl')))
     _require(len({p.name for p in paths}) == len(paths), 'ambiguous evidence file names')
     metrics = diagnostic_metrics(reconstructed, replies, allow_readonly_leads=True)
     metrics['scope'] = ('Only target-labelled frozen retrievals enter arm metrics. Paired and pending are nested '
@@ -194,7 +197,7 @@ def _read_provider_answers(receipt, answers, joint):
                 collector=frozen['collector'], provider_binding=frozen['provider_binding'],
                 source_candidate_digest=frozen['source_candidate_digest'], timing_scope=TIMING_SCOPE, replay=True,
                 metrics=metrics,
-                controls={k: _summary(v) for k, v in variants.items()}, joint={},
+                controls={k: _summary(v) for k, v in variants.items()}, joint=joint_outcomes,
                 candidate=_summary([r for batch in grouped.values() for r in batch]),
                 cases={k: dict(**_summary(v), ids=[r['id'] for r in v],
                                replay_changes={r['id']: r['replay'] for r in v if

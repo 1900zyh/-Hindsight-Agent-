@@ -298,6 +298,31 @@ class AnswerProtocolTests(unittest.TestCase):
             with self.subTest(settings=settings):
                 self.assertEqual(self.freeze(settings=settings)['settings'], settings)
 
+    def test_completion_cap_alias_is_enforced_and_conflicts_rejected(self):
+        for value in (0, -1, True, 512.0):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.freeze(settings=dict(max_completion_tokens=value))
+        for other in ('max_tokens', 'max_output_tokens'):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                self.freeze(settings={other: 128, 'max_completion_tokens': 502})
+        frozen = self.freeze(settings=dict(max_completion_tokens=502))
+        response = synthetic_reply(tokens=503)
+        _, rows, _ = self.collect(frozen=frozen, callback=lambda payload: response)
+        self.assertEqual(rows[0]['status'], 'incomplete')
+        self.assertEqual(rows[0]['usage']['completion_tokens'], 503)
+        self.assertFalse(rows[0]['matched'])
+        self.assertEqual(self.read()[1][0]['status'], 'incomplete')
+
+    def test_completion_alias_finish_is_incomplete_even_when_provider_claims_complete(self):
+        reasons = ('length', 'max_tokens', 'max_output_tokens', 'max_completion_tokens', 'MAX_COMPLETION_TOKENS')
+        qs = [question('M050-stop-alias-'+str(i)) for i in range(len(reasons))]
+        responses = iter(synthetic_reply('待核验', tokens=2, complete=True, reason=reason) for reason in reasons)
+        frozen = self.freeze(qs,settings=dict(max_completion_tokens=502))
+        _, rows, _ = self.collect(frozen=frozen,callback=lambda payload:next(responses))
+        self.assertTrue(all(row['status']=='incomplete' for row in rows))
+        self.assertTrue(all(not row['matched'] and not row['checked']['matched'] for row in rows))
+        self.assertEqual([row['finish']['reason'] for row in self.read(qs)[1]],list(reasons))
+
     def test_empty_or_inconsistent_finish_is_incomplete_or_error(self):
         replies = [synthetic_reply('', complete=True),
                    synthetic_reply(complete=False, reason='length'),

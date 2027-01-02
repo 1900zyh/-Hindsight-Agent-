@@ -644,7 +644,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         if skip_m099:
             unit.append('--skip-m099')
         results = {'python': suite('python', unit, env)}
-        modules = ('pg_refresh', 'pg_cost', 'pg_sources', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
+        modules = ('pg_refresh', 'pg_cost', 'pg_provider_cost', 'pg_sources', 'pg_bank_generation', 'pg_flow', 'pg_recall', 'pg_reprocess', 'pg_cycle',
                    'pg_service_integration', 'pg_async_maintenance',
                    'pg_retain_host_recheck', 'pg_original_outbox', 'pg_lexical_candidates',
                    'pg_host_send', 'pg_erasure', 'pg_expiry', 'pg_cleanup', 'pg_missing', 'pg_history', 'pg_decision_fields', 'pg_guarded',
@@ -682,6 +682,9 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
         results['pg_semantic_correction'] = suite('pg_semantic_correction',args +
             ['tests_guard.pg_semantic_correction','--pg-bin',str(binaries.resolve()),
              '--package',str(package.resolve(strict=True)),'--dsh-sdk-root',str(dsh_sdk_root.resolve(strict=True))],env)
+        results['pg_compact_reviewer'] = suite('pg_compact_reviewer', args +
+            ['tests_guard.pg_compact_reviewer', '--pg-bin', str(binaries.resolve()),
+             '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)
         results['pg_dsh_owner_retain'] = suite('pg_dsh_owner_retain', args +
             ['tests_guard.pg_dsh_owner_retain', '--pg-bin', str(binaries.resolve()),
              '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env)

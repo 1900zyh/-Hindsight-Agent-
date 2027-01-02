@@ -75,7 +75,7 @@ def validate_provider_identity(identity, collector):
 def _settings(value):
     value = _json_copy(value)
     _require(type(value) is dict, 'settings must be a JSON object')
-    caps = [value[k] for k in ('max_tokens', 'max_output_tokens') if k in value]
+    caps = [value[k] for k in ('max_tokens', 'max_output_tokens', 'max_completion_tokens') if k in value]
     _require(all(type(n) is int and n > 0 for n in caps) and len(set(caps)) <= 1,
              'invalid or conflicting output token caps')
     return value
@@ -205,10 +205,10 @@ def _response(value):
 def _status(value, settings):
     status = value['status']
     if status == 'answered':
-        cap = settings.get('max_tokens', settings.get('max_output_tokens'))
+        cap = next((settings[k] for k in ('max_tokens', 'max_output_tokens', 'max_completion_tokens') if k in settings), None)
         tokens = (value['usage'] or {}).get('completion_tokens')
         if (value['finish']['complete'] is not True or not value['answer'].strip() or
-                (value['finish']['reason'] or '').casefold() in ('length', 'max_tokens', 'max_output_tokens') or
+                (value['finish']['reason'] or '').casefold() in ('length', 'max_tokens', 'max_output_tokens', 'max_completion_tokens') or
                 cap is not None and tokens is not None and tokens > cap):
             return 'incomplete'
     return status
