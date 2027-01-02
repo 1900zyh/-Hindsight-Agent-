@@ -71,7 +71,7 @@ _PROGRESS_REASONS = {
 class VerifiedHostReader:
     def __init__(self, ledger, sources, specs, *, branch='', time_zone=None, allow_mixed_recall=None,
                  experience_lookup=None, reviewed_diagnostics=None, task_lookup=None, allow_decision_recall=None,
-                 correction_lookup=None, branch_labels=(), branch_label_lookup=None,semantic_lookup=None,correction_semantic_hosts=(),lexical_index=None):
+                 correction_lookup=None, branch_labels=(), branch_label_lookup=None,semantic_lookup=None,correction_semantic_hosts=(),lexical_index=None,correction_service_pages=()):
         """Optionally rank reviewed sources for queries the host clears for search.
 
         The predicate runs before sending any query to the engine, which may
@@ -104,6 +104,11 @@ class VerifiedHostReader:
         if correction_semantic_hosts:
             from .semantic_correction import SemanticCorrectionReader
             self._correction_reader=SemanticCorrectionReader(ledger,sources,correction_semantic_hosts,branch=branch)
+        if type(correction_service_pages)is not tuple:raise ValueError('expected fixed canonical correction pages')
+        if correction_service_pages:
+            if correction_semantic_hosts:raise ValueError('use one explicit correction page reader')
+            from .canonical_correction import CanonicalCorrectionReader
+            self._correction_reader=CanonicalCorrectionReader(ledger,sources,correction_service_pages,branch=branch)
         self._fixed_correction_reader=self._correction_reader
         self._busy = False
         self._pending = None
@@ -202,9 +207,12 @@ class VerifiedHostReader:
                      + str(progress['verified_pages']) + '/' + str(progress['affected_pages'])
                      if progress['affected_pages'] else '当前范围内未查到关联页面')
             if semantic:
-                pages=('关联页面当前核验通过 '+str(progress['current_verified_pages'])+'/'+str(progress['affected_pages'])
-                    +'，其中规范页面本地 '+str(progress['canonical_verified_pages'])
-                    +'，语义页面实时 '+str(progress['semantic_verified_pages'])) if progress['affected_pages'] else pages
+                if 'canonical_current_verified_pages'in progress:
+                    pages=('关联规范页面当前核验通过 '+str(progress['current_verified_pages'])+'/'+str(progress['affected_pages'])) if progress['affected_pages'] else pages
+                else:
+                    pages=('关联页面当前核验通过 '+str(progress['current_verified_pages'])+'/'+str(progress['affected_pages'])
+                        +'，其中规范页面本地 '+str(progress['canonical_verified_pages'])
+                        +'，语义页面实时 '+str(progress['semantic_verified_pages'])) if progress['affected_pages'] else pages
             reasons = [_PROGRESS_REASONS[reason] for reason in progress['reasons']]
             row = {'更正已保存': progress['saved'], '旧结论已停用': progress['old_disabled'],
                    '关联页面': progress['affected_pages'], '本地回读通过': progress['verified_pages'],
@@ -212,6 +220,8 @@ class VerifiedHostReader:
             if semantic:
                 row.update({'规范页面本地通过':progress['canonical_verified_pages'],
                     '语义页面实时通过':progress['semantic_verified_pages'],'当前核验通过':progress['current_verified_pages']})
+                if 'canonical_current_verified_pages'in progress:
+                    row['规范页面实时通过']=progress['canonical_current_verified_pages']
             answer = '。'.join([saved, disabled, pages] + (['、'.join(reasons)] if reasons else []))
             answer += '。' + progress['next_step']
         if revision != _state(self._ledger):

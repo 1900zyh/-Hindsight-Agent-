@@ -9,6 +9,21 @@ from tests_guard.unit_receipts import scoped_tests
 
 
 class DshLifecycleRegistrationTests(unittest.TestCase):
+    def test_maintenance_registered_once_with_structured_completion_and_three_node_tests(self):
+        for use_sdk in (False,True):
+            calls,results,package,binaries,sdk=self.run_registered(sdk=use_sdk)
+            self.assertEqual('pg_dsh_maintenance' in calls,use_sdk)
+            self.assertEqual('pg_dsh_maintenance' in results,use_sdk)
+            self.assertIn('pg_dsh_maintenance',reports.STRUCTURED_PG_SUITES)
+            self.assertNotIn('pg_dsh_maintenance',reports.ERASURE_SUITES)
+            for name in ('host','loop','worker'):
+                self.assertEqual(calls['node']['command'].count('tests_guard/test_dsh_maintenance_'+name+'.mjs'),1)
+            self.assertNotIn('tests_guard/dsh_maintenance_sdk.mjs',calls['node']['command'])
+            if use_sdk:
+                self.assertEqual(calls['pg_dsh_maintenance']['command'],[reports.sys.executable,'-B','-X','utf8','-m',
+                    'tests_guard.pg_dsh_maintenance','--pg-bin',str(binaries.resolve()),'--package',str(package.resolve()),
+                    '--dsh-sdk-root',str(sdk.resolve())])
+
     def test_task_projection_is_registered_once_with_structured_completion_and_optional_sdk(self):
         calls, results, package, binaries, sdk = self.run_registered()
         self.assertEqual(calls['pg_dsh_task_projection']['command'], [

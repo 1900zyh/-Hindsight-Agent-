@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { taskPrompt, taskProjectionContext } from './dsh_task_projection.mjs'
 import { isAbsolute } from 'node:path'
 import { createProjectWorker } from './project_worker.mjs'
+import { createDshMaintenanceWorker } from './dsh_maintenance_worker.mjs'
 
 const original = value => value?.[Symbol.for('cordis.original')] ?? value
 const required = value => typeof value === 'string' && value.trim() === value && value.length > 0
@@ -22,9 +23,9 @@ const readOperations = new Set(['context', 'revision'])
 // Policy callbacks receive the same frozen session binding as their final
 // argument. isCurrent(binding) checks the real host registry and controller.
 export function createDshProjectHost({ projects, readPlugin, identity, isPrimary, isCurrent,
-  isAuthorized, isReadAuthorized, reviewOriginal, onFailure = () => {}, onLoaded = () => {} }) {
+  isAuthorized, isReadAuthorized, reviewOriginal, isMaintenanceAuthorized = () => false, onFailure = () => {}, onLoaded = () => {} }) {
   if (!Array.isArray(projects) || !projects.length || !readPlugin ||
-      [identity, isPrimary, isCurrent, isAuthorized, isReadAuthorized, reviewOriginal, onFailure, onLoaded]
+      [identity, isPrimary, isCurrent, isAuthorized, isReadAuthorized, reviewOriginal, isMaintenanceAuthorized, onFailure, onLoaded]
         .some(value => typeof value !== 'function')) throw new TypeError('Expected explicit startup host policies')
   const entries = projects.map(value => {
     if (!value || ['project', 'bank', 'scopeStamp', 'cwd'].some(key => !required(value[key])) ||
@@ -33,15 +34,23 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
         Object.values(value.worker.env).some(item => typeof item !== 'string') ||
         'authorizeRequest' in value.worker || 'binding' in value.worker) throw new TypeError('Expected fixed project startup options')
     if (value.task_session !== undefined && (!required(value.task_session) || value.task_session.length > 256)) throw new TypeError('Expected fixed task session')
+    if (value.maintenance !== undefined && (!value.maintenance ||
+        Object.keys(value.maintenance).sort().join(',') !== 'session,worker' || !required(value.maintenance.session) ||
+        !value.maintenance.worker || !value.maintenance.worker.env ||
+        ['pythonExecutable','workerFile','bootstrap','cwd'].some(key => !required(value.maintenance.worker[key]) || !isAbsolute(value.maintenance.worker[key])) ||
+        Object.values(value.maintenance.worker.env).some(item => typeof item !== 'string') ||
+        'authorizeRequest' in value.maintenance.worker || 'binding' in value.maintenance.worker)) throw new TypeError('Expected fixed optional maintenance startup')
     const entry = Object.freeze({ project: value.project, bank: value.bank, scopeStamp: value.scopeStamp, cwd: value.cwd,
       taskSession: value.task_session,
+      ...(value.maintenance === undefined ? {} : { maintenance:Object.freeze({ session:value.maintenance.session,
+        worker:Object.freeze({ ...value.maintenance.worker, env:Object.freeze({ ...value.maintenance.worker.env }), options:json(value.maintenance.worker.options ?? {}) }) }) }),
       worker: Object.freeze({ ...value.worker, env: Object.freeze({ ...value.worker.env }), options: json(value.worker.options ?? {}) }) })
     if (synchronous(() => identity('dsh', entry.project, entry.cwd)) !== entry.scopeStamp) throw new Error('Project identity unavailable')
     return entry
   })
   if (new Set(entries.map(value => value.cwd)).size !== entries.length ||
       new Set(entries.map(value => value.project)).size !== entries.length) throw new TypeError('Expected unique project startup bindings')
-  const workers = new Map(), grants = new Set(), byChannel = new Map()
+  const workers = new Map(), maintenanceWorkers = new Set(), grants = new Set(), byChannel = new Map()
   let closed = false, closing, channelSequence = 0
   const report = code => { try { synchronous(() => onFailure(code)) } catch {} }
   function localCurrent(grant) {
@@ -93,6 +102,10 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
       for (const descriptor of grant.pairs.values()) grant.worker.discardPair(grant.channel, descriptor.token)
     }
     grant.pairs.clear()
+    if (grant.maintenance) {
+      grant.maintenanceClosing = grant.maintenance.close()
+      void grant.maintenanceClosing.catch(() => report('maintenance_worker_cleanup_unconfirmed'))
+    }
   }
   function workerFor(entry) {
     let row = workers.get(entry)
@@ -104,6 +117,7 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
         const grant = byChannel.get(channel)
         if (!grant || grant.entry !== entry || !current(grant)) return false
         if (operation === 'task') return taskAuthorized(grant)
+        if (operation === 'maintenance') return false
         if (operation === 'read') {
           const descriptor = [...grant.pairs.values()].find(value => value.token === payload.pair)
           return Boolean(descriptor && !descriptor.signal?.aborted &&
@@ -137,6 +151,13 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
       check(grant, signal)
       row.worker.openChannel(grant.channel)
       const taskInputs = new Map()
+      if (entry.maintenance?.session === binding.sessionId) {
+        grant.maintenance = createDshMaintenanceWorker({ worker:entry.maintenance.worker, agent, session,
+          binding:{ client:'dsh', project:entry.project, bank:entry.bank, scope_identity:entry.scopeStamp },
+          isCurrent:() => current(grant) && entry.maintenance.session === binding.sessionId,
+          isAuthorized:execution => synchronous(() => isMaintenanceAuthorized(execution,binding)) === true, onFailure:report })
+        maintenanceWorkers.add(grant.maintenance)
+      }
       const capability = { project: entry.project, cwd: entry.cwd, scopeStamp: entry.scopeStamp, identity,
         isAuthorized: admission => authorized(grant, admission),
         isReadAuthorized: execution => readAuthorized(grant, execution),
@@ -149,6 +170,7 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
         async request(operation, payload, { signal: requestSignal } = {}) {
           check(grant, requestSignal)
           if (operation === 'task' && !taskAuthorized(grant)) throw new Error('Startup task session unavailable')
+          if (operation === 'maintenance') throw new Error('Use the fixed maintenance capability')
           if (operation === 'read' || payload?.admission && !operationAuthorized(grant, operation, payload.admission)) throw new Error('Startup request permission unavailable')
           const result = await grant.worker.request(operation, payload, { signal: requestSignal, channel: grant.channel })
           check(grant, requestSignal)
@@ -188,6 +210,8 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
             throw new Error('Task projection input identity changed')
           return json(result)
         } } : {}),
+        ...(grant.maintenance ? { maintenanceStep:options => grant.maintenance.step(options),
+          startMaintenance:options => grant.maintenance.startLoop(options) } : {}),
         async read(scope, operation, query, { signal: readSignal, pair, call } = {}) {
           check(grant, readSignal)
           const execution = Object.freeze({ agent, session, call })
@@ -215,7 +239,7 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
           if (!descriptor) return
           grant.pairs.delete(pair); grant.worker.discardPair(grant.channel, descriptor.token)
         },
-        close() { closeGrant(grant) },
+        close() { closeGrant(grant); return grant.maintenanceClosing },
       }
       return Object.freeze(capability)
     } catch (error) { closeGrant(grant); throw error }
@@ -225,7 +249,8 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
     closed = true
     for (const grant of [...grants]) closeGrant(grant)
     closing = (async () => {
-      const outcomes = await Promise.allSettled([...workers.values()].map(row => row.worker.close()))
+      const outcomes = await Promise.allSettled([...workers.values()].map(row => row.worker.close()).concat(
+        [...maintenanceWorkers].map(worker => worker.close())))
       if (outcomes.some(value => value.status === 'rejected')) throw new Error('Startup project worker cleanup unconfirmed')
     })()
     return closing
@@ -236,6 +261,7 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
       return synchronous(() => isPrimary(agent, details)) === true && !closed
     }, openSession, onFailure: report, onLoaded, close,
     status: () => Object.freeze({ closed, sessions: grants.size, pendingReadPairs: [...grants].reduce((sum, grant) => sum + grant.pairs.size, 0),
-      workers: [...workers].map(([entry, row]) => Object.freeze({ project: entry.project, ...row.worker.status() })) }),
+      workers: [...workers].map(([entry, row]) => Object.freeze({ project: entry.project, ...row.worker.status() })),
+      maintenanceWorkers:[...maintenanceWorkers].map(worker => worker.status()) }),
   })
 }

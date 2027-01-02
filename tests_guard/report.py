@@ -35,7 +35,7 @@ ERASURE_SUITES = M099_SUITES
 
 # Parent-owned registration of suites whose runner emits completion records.
 # Missing records cannot downgrade these suites to legacy text parsing.
-STRUCTURED_PG_SUITES = frozenset(('pg_codex_app_abrupt', 'pg_codex_app_restart', 'pg_codex_fork', 'pg_codex_interrupted', 'pg_codex_original', 'pg_codex_restart', 'pg_codex_server_restart', 'pg_codex_simultaneous', 'pg_dsh_controller', 'pg_dsh_correction_intent', 'pg_dsh_intent_factory', 'pg_dsh_isolated_factory', 'pg_dsh_latest_progress', 'pg_dsh_task_factory', 'pg_dsh_task_projection', 'pg_dsh_lifecycle', 'pg_dsh_loader', 'pg_dsh_multi', 'pg_dsh_owner_retain', 'pg_dsh_prepared', 'pg_dsh_progress_entry', 'pg_dsh_read', 'pg_dsh_retain_control', 'pg_missing', 'pg_original_outbox', 'pg_provider_cost', 'pg_retain_host_recheck', 'pg_session_erasure'))
+STRUCTURED_PG_SUITES = frozenset(('pg_codex_app_abrupt', 'pg_codex_app_restart', 'pg_codex_fork', 'pg_codex_interrupted', 'pg_codex_original', 'pg_codex_restart', 'pg_codex_server_restart', 'pg_codex_simultaneous', 'pg_dsh_controller', 'pg_dsh_correction_intent', 'pg_dsh_intent_factory', 'pg_dsh_isolated_factory', 'pg_dsh_latest_progress', 'pg_dsh_task_factory', 'pg_dsh_task_projection', 'pg_dsh_maintenance', 'pg_dsh_lifecycle', 'pg_dsh_loader', 'pg_dsh_multi', 'pg_dsh_owner_retain', 'pg_dsh_prepared', 'pg_dsh_progress_entry', 'pg_dsh_read', 'pg_dsh_retain_control', 'pg_missing', 'pg_original_outbox', 'pg_provider_cost', 'pg_retain_host_recheck', 'pg_session_erasure'))
 
 
 def suite(name, args, env, *, node=False):
@@ -674,7 +674,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
                 'tests_guard/test_dsh_recall_retirement.mjs', 'tests_guard/test_codex_original_host.mjs',
                 'tests_guard/test_codex_hook_ipc.mjs', 'tests_guard/test_task_execution_tools.mjs',
                 'tests_guard/test_task_card_actions.mjs', 'tests_guard/test_correction_progress_command.mjs',
-                'tests_guard/test_dsh_task_projection.mjs', 'tests_guard/test_windows_test_sockets.mjs', 'tests_guard/test_task_runtime_view.mjs',
+                'tests_guard/test_dsh_task_projection.mjs', 'tests_guard/test_dsh_maintenance_host.mjs', 'tests_guard/test_dsh_maintenance_loop.mjs', 'tests_guard/test_dsh_maintenance_worker.mjs', 'tests_guard/test_windows_test_sockets.mjs', 'tests_guard/test_task_runtime_view.mjs',
                 'tests_guard/test_codex_restart.mjs']
         client = pool.submit(suite, 'node', node, env.copy(), node=True)
         unit = args + ['tests_guard.unit_receipts']
@@ -730,6 +730,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             results['pg_dsh_latest_progress'] = optional_pool.submit(suite, 'pg_dsh_latest_progress', args + ['tests_guard.pg_dsh_latest_progress', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_task_factory'] = optional_pool.submit(suite, 'pg_dsh_task_factory', args + ['tests_guard.pg_dsh_task_factory', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_task_projection'] = optional_pool.submit(suite, 'pg_dsh_task_projection', args + ['tests_guard.pg_dsh_task_projection', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_maintenance'] = optional_pool.submit(suite, 'pg_dsh_maintenance', args + ['tests_guard.pg_dsh_maintenance', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
         if codex_cli:
             results['codex_boundary'] = optional_pool.submit(codex_boundary, codex_cli, env.copy(), expected_cli=expected_cli)
             results['pg_codex_original'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli)

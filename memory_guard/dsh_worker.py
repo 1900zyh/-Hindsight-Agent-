@@ -19,7 +19,7 @@ import sys
 from threading import Event, Lock, Thread
 
 
-OPERATIONS = frozenset(('pending', 'prepare', 'qualify', 'observe', 'excluded', 'status', 'read', 'task'))
+OPERATIONS = frozenset(('pending', 'prepare', 'qualify', 'observe', 'excluded', 'status', 'read', 'task', 'maintenance'))
 CURRENT = ContextVar('memory_guard_worker_operation', default=None)
 
 
@@ -46,6 +46,7 @@ class WorkerBindings:
     create_reads: object = None
     close: object = None
     tasks: object = None
+    maintenance: object = None
 
 
 class Permissions:
@@ -161,12 +162,16 @@ class ProjectWorker:
         self.bindings = None
         self.task_binding = None
         self.task_storage = None
+        self.maintenance_binding = None
+        self.maintenance_storage = None
         self.read_channels = None
+        self.open_channels = set()
         self.deliveries = {}
         self.closed_channels = set()
         self.tasks = {}
         self.running = set()
         self.task_serial = asyncio.Lock()
+        self.maintenance_serial = asyncio.Lock()
         self.questions = {}
         self.retired_questions = {}
         self.question_sequence = 0
@@ -399,6 +404,15 @@ class ProjectWorker:
                 raise ValueError('task worker scope mismatch')
             self.task_binding=tasks
             self.task_storage=storage
+        if value.maintenance is not None:
+            from memory_guard.maintenance_worker_permissions import MaintenanceWorkerBindings
+            maintenance = value.maintenance
+            if (type(maintenance) is not MaintenanceWorkerBindings or
+                    maintenance.worker.db is not storage.ledger or maintenance.worker.bank != storage.bank or
+                    not maintenance.current()):
+                raise ValueError('maintenance worker scope mismatch')
+            self.maintenance_binding = maintenance
+            self.maintenance_storage = storage
         if not self.permissions.active:
             raise PermissionError('parent disconnected during startup')
         self.started = True
@@ -413,7 +427,15 @@ class ProjectWorker:
         try:
             if not await self.permissions.recheck_parent():
                 raise PermissionError('parent permission denied')
-            if operation == 'task':
+            if operation == 'maintenance':
+                if channel not in self.open_channels or not self.maintenance_current():
+                    raise PermissionError('maintenance host not configured at startup')
+                from memory_guard.maintenance_worker_permissions import dispatch_maintenance_call,check_maintenance_response
+                async with self.maintenance_serial:
+                    if channel not in self.open_channels or not self.maintenance_current():
+                        raise PermissionError('startup maintenance binding changed')
+                    result = await dispatch_maintenance_call(self,self.maintenance_binding,payload)
+            elif operation == 'task':
                 if not self.task_current():
                     raise PermissionError('task host not configured at startup')
                 from memory_guard.task_worker_permissions import dispatch_task_call
@@ -431,7 +453,10 @@ class ProjectWorker:
             def can_deliver():
                 if not self.permissions.current():
                     return False
-                if operation == 'task':
+                if operation == 'maintenance':
+                    return (channel in self.open_channels and self.maintenance_current() and self.permissions.current()
+                        and check_maintenance_response(self.maintenance_binding,result))
+                elif operation == 'task':
                     return self.task_current()and self.permissions.current()
                 elif reader is not None:
                     allowed = reader.check_delivery(channel, payload['pair'], payload['scope'], result, recheck=self.permissions.current)
@@ -467,6 +492,16 @@ class ProjectWorker:
                 self.binding==dict(client='dsh',project=self.task_storage.scope.project,
                     bank=self.task_storage.bank,scope_identity=self.task_storage.scope_identity))
 
+    def maintenance_current(self):
+        return (self.maintenance_binding is not None and
+                self.bindings.maintenance is self.maintenance_binding and
+                self.bindings.storage is self.maintenance_storage and
+                type(self.maintenance_binding).authorized(self.maintenance_binding) and
+                self.maintenance_binding.worker.db is self.maintenance_storage.ledger and
+                self.maintenance_binding.worker.bank == self.maintenance_storage.bank and
+                self.binding == dict(client='dsh',project=self.maintenance_storage.scope.project,
+                    bank=self.maintenance_storage.bank,scope_identity=self.maintenance_storage.scope_identity))
+
     def create_read_channel(self, channel):
         reader = self.bindings.create_reads(channel)
         from memory_guard.dsh_reads import DshHostReads
@@ -476,6 +511,23 @@ class ProjectWorker:
                 reader.request_context is not storage.writer.request):
             raise ValueError('reader binding mismatch')
         return reader
+
+    def open_channel(self, channel):
+        if (not self.started or not number(channel) or channel in self.closed_channels or
+                self.read_channels is None and self.maintenance_binding is None):
+            raise ValueError('channel unavailable')
+        if self.read_channels is not None:
+            self.read_channels.open_channel(channel)
+        self.open_channels.add(channel)
+
+    def close_channel(self, channel):
+        if not number(channel):
+            raise ValueError('invalid channel')
+        self.open_channels.discard(channel)
+        self.closed_channels.add(channel)
+        if self.read_channels is not None:
+            self.read_channels.close_channel(channel)
+        self.deliveries.pop(channel, None)
 
     async def run(self):
         self.input_reader = Thread(target=self.input_thread, name='MemoryGuardWorkerInput')
@@ -512,25 +564,28 @@ class ProjectWorker:
                     task = asyncio.create_task(self.execute(frame))
                     self.tasks[frame['id']] = task
                 elif kind == 'open-channel':
-                    if not self.started or self.read_channels is None:
-                        raise ValueError('channel before ready')
-                    self.read_channels.open_channel(frame['channel'])
+                    self.open_channel(frame['channel'])
                 elif kind == 'close-channel':
-                    self.read_channels.close_channel(frame['channel'])
-                    self.deliveries.pop(frame['channel'], None)
+                    self.close_channel(frame['channel'])
                 elif kind == 'discard-response':
                     delivered = self.deliveries.get(frame['channel'])
                     if delivered is not None and delivered[0] == frame['id']:
                         self.deliveries.pop(frame['channel'], None)
                         self.read_channels.discard_delivery(frame['channel'], delivered[2], delivered[1])
                 elif kind == 'discard-pair':
+                    if self.read_channels is None:
+                        raise PermissionError('read channel not configured')
                     self.read_channels.discard_pair(frame['channel'], frame['pair'])
                     delivered = self.deliveries.get(frame['channel'])
                     if delivered is not None and delivered[2] == frame['pair']:
                         self.deliveries.pop(frame['channel'], None)
                 elif kind == 'register-pair':
+                    if self.read_channels is None:
+                        raise PermissionError('read channel not configured')
                     self.read_channels.register_pair(frame['channel'], frame['pair'])
                 elif kind == 'invalidate':
+                    self.closed_channels.update(self.open_channels)
+                    self.open_channels.clear()
                     if self.read_channels is not None:
                         self.read_channels.close()
                         from memory_guard.dsh_read_channels import DshReadChannels
@@ -547,6 +602,8 @@ class ProjectWorker:
             self.input_stop.set()
             await asyncio.to_thread(self.input_reader.join)
             self.abort_now()
+            self.closed_channels.update(self.open_channels)
+            self.open_channels.clear()
             if self.startup is not None:
                 await asyncio.gather(self.startup, return_exceptions=True)
             if self.read_channels is not None:

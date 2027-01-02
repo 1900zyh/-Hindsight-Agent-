@@ -14,7 +14,7 @@ const number = value => Number.isSafeInteger(value) && value > 0
 const pairToken = value => typeof value === 'string' && /^[\x21-\x7e]{1,256}$/.test(value)
 const deferred = () => { let resolve, reject; const promise = new Promise((ok, fail) => { resolve = ok; reject = fail }); return { promise, resolve, reject } }
 const clone = value => JSON.parse(JSON.stringify(value))
-const operations = new Set(['pending', 'prepare', 'qualify', 'observe', 'excluded', 'status', 'read', 'task'])
+const operations = new Set(['pending', 'prepare', 'qualify', 'observe', 'excluded', 'status', 'read', 'task', 'maintenance'])
 function parseFrame(line) {
   const value = JSON.parse(line, (_key, item) => {
     if (typeof item === 'number' && !Number.isFinite(item)) throw new Error('Nonfinite worker value')
