@@ -701,6 +701,7 @@ def run_suites(package, binaries, *, ui_root=None, ui_python=None, skip_m099=Fal
             results['pg_dsh_loader'] = optional_pool.submit(suite, 'pg_dsh_loader', args + ['tests_guard.pg_dsh_loader', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_isolated_factory'] = optional_pool.submit(suite, 'pg_dsh_isolated_factory', args + ['tests_guard.pg_dsh_isolated_factory', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
             results['pg_dsh_progress_entry'] = optional_pool.submit(suite, 'pg_dsh_progress_entry', args + ['tests_guard.pg_dsh_progress_entry', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
+            results['pg_dsh_correction_intent'] = optional_pool.submit(suite, 'pg_dsh_correction_intent', args + ['tests_guard.pg_dsh_correction_intent', '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve(strict=True)), '--dsh-sdk-root', str(dsh_sdk_root.resolve(strict=True))], env.copy())
         if codex_cli:
             results['codex_boundary'] = optional_pool.submit(codex_boundary, codex_cli, env.copy(), expected_cli=expected_cli)
             results['pg_codex_original'] = optional_pool.submit(codex_original, codex_cli, package, binaries, env.copy(), expected_cli)

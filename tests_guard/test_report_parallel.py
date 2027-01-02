@@ -9,7 +9,7 @@ HELPERS=('dsh_steps','dsh_owner_intake','task_execution_sdk','task_selection_sdk
 class OptionalParallel(unittest.TestCase):
  def run_fake(self,*,fail=False,ui=False):
   lock=threading.Lock();active=0;maximum=0;environments=[];seen=[];initial=[];preflight=[];first_three=threading.Barrier(3);entered=0;timed=[]
-  optional_names={'dsh_steps','dsh_owner_intake','task_execution_sdk','task_selection_sdk','owner_task_card_sdk','task_worker_sdk','codex_boundary','pg_codex_original','pg_codex_restart','pg_codex_app_restart','pg_codex_app_abrupt','pg_codex_interrupted','pg_codex_server_restart','pg_codex_fork','pg_codex_simultaneous','codex_native_child','codex_native_cancel','pg_codex_subtask_scope','pg_semantic_pages','pg_semantic_maintenance','pg_semantic_correction','pg_compact_reviewer','pg_dsh_owner_retain','pg_dsh_retain_control','pg_dsh_controller','pg_dsh_prepared','pg_dsh_lifecycle','pg_dsh_read','pg_dsh_multi','pg_dsh_loader','pg_dsh_isolated_factory','pg_dsh_progress_entry'}
+  optional_names={'dsh_steps','dsh_owner_intake','task_execution_sdk','task_selection_sdk','owner_task_card_sdk','task_worker_sdk','codex_boundary','pg_codex_original','pg_codex_restart','pg_codex_app_restart','pg_codex_app_abrupt','pg_codex_interrupted','pg_codex_server_restart','pg_codex_fork','pg_codex_simultaneous','codex_native_child','codex_native_cancel','pg_codex_subtask_scope','pg_semantic_pages','pg_semantic_maintenance','pg_semantic_correction','pg_compact_reviewer','pg_dsh_owner_retain','pg_dsh_retain_control','pg_dsh_controller','pg_dsh_prepared','pg_dsh_lifecycle','pg_dsh_read','pg_dsh_multi','pg_dsh_loader','pg_dsh_isolated_factory','pg_dsh_progress_entry','pg_dsh_correction_intent'}
   def execute(name,env):
    nonlocal active,maximum,entered
    if name in ('pg_recall','pg_pair','pg_prompt'):
@@ -54,7 +54,7 @@ class OptionalParallel(unittest.TestCase):
   self.assertEqual(len(environments),len({id(value)for value in environments}))
   return result,seen,initial
  def test_three_optional_workers_overlap_after_isolated_timed_groups(self):
-  result,seen,_=self.run_fake();self.assertEqual(len(seen),32);self.assertEqual(len(seen),len(set(seen)))
+  result,seen,_=self.run_fake();self.assertEqual(len(seen),33);self.assertEqual(len(seen),len(set(seen)))
   self.assertTrue(all(type(row)is dict and row['count']==1 for row in result.values()))
  def test_results_preserve_declared_dsh_then_cli_order(self):
   result,_,_=self.run_fake();keys=list(result);start=keys.index('dsh_steps')

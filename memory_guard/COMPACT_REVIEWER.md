@@ -12,6 +12,10 @@ CompactSemanticReviewer 可作为 SemanticPageHost 的 reviewer。可信启动�
 {"segments":[{"verdict":"supported","category":"deployment","evidence":[0]},{"verdict":"supported","category":"deployment","evidence":[0]}]}
 ~~~
 
+每个 supported 片段都必须提供一个或多个确实支持该完整片段的原件索引，标题与中性状态标题同样适用。没有合适原件时返回 unknown，不能以空引用声明 supported，也不能为了满足格式猜引用、借用其他片段或首轮的引用。两轮共享这条可信说明，原件类别、非空、不重复与索引范围仍由宿主校验。
+
+第 65 轮已保留一例合法多原件联合说明误拒。第二轮标题返回 supported 及空引用，正文引用有效，宿主因空引用拒绝。当前说明将已有引用要求显式传给模型，旧失败材料和拒绝规则保持原样。说明完善和脚本测试无法证明真实模型已消除该误拒，也无法证明通用语义准确性。
+
 示例的段数必须对应实际宿主分段数。verdict 为 unknown 或 contradicted 时整体拒绝，neutral 或其他类别、缺段、多段、额外字段、空引用、重复引用、布尔值或越界索引也拒绝。标题与结论必须获得模型明确判定，不会因属于标题而自动通过。
 
 宿主将成功回复展开成现有 semantic-page-decision-v1。原 input_binding、审核与规则版本、每段起止位置及原文、原件 source/version 和精确完整原件引用均由宿主从本次固定请求生成。每个引用的原件类别须匹配模型判定类别，完整覆盖检查继续由现有 SemanticPageHost.validate_review 执行。没有放宽原 Pages、候选校验或 current 的原件再读规则。
@@ -19,8 +23,8 @@ CompactSemanticReviewer 可作为 SemanticPageHost 的 reviewer。可信启动�
 ~~~python
 adapter = CompactSemanticReviewer(
     model=owned_async_model_callback,
-    reviewer_version='compact-dual-review-v5',
-    rules_version='semantic-dual-rules-v5',
+    reviewer_version='compact-dual-citation-v6',
+    rules_version='semantic-dual-citation-rules-v6',
 )
 # 在启动方既有的 SemanticPageHost 构造中传入 reviewer=adapter。
 # host 使用相同版本，并保留原先的 ledger、sources、授权与注册页绑定。

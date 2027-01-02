@@ -228,6 +228,7 @@ class DshSteps(unittest.TestCase):
             self.assertNotIn('pg_compact_reviewer', plain)
             self.assertNotIn('pg_dsh_isolated_factory', plain)
             self.assertNotIn('pg_dsh_progress_entry', plain)
+            self.assertNotIn('pg_dsh_correction_intent', plain)
             self.assertEqual(plain['node'].count('tests_guard/test_correction_progress_command.mjs'), 1)
             self.assertNotIn('pg_codex_subtask_scope',plain)
             self.assertEqual(plain['pg_lexical_candidates'],[sys.executable,'-B','-X','utf8','-m',
@@ -272,6 +273,9 @@ class DshSteps(unittest.TestCase):
                 '--dsh-sdk-root', str(root)])
             self.assertEqual(with_sdk['pg_dsh_progress_entry'], [sys.executable, '-B', '-X', 'utf8', '-m',
                 'tests_guard.pg_dsh_progress_entry', '--pg-bin', str(root), '--package', str(root),
+                '--dsh-sdk-root', str(root)])
+            self.assertEqual(with_sdk['pg_dsh_correction_intent'], [sys.executable, '-B', '-X', 'utf8', '-m',
+                'tests_guard.pg_dsh_correction_intent', '--pg-bin', str(root), '--package', str(root),
                 '--dsh-sdk-root', str(root)])
             self.assertEqual(task_sdk.call_args.args[:2], (root, root))
             self.assertEqual(with_sdk['task_execution_sdk'], {'count': 2})

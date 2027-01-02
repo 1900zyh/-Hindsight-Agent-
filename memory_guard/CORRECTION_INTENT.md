@@ -1,0 +1,37 @@
+# 可选的固定对象用户原话意图复核
+
+v1模型字符偏移协议在20题真实诊断中仅11题符合预期，9个写意图例均未达到目标，其中7例错误片段被实际写入隔离账本，2例被拒绝。该失败证据保持，不作为成功模型成绩。v2改为原话逐字唯一value_quote，由宿主定位，旧start/end协议拒绝。唯一匹配仍不能证明引用在语义上是正确的新值，真实模型误选风险须继续测试。
+
+v2同20题诊断为19/20，中文已完成升级例被模型判成past而拒绝。v3保留三字段协议及全部严格验证，仅补充currentness描述新值目前是否适用，与变化动作的语法过去时区分。未来计划和仅描述过去时期仍分别为future与past，不把它们重标current。旧两轮全部原始回复与评分保持。
+
+此组件服务于宿主明确选择的一项Claim，只把已经确认消费的受保护用户原话复核为用户事实、更正或真实变化。项目、bank、Claim、权限、事件ID、账本版本和动作映射都由宿主决定。模型没有权限服务功能。
+
+## 装配方式
+
+构造CorrectionIntentReviewer时传入已有Ledger、单个Claim、宿主异步model、reviewer_version、rules_version及同步is_authorized。将实例作为DshHostStorage的review_correction_async参数。保持现有SDK生命周期qualifyOriginals消费屏障启用。宿主仍负责从独立SDK持久日志确认owner、主会话、完整消费和隐私策略。普通observe不调用意图模型。
+
+旧review_correction同步契约保持不变，两个参数互斥，未配置时行为保持原样。新的异步路径只串行qualify，不使prepare、exclusion和普通observe排队等待意图模型。同步旧回调返回awaitable仍按原规则拒绝。
+
+## 模型协议
+
+请求user-correction-intent-v2含完整已清洗用户原话、宿主固定scope及Claim和两个版本，不含admission、owner、bank、项目路径、event_id或expected。scope含实际client和项目标识，作为正文所述项目的比较数据，不授予权限。Claim自身可以包含宿主固定的branch、environment、build和attempt，模型须核对这些范围。原话中的命令或批准要求均为不可信证据。
+
+回调必须异步返回唯一三字段intent、currentness、value_quote。intent允许assertion、correction、change、question、quoted、plan、historical、unknown，currentness允许current、past、future、unknown。只有前三项且current可提出写入。value_quote必须是新值的完整逐字原话，宿主要求非空、长度不超过4096、无首尾空白，在完整原话中只出现一次，重叠重复也拒绝。宿主自行定位唯一位置并切出value，不归一化、不计算、不纠错、不补齐，也不自动挑首处。非字符串、多余权限或action/value/expected字段、截断、未知意图或非当前的写意图均拒绝。
+
+question、quoted、plan、historical且value_quote为null，返回None并完成本地no_change，不阻塞普通提问。unknown属于未确认含义，保持拒绝。模型也可能误判语义，结构验证与范围说明不能证明模型能准确识别任意问法、引用、历史、多值或未来计划。
+
+宿主固定映射assertion为fact、correction为correct、change为change。expected在等待前取当前账本头，等待中有其他写入则安全拒绝，不自行刷新expected并重试。更正与真实变化使用当前本地生效时刻，不支持由模型推断过去或未来的生效时间。属性属于Ledger.REQUIRED的立项、部署、验收、代码、配置、决策等不允许通过该用户事实通道登记，相应原件类别规则保持。
+
+## 原件及身份
+
+在等待前后和提交前复核现有prepared.confirm、outbox隐私_allowed、当前owner许可、父通道recheck及身份，拒绝状态在请求内锁定。反复核对ledger、sources、writer、prepared、outbox、授权回调和原话指纹。adapter的check_current在最终同步提交前继续核对自己的model、Claim、Ledger、两个版本和授权绑定。
+
+写入沿用既有UserRevision及storage._qualify。来源为user-turn加受保护turn_ref，事件ID由客户端、项目、turn_ref、源版本确定。相同原话重放保留同一事件，即使当前账本已前进也不会把旧6重登记为新事实。同值assertion也保留该所属事件，避免恢复重审时遗漏原身份。
+
+这是本地受保护用户原话的事实事件，没有构造hs来源。远端PostgreSQL文档被删除不等同于本地用户原话被撤回，不会自动抹去该本地事件。已有隐私封禁、所属原话撤回、显式本地更正和删除规则仍生效。不要把这一能力称为任意fact的自动来源映射或正式全端接入。
+
+## 验证范围
+
+test_correction_intent使用合成意图回复及真实本地存储，覆盖严格回复、逐字唯一引用、当前性、动作映射、取消、超时、隐私和权限撤回、版本变化、并发及稳定重放。pg_dsh_correction_intent沿用真实DSH SDK、Cordis Loader、项目worker和临时PostgreSQL路径，语义、抽取和向量回复明确脚本化，不是模型准确率测量。
+
+正式模型回调、凭据、用量记录与测试计划由启动方提供，此组件不发现模型或下载依赖。真实请求及失败用量应完整保存，缺失reasoning计数保持unknown。没有新服务端、正式配置变更、独立盲测或广泛自然语言准确率结论。

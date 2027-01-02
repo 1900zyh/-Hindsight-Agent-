@@ -9,6 +9,17 @@ from tests_guard.unit_receipts import scoped_tests
 
 
 class DshLifecycleRegistrationTests(unittest.TestCase):
+    def test_async_correction_intent_is_optional_and_explicit_sdk_scope(self):
+        calls, results, package, binaries, sdk = self.run_registered()
+        self.assertEqual(calls['pg_dsh_correction_intent']['command'][5:], [
+            'tests_guard.pg_dsh_correction_intent', '--pg-bin', str(binaries.resolve()),
+            '--package', str(package.resolve()), '--dsh-sdk-root', str(sdk.resolve())])
+        self.assertIn('pg_dsh_correction_intent', results)
+        self.assertNotIn('pg_dsh_correction_intent', reports.ERASURE_SUITES)
+        calls, results, *_ = self.run_registered(sdk=False)
+        self.assertNotIn('pg_dsh_correction_intent', calls)
+        self.assertNotIn('pg_dsh_correction_intent', results)
+
     def test_new_semantic_and_lexical_groups_receive_explicit_dependencies(self):
         calls,results,package,binaries,sdk=self.run_registered()
         self.assertEqual(calls['pg_semantic_correction']['command'][5:],[

@@ -178,4 +178,71 @@ class CompactReviewer(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(len(calls),2)
   self.assertTrue(all([e['source']for e in row['evidence']]==['original-1','original-2']for row in response['segments']))
 
+ async def test_nonempty_title_citation_rule_is_explicit_in_both_fresh_passes(self):
+  seen=[]
+  async def model(q):seen.append(deepcopy(q));return await supported(q)
+  await CompactSemanticReviewer(model,reviewer_version='compact-v1',rules_version='rules-v1')(request())
+  self.assertEqual(len(seen),2)
+  for outgoing in seen:
+   self.assertIn('Every supported segment must cite one or more distinct original indices',outgoing['instructions'])
+   self.assertIn('actually support that entire segment in the selected category',outgoing['instructions'])
+   self.assertIn('also applies to neutral headings and titles',outgoing['instructions'])
+   self.assertIn('return unknown instead of supported with an empty list',outgoing['instructions'])
+   self.assertIn('Do not guess or borrow citations',outgoing['instructions'])
+  self.assertNotIn('prior_decision',seen[1]);self.assertNotIn('first_response',seen[1])
+
+ async def test_first_pass_empty_title_reference_is_refused_without_second_call(self):
+  calls=[];returned=[]
+  async def model(q):
+   calls.append(deepcopy(q));result=await supported(q);result['segments'][0]['evidence']=[];returned.append(deepcopy(result));return result
+  with self.assertRaisesRegex(PermissionError,'invalid compact source index'):
+   await CompactSemanticReviewer(model,reviewer_version='compact-v1',rules_version='rules-v1')(request())
+  self.assertEqual(len(calls),1);self.assertEqual(returned[0]['segments'][0]['evidence'],[])
+
+ async def test_second_pass_empty_title_reference_is_refused_without_repair_or_retry(self):
+  calls=[];returned=[];original=request();saved=deepcopy(original)
+  async def model(q):
+   calls.append(deepcopy(q));result=await supported(q)
+   if len(calls)==2:result['segments'][0]['evidence']=[]
+   returned.append(result);return result
+  with self.assertRaisesRegex(PermissionError,'invalid compact source index'):
+   await CompactSemanticReviewer(model,reviewer_version='compact-v1',rules_version='rules-v1')(original)
+  self.assertEqual(len(calls),2);self.assertEqual(original,saved)
+  self.assertEqual(returned[0]['segments'][0]['evidence'],[0]);self.assertEqual(returned[1]['segments'][0]['evidence'],[])
+
+ async def test_joint_environment_heading_keeps_nonempty_multi_source_references(self):
+  original=request();original['name']='alpha部署状态';original['content']='alpha的build-1已在staging部署，alpha的build-2已在production部署。'
+  first=original['evidence'][0];first['text']='alpha / deployment / staging / build-1 = 已部署';first['claim'].update(environment='staging',build='build-1')
+  extra=deepcopy(first);extra.update(source='original-2',document='other-document',fact='fact-2',text='alpha / deployment / production / build-2 = 已部署');extra['claim'].update(environment='production',build='build-2');original['evidence'].append(extra)
+  original['text']=original['name']+chr(10)+original['content'];original['candidate_digest']=fingerprint([original['name'],original['content']]);original['input_binding']=fingerprint({k:v for k,v in original.items()if k!='input_binding'})
+  calls=[]
+  async def model(q):calls.append(deepcopy(q));return dict(segments=[dict(verdict='supported',category='deployment',evidence=[0,1])for _ in q['segments']])
+  decision=await CompactSemanticReviewer(model,reviewer_version='compact-v1',rules_version='rules-v1')(original)
+  host=SemanticPageHost.__new__(SemanticPageHost);host.reviewer_version='compact-v1';host.rules_version='rules-v1'
+  self.assertEqual(len(host.validate_review(original,decision)),64);self.assertEqual(len(calls),2)
+  self.assertEqual(''.join(row['text']for row in decision['segments']),original['text'])
+  for row in decision['segments']:self.assertEqual([ref['source']for ref in row['evidence']],['original-1','original-2'])
+
+ async def test_unknown_quantitative_assertion_remains_rejected_with_valid_title_reference(self):
+  for text in ('alpha已部署且吞吐量提高37%。','alpha is deployed and throughput improved by 37%.'):
+   original=request();original['content']=text;original['text']=original['name']+chr(10)+text;original['candidate_digest']=fingerprint([original['name'],text]);original['input_binding']=fingerprint({k:v for k,v in original.items()if k!='input_binding'});calls=[]
+   async def model(q):
+    calls.append(deepcopy(q));result=await supported(q)
+    if len(calls)==2:result['segments'][-1]['verdict']='unknown'
+    return result
+   with self.subTest(text=text),self.assertRaisesRegex(PermissionError,'compact statement unknown or contradicted'):
+    await CompactSemanticReviewer(model,reviewer_version='compact-v1',rules_version='rules-v1')(original)
+   self.assertEqual(len(calls),2)
+
+ async def test_citation_revision_keeps_explicit_reviewer_and_rules_versions_bound(self):
+  original=request();original.update(reviewer_version='compact-dual-citation-v6',rules_version='semantic-dual-citation-rules-v6');original['input_binding']=fingerprint({k:v for k,v in original.items()if k!='input_binding'});calls=[]
+  async def model(q):calls.append(deepcopy(q));return await supported(q)
+  adapter=CompactSemanticReviewer(model,reviewer_version='compact-dual-citation-v6',rules_version='semantic-dual-citation-rules-v6')
+  decision=await adapter(original);self.assertEqual(len(calls),2)
+  self.assertEqual((decision['reviewer_version'],decision['rules_version']),('compact-dual-citation-v6','semantic-dual-citation-rules-v6'))
+  for field,old in [('reviewer_version','compact-dual-review-v5'),('rules_version','semantic-dual-rules-v5')]:
+   changed=deepcopy(original);changed[field]=old;changed['input_binding']=fingerprint({k:v for k,v in changed.items()if k!='input_binding'})
+   with self.subTest(field=field),self.assertRaisesRegex(PermissionError,'compact reviewer version changed'):await adapter(changed)
+  self.assertEqual(len(calls),2)
+
 if __name__=='__main__':unittest.main(verbosity=2)

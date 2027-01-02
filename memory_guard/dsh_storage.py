@@ -23,6 +23,7 @@ _DESCRIPTOR = {'sequence', 'turn_id', 'source_version', 'admission', 'message_di
 _OBSERVATION = _DESCRIPTOR | {'state', 'text', 'durable', 'session_id', 'publicRead',
                              'observed_sequence', 'eventCount', 'inheritedEventCount'}
 _SOURCE = {field.name for field in fields(HostTurn)}
+_UNREVIEWED = object()
 
 
 @dataclass(frozen=True)
@@ -61,17 +62,28 @@ class DshHostStorage:
     of the confirmed sanitized original. Return one UserRevision, or None only
     when the review establishes that no local revision is needed. Unresolved
     meaning or scope must raise so the lifecycle cannot confirm qualification.
+
+    Alternatively review_correction_async(turn, admission, recheck=...) may
+    asynchronously review that same confirmed original. Only this optional
+    path is serialized separately. Prepare, privacy and ordinary observation
+    keep their existing behavior. A callable check_current on the async owner
+    is pinned and rechecked before the final synchronous local commit.
     """
 
     def __init__(self, ledger, sources, *, bank_id, scope_identity, is_authorized,
-                 review_correction=None):
+                 review_correction=None, review_correction_async=None):
         if not isinstance(ledger, Ledger) or ledger.scope.client != 'dsh':
             raise ValueError('expected a DSH project ledger')
         if not callable(is_authorized):
             raise ValueError('expected a live admission authorization lookup')
         if review_correction is not None and not callable(review_correction):
             raise ValueError('expected trusted synchronous correction review')
+        if (review_correction_async is not None and not callable(review_correction_async) or
+                review_correction_async is not None and review_correction is not None):
+            raise ValueError('expected one explicit correction reviewer')
         self._review_correction = review_correction
+        self._review_correction_async = review_correction_async
+        self._review_sources = sources
         self.scope = ledger.scope
         self.bank = identifier(bank_id)
         self.scope_identity = identifier(scope_identity)
@@ -80,6 +92,7 @@ class DshHostStorage:
         self._authorize = is_authorized
         self._closed = False
         self._serial = asyncio.Lock()
+        self._review_serial = asyncio.Lock()
         # GuardedRetain checks the independently supplied engine scope/bank.
         self.writer = GuardedRetain(ledger, sources, bank_id=self.bank)
         with PrivacyStore(self.policy, 'dsh'):
@@ -225,6 +238,10 @@ class DshHostStorage:
         if turn is None or not check():
             return dict(status='blocked', reason='original_unverified', stored=False)
         if op == 'qualify':
+            if self._review_correction_async is not None:
+                async with self._review_serial:
+                    return await self._qualify_async(turn, admission, check, lambda: self.prepared.confirm(
+                        payload['turn_id'], observation, recheck=check) == turn)
             return self._qualify(turn, admission, check, lambda: self.prepared.confirm(
                 payload['turn_id'], observation, recheck=check) == turn)
         receipt = self.outbox.enqueue(turn, recheck=check)
@@ -236,7 +253,41 @@ class DshHostStorage:
             return dict(status='review', reason='host_changed', stored=False)
         return dict(receipt, stored=stored)
 
-    def _qualify(self, turn, admission, check, revalidate):
+    async def _qualify_async(self, turn, admission, check, revalidate):
+        reviewer = self._review_correction_async
+        pinned = fingerprint(asdict(turn))
+        def authority():
+            sources=self._review_sources
+            return (id(self.ledger),id(sources),id(self.prepared),id(self.outbox),id(self.writer),id(self._authorize),id(self._review_serial),
+                fingerprint(asdict(self.scope)),self.bank,self.scope_identity,self.policy,
+                fingerprint(asdict(self.ledger.scope)),self.ledger.path.resolve(),
+                fingerprint(asdict(sources.scope)),sources.bank,id(sources.engine),id(sources.request),
+                getattr(reviewer,'check_current',None),
+                self.prepared.confirm,self.outbox._allowed)
+        binding=authority()
+        allowed = True
+        def current():
+            nonlocal allowed
+            allowed = (allowed and authority()==binding and self._review_correction_async is reviewer and check() and
+                fingerprint(asdict(turn)) == pinned and turn.record and not turn.withdrawn and
+                self.outbox._allowed(turn, check) and revalidate())
+            live_review=getattr(reviewer,'check_current',None)
+            if allowed and live_review is not None:
+                allowed=_permitted(live_review)
+            allowed = (allowed and authority()==binding and self._review_correction_async is reviewer and
+                fingerprint(asdict(turn))==pinned)
+            return allowed
+        if not current():
+            raise PermissionError('current original review unavailable')
+        result = reviewer(turn, dict(admission), recheck=current)
+        if not isawaitable(result):
+            raise TypeError('expected asynchronous correction review')
+        reviewed = await result
+        if not current():
+            raise PermissionError('original changed during asynchronous review')
+        return self._qualify(turn, admission, current, revalidate, reviewed=reviewed)
+
+    def _qualify(self, turn, admission, check, revalidate, *, reviewed=_UNREVIEWED):
         """Commit reviewed local meaning without calling the engine.
 
         The lifecycle awaits this local stage before allowing the next read.
@@ -244,11 +295,12 @@ class DshHostStorage:
         Repeating the exact turn and review preserves the same ledger event.
         """
         base = dict(turn_id=turn.turn_id, source_version=turn.version, stored=False)
-        if self._review_correction is None:
+        if reviewed is _UNREVIEWED and self._review_correction is None:
             return dict(base, status='not_configured', qualified=True, changed=False)
         if not check():
             return dict(base, status='blocked', qualified=False, reason='host_changed')
-        reviewed = self._review_correction(turn, dict(admission))
+        if reviewed is _UNREVIEWED:
+            reviewed = self._review_correction(turn, dict(admission))
         if isawaitable(reviewed):
             if iscoroutine(reviewed):
                 reviewed.close()
