@@ -140,7 +140,7 @@ class RouteAdapters(unittest.TestCase):
             shutil.copyfile(ROOT / source, home / target)
         worker = home / 'worker.py'
         shutil.copyfile(__file__, worker)
-        env = {k: v for k, v in os.environ.items() if k.upper() in ('WINDIR', 'SYSTEMROOT', 'PATH', 'COMSPEC')}
+        env = {k: v for k, v in os.environ.items() if k.upper() in ('WINDIR', 'SYSTEMROOT', 'PATH', 'COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
         env.update({k: str(home) for k in ('USERPROFILE', 'HOME', 'TEMP', 'TMP', 'LOCALAPPDATA', 'APPDATA')})
         env.update(PYTHON_DOTENV_DISABLED='1', NO_PROXY='*', HINDSIGHT_API_LLM_MAX_RETRIES='0',
                    HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei', HINDSIGHT_API_RERANKER_PROVIDER='rrf',

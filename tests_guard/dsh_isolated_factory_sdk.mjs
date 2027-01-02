@@ -1,3 +1,4 @@
+import { testSocketEnv, testWorkerFile } from './windows_test_sockets.mjs'
 // Two real primary SDK sessions share one staged public controller and worker.
 // The resumed A Agent retains A's original session ID. All data is synthetic.
 import assert from 'node:assert/strict'
@@ -45,7 +46,7 @@ try {
   for (const path of [cwdA, cwdB, home]) mkdirSync(path, { recursive: true })
   const config = join(home, 'synthetic.json')
   process.chdir(root)
-  process.env = { SYSTEMROOT: initialEnv.SYSTEMROOT, WINDIR: initialEnv.WINDIR, PATH: initialEnv.PATH,
+  process.env={...testSocketEnv({}), SYSTEMROOT: initialEnv.SYSTEMROOT, WINDIR: initialEnv.WINDIR, PATH: initialEnv.PATH,
     HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: root, TMP: root, TMPDIR: root,
     HINDSIGHT_CONFIG: config, MEMORY_GUARD_HOME: home, MEMORY_GUARD_ENABLED: '1' }
   globalThis.fetch = Socket.prototype.connect = () => { receipt.networkAttempts++; throw new Error('Fixture network prohibited') }
@@ -192,7 +193,7 @@ try {
     } finally { await handle.close() }
   }
   const workerRoot=join(root,'actual-worker');mkdirSync(workerRoot,{recursive:true})
-  const env={}
+  const env=testSocketEnv({})
   for(const key of ['SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC'])if(initialEnv[key])env[key]=initialEnv[key]
   for(const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP'])env[key]=workerRoot
   const manifest=join(workerRoot,'trusted-sources.json')

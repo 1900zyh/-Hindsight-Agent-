@@ -9,6 +9,22 @@ from tests_guard.unit_receipts import scoped_tests
 
 
 class DshLifecycleRegistrationTests(unittest.TestCase):
+    def test_task_projection_is_registered_once_with_structured_completion_and_optional_sdk(self):
+        calls, results, package, binaries, sdk = self.run_registered()
+        self.assertEqual(calls['pg_dsh_task_projection']['command'], [
+            reports.sys.executable, '-B', '-X', 'utf8', '-m', 'tests_guard.pg_dsh_task_projection',
+            '--pg-bin', str(binaries.resolve()), '--package', str(package.resolve()),
+            '--dsh-sdk-root', str(sdk.resolve())])
+        self.assertEqual(list(calls).count('pg_dsh_task_projection'), 1)
+        self.assertIn('pg_dsh_task_projection', results)
+        self.assertIn('pg_dsh_task_projection', reports.STRUCTURED_PG_SUITES)
+        self.assertNotIn('pg_dsh_task_projection', reports.ERASURE_SUITES)
+        for use_sdk in (False, True):
+            calls, results, *_ = self.run_registered(sdk=use_sdk)
+            self.assertEqual(calls['node']['command'].count('tests_guard/test_dsh_task_projection.mjs'), 1)
+            self.assertEqual('pg_dsh_task_projection' in results, use_sdk)
+            self.assertEqual('pg_dsh_task_projection' in calls, use_sdk)
+
     def test_latest_progress_is_registered_once_with_fixed_dependencies_and_optional_sdk(self):
         calls, results, package, binaries, sdk = self.run_registered()
         self.assertEqual(calls['pg_dsh_latest_progress']['command'], [

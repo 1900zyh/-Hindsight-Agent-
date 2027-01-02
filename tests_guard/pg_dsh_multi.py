@@ -33,7 +33,7 @@ class DshMulti(pg_reprocess.Reprocess):
         projects = dict(a=self.scope.project, b=str(uuid4()))
         banks = dict(a=self.bank, b=projects['b'])
         environment = {key: value for key, value in os.environ.items()
-            if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC'}}
+            if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         environment.update({key: str(root) for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')})
         storages, ledgers, traces = {}, {}, []
         current_permission = dict(a=True, b=True)

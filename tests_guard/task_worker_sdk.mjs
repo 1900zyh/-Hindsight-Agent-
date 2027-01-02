@@ -1,3 +1,4 @@
+import { testSocketEnv, testWorkerFile } from './windows_test_sockets.mjs'
 import assert from 'node:assert/strict'
 
 import {mkdirSync,readFileSync,writeFileSync,existsSync} from 'node:fs'
@@ -59,10 +60,10 @@ try{
  const {SessionController}=await import(pathToFileURL(staged.output).href)
  const opened=await ctx.agents.create({meta:{cwd},agentOptions:{provider:'fixture',model:'scripted'}});agent=opened.agent
  const workerRoot=join(root,'actual-worker');mkdirSync(workerRoot)
- const env={}
+ const env=testSocketEnv({})
  for(const key of ['SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC'])if(process.env[key])env[key]=process.env[key]
  for(const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP'])env[key]=workerRoot
- worker=createProjectWorker({pythonExecutable:python,workerFile:join(repo,'memory_guard/dsh_worker.py'),bootstrap,cwd:workerRoot,env,
+ worker=createProjectWorker({pythonExecutable:python,workerFile:testWorkerFile(repo,join(repo,'memory_guard/dsh_worker.py')),bootstrap,cwd:workerRoot,env,
   binding:{client:'dsh',project:'card-fixture',bank:'card-bank',scope_identity:'worker-card-scope'},options:{root:workerRoot,repository:repo,session:agent.id},timeoutMs:15000,
   authorizeRequest({operation,payload}){
    const boundary=existsSync(join(workerRoot,'final-submit-ready'))

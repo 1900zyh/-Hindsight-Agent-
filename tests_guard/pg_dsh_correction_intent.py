@@ -22,12 +22,12 @@ class DshIntent(pg_reprocess.Reprocess):
         repository = Path(__file__).resolve().parents[1]
         config = root / 'trusted-worker-config.json'
         config.write_text(json.dumps(dict(pythonExecutable=sys.executable,
-            workerFile=str(repository / 'memory_guard/dsh_worker.py'),
+            workerFile=str(repository/('tests_guard/bounded_worker.py' if os.environ.get('MEMORY_GUARD_TEST_SOCKETPAIR') == 'bounded-v1' else 'memory_guard/dsh_worker.py')),
             bootstrap=str(repository / 'tests_guard/dsh_intent_engine.py'),
             repository=str(repository), label='real-temporary-hindsight-scripted-dependencies',
             options=dict(settings=self.database[1]))), encoding='utf8')
         environment = {key: value for key, value in os.environ.items()
-                       if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP'}}
+                       if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         command = ['node', str(repository / 'tests_guard/dsh_loader_worker_sdk.mjs'),
             str(root), str(self.package), str(self.sdk), str(repository), self.bank, self.bank, str(config)]
         child = await asyncio.create_subprocess_exec(*command, cwd=repository, env=environment,

@@ -476,7 +476,7 @@ def run_isolated(case, description):
     options = parser.parse_args()
     if getattr(options, 'dsh_sdk_root', None):
         case.dsh_sdk_root = options.dsh_sdk_root.resolve(strict=True)
-    keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'COMSPEC', 'TEMP', 'TMP', 'LANG', 'LC_ALL'}
+    keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'COMSPEC', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'MEMORY_GUARD_TEST_SOCKETPAIR'}
     environment = {k: v for k, v in os.environ.items() if k.upper() in keep}
     environment.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei', HINDSIGHT_API_RERANKER_PROVIDER='rrf',
                        HINDSIGHT_API_RECALL_TRACE_RERANKER_PROVIDER='true', HF_HUB_OFFLINE='1',

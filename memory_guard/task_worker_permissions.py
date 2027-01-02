@@ -40,7 +40,7 @@ class TaskWorkerBindings:
             raise TypeError('expected a fixed actual task selection host')
         object.__setattr__(self,'_host',self.host)
         object.__setattr__(self,'_methods',tuple(getattr(self.host,name,None)for name in
-            ('receive','propose_selected','request','approve_card','close')))
+            ('receive','view','propose_selected','request','approve_card','close')))
         object.__setattr__(self,'_store',self.host.store)
         object.__setattr__(self,'_path',self.host.store.path)
         object.__setattr__(self,'_scope',(self.host.store.client,self.host.store.project))
@@ -51,7 +51,7 @@ class TaskWorkerBindings:
     def current(self):
         host=self.host
         return (host is self._host and
-                tuple(getattr(host,name,None)for name in ('receive','propose_selected','request','approve_card','close'))==self._methods and
+                tuple(getattr(host,name,None)for name in ('receive','view','propose_selected','request','approve_card','close'))==self._methods and
                 not host.closed and host.store is self._store and host.store.path==self._path and
                 (host.store.client,host.store.project)==self._scope and host.session==self._session and
                 all(getattr(host,name)is callback for name,callback in zip(
@@ -66,7 +66,7 @@ async def dispatch_task_call(runtime,binding,payload):
             set(payload)!={'operation','input'}or type(payload['input'])is not dict):
         raise ValueError('expected a fixed task operation and exact input')
     operation,value=payload['operation'],payload['input']
-    if operation not in('receive','propose','approve','start','continue'):
+    if operation not in('receive','view','propose','approve','start','continue'):
         raise ValueError('unsupported task operation')
     if operation=='receive':
         if set(value)!={'session','turn','source','text','reply_to'}:
@@ -88,6 +88,7 @@ async def dispatch_task_call(runtime,binding,payload):
         token=_CURRENT_CHECK.set(current)
         try:
             if operation=='receive':result=host.receive(event)
+            elif operation=='view':result=host.view()
             elif operation=='propose':result=host.propose_selected(value['question'])
             elif operation=='approve':result=host.approve_card(event,recheck=current)
             else:result=host.request(operation,recheck=current)

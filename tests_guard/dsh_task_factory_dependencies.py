@@ -74,7 +74,7 @@ async def create_tasks(storage,options,*,is_authorized):
             starts.append(operation)
             code="import sys,json;from pathlib import Path;assert sys.stdin.readline().strip()=='finish';Path('result.json').write_text(json.dumps(dict(operation=sys.argv[1],sum=42)))"
             child=subprocess.Popen([getattr(sys,'_base_executable',sys.executable),'-I','-B','-c',code,operation],cwd=root,
-                env={k:v for k,v in os.environ.items()if k.upper()in('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP')},
+                env={k:v for k,v in os.environ.items()if k.upper()in('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')},
                 stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             (root/'owned-child.pid').write_text(str(child.pid))
         execution=TaskExecutionHost(store,binding,submit=submit,observe=observe,live_environment=environment)

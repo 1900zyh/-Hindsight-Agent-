@@ -88,7 +88,12 @@ export async function apply(ctx) {
           return capability.read(scope, operation, query ?? '', options)
         }, { isAuthorized: execution => {
           try { current(); return sync(() => capability.isReadAuthorized(execution)) === true } catch { return false }
-        }, onPairClosed: execution => {
+        }, ...(typeof capability.taskProjection === 'function' ? { taskProjection: async (step, message) => {
+          current()
+          await lifecycle.beforeRead({ signal: step.signal })
+          current()
+          return capability.taskProjection(step, message)
+        } } : {}), onPairClosed: execution => {
           if (typeof capability.onPairClosed === 'function') sync(() => capability.onPairClosed(execution))
         } })
         registry.set(key, { agent, capability, lifecycle, channel })

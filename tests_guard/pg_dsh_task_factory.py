@@ -8,7 +8,7 @@ class TaskFactoryPG(Reprocess):
   repo=Path(__file__).resolve().parents[1];root=self.database[0].parent/'task-factory-sdk';root.mkdir();settings=root/'settings.json';settings.write_text(json.dumps(self.database[1]))
   scenarios=[]
   for mode in ['revoke-final','invalidate-final','allowed']:
-   folder=root/mode;folder.mkdir();env={k:v for k,v in os.environ.items()if k.upper()in('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP')}
+   folder=root/mode;folder.mkdir();env={k:v for k,v in os.environ.items()if k.upper()in('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
    child=await asyncio.create_subprocess_exec('node',str(repo/'tests_guard/dsh_task_factory_sdk.mjs'),str(folder),str(self.sdk),str(repo),sys.executable,str(repo/'tests_guard/dsh_task_factory_bootstrap.py'),mode,str(settings),cwd=repo,env=env,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
    try:out,error=await asyncio.wait_for(child.communicate(),100)
    finally:

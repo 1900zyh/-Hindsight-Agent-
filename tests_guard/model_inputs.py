@@ -73,7 +73,7 @@ def pair(root, index, arm):
         # context to any caller, and restrict the subprocess to a temporary home.
         project = home / scope.project
         project.mkdir()
-        env = {k: v for k, v in os.environ.items() if k.upper() in ('PATH', 'WINDIR', 'SYSTEMROOT', 'TEMP', 'TMP')}
+        env = {k: v for k, v in os.environ.items() if k.upper() in ('PATH', 'WINDIR', 'SYSTEMROOT', 'TEMP', 'TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
         env.update(MEMORY_GUARD_HOME=str(home), MEMORY_GUARD_PYTHON=sys.executable,
                    MEMORY_GUARD_ENABLED='1', HINDSIGHT_CONFIG=str(home / 'isolated.json'))
         harness = """

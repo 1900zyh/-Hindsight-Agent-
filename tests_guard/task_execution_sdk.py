@@ -37,7 +37,7 @@ def main():
   binding=TaskRunBinding(task_id='verify',action='run',version=proposal['version'],revision=1,
    operation_id='sdk-owned-operation',session='owner',environment=live,phase='执行校验',running_progress='正在运行',
    passed_progress='计算通过',failed_progress='计算失败',next_phase='复核结果',next_step='读取计算报告',failure_next_step='核对失败报告')
-  env={k:v for k,v in os.environ.items() if k.upper() in ('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC')}
+  env={k:v for k,v in os.environ.items() if k.upper() in ('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
   for key in ('HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','TMPDIR'):env[key]=str(root)
   owned={};starts=[];operations=[]
   executable=getattr(sys,'_base_executable',sys.executable) if os.name=='nt' else sys.executable

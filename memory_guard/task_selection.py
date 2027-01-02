@@ -10,7 +10,8 @@ from threading import Lock
 import inspect
 
 from .ledger import Scope
-from .tasks import TaskStore, _check, _selector
+from .tasks import TaskStore, _check, _selector, _excluded
+from .ledger import encode, fingerprint
 from .task_resume import TaskResumeRequest, _resume, _project
 from .task_execution import TaskExecutionHost, clone
 
@@ -102,6 +103,65 @@ class TaskSelectionHost:
         observations=[]
         result=_resume(self.store,query,request,live,None,observations)
         return result,_project(result,live)
+
+    def _view_state(self):
+        # Read all scoped heads. Updating a sibling need not change max revision.
+        if not self.store.path.is_file():
+            return fingerprint(['missing', self.store.scope])
+        with self.store._db(timeout=.3) as db:
+            heads=[]
+            for row in db.execute('SELECT * FROM task_events WHERE scope=? AND rowid IN '
+                    '(SELECT MAX(rowid) FROM task_events WHERE scope=? GROUP BY task) ORDER BY task',
+                    (self.store.scope,self.store.scope)):
+                task=row['task']
+                current=db.execute('SELECT event,revision,snapshot,recorded FROM task_events '
+                    'WHERE scope=? AND task=? AND revision IS NOT NULL ORDER BY revision DESC LIMIT 1',
+                    (self.store.scope,task)).fetchone()
+                refs=[tuple(r)for r in db.execute('SELECT event,ref,excluded(ref) FROM task_origins '
+                    'WHERE scope=? AND task=? ORDER BY event,ref',(self.store.scope,task))]
+                heads.append([dict(row),dict(current)if current is not None else None,
+                    bool(_excluded(db,self.store.scope,task)),refs])
+            leases=[dict(row)for row in db.execute('SELECT * FROM task_leases WHERE scope=? ORDER BY task',
+                (self.store.scope,))]
+        return fingerprint([self.store.scope,heads,leases])
+
+    @one_session_call
+    def view(self):
+        """Project the attested input without receiving or executing anything.
+
+        The opaque revision binds scoped event heads, privacy, environment,
+        current input, selection, lease and observed run evidence.
+        """
+        event=self.last_input
+        if type(event)is not TaskUserInput:
+            raise PermissionError('no attested task input for this session')
+        event_snapshot=encode(event.__dict__)
+        selected=self.selected
+        live=self._event(event)
+        before=self._view_state()
+        observations=[]
+        request=TaskResumeRequest(scope=Scope(self.store.client,self.store.project),task_id=selected,
+            session=self.session,environment=live,probe=self.probe)
+        result=_resume(self.store,event.text,request,live,None,observations)
+        row=_project(result,live)
+        from .task_runtime_view import runtime_view
+        observation=runtime_view(result,live,observations)
+        if observation is not None:
+            row['运行观察']=observation
+        projection_snapshot=encode([live,result,observations,row])
+        # Complete the final trusted environment/policy callbacks before
+        # re-reading store state and plain local selection/input identities.
+        final_live=self._event(event)
+        after=self._view_state()
+        if (before!=after or self.last_input is not event or encode(event.__dict__)!=event_snapshot or
+                self.selected!=selected or encode(final_live)!=encode(live) or
+                encode([live,result,observations,row])!=projection_snapshot):
+            raise PermissionError('task projection changed during read')
+        if len(encode(row).encode())>1800:
+            raise ValueError('task projection exceeds bounded context')
+        identity=dict(session=event.session,turn=event.turn,source=event.source)
+        revision=fingerprint([after,selected,event_snapshot,final_live,result.get('lease'),observations,row])
+        return clone(dict(status=result['status'],execute=False,view=row,revision=revision,input=identity))
 
     @one_session_call
     def receive(self,event):

@@ -54,7 +54,7 @@ async def run(config, phase, launch_nonce):
             options = dict(root=str(root), sdk=config['sdk'], upstream=config['package'],
                 repo=config['repo'], project=scope.project, phase=phase, kind=kind, launchNonce=str(uuid4()))
             environment = {key: value for key, value in os.environ.items()
-                           if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC'}}
+                           if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
             environment.update({key: str(root) for key in ('HOME', 'USERPROFILE', 'APPDATA',
                 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')})
             runtime = DshHostRuntime(storage, node_executable=Path(shutil.which('node')).resolve(),

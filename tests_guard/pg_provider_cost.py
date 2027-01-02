@@ -183,7 +183,7 @@ def run_probe(pg_bin, callback, output, *, source_files, provider_identity, coll
     """Run new explicit provider experiment, retaining failures in new files."""
     capture=CostCapture(source_files,provider_identity,collector,settings,callback,output,check_source=check_source,simulated=simulated)
     rows=[];log=StringIO();result=None
-    keep={'SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP','LANG','LC_ALL'}
+    keep={'SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP','LANG','LC_ALL', 'MEMORY_GUARD_TEST_SOCKETPAIR'}
     env={key:value for key,value in os.environ.items()if key.upper()in keep}
     env.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei',HINDSIGHT_API_RERANKER_PROVIDER='rrf',
                HINDSIGHT_API_MIGRATION_CONCURRENCY='1',HINDSIGHT_API_MIGRATION_ISOLATION='false',

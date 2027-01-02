@@ -29,7 +29,7 @@ class DshRead(pg_reprocess.Reprocess):
         checkout.mkdir()
         repo = Path(__file__).resolve().parents[1]
         environment = {key: value for key, value in os.environ.items()
-                       if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP'}}
+                       if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         identity = await asyncio.create_subprocess_exec('node',
             str(repo / 'memory_guard/bridge/identity.mjs'), 'dsh', self.scope.project, str(checkout),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=repo, env=environment,

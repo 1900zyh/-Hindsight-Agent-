@@ -34,7 +34,7 @@ def _absolute_adapter(source, repository):
 
 def _run_case(*, runner, repository, cli, package, output_root, adapter, label, expected_cli_version, expected_cli_sha256):
     environment = {key: value for key, value in os.environ.items()
-                   if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP'}}
+                   if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
     command = [
         sys.executable, '-I', '-B', '-X', 'utf8', str(runner), '--repository', str(repository), '--cli', str(cli), '--package', str(package),
         '--adapter', str(adapter), '--output-root', str(output_root), '--run-id', label,

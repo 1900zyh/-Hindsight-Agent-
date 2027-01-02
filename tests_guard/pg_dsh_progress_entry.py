@@ -13,10 +13,10 @@ class ProgressEntryPG(Reprocess):
         root=self.database[0].parent/'progress-sdk';root.mkdir()
         repo=Path(__file__).resolve().parents[1];config=root/'startup.json'
         config.write_text(json.dumps(dict(pythonExecutable=sys.executable,
-            workerFile=str(repo/'memory_guard/dsh_worker.py'),bootstrap=str(repo/'tests_guard/dsh_progress_bootstrap.py'),
+            workerFile=str(repo/('tests_guard/bounded_worker.py' if os.environ.get('MEMORY_GUARD_TEST_SOCKETPAIR') == 'bounded-v1' else 'memory_guard/dsh_worker.py')),bootstrap=str(repo/'tests_guard/dsh_progress_bootstrap.py'),
             engineFactory=str(repo/'tests_guard/dsh_isolated_engine_fixture.py'),progress=True,autoReview=False,
             options=dict(settings=self.database[1]),label='progress-scripted-engine')),encoding='utf8')
-        env={k:v for k,v in os.environ.items()if k.upper()in('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP')}
+        env={k:v for k,v in os.environ.items()if k.upper()in('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
         child=await asyncio.create_subprocess_exec('node',str(repo/'tests_guard/dsh_progress_sdk.mjs'),
             str(root),str(self.package),str(self.sdk),str(repo),self.bank,self.bank,str(config),cwd=repo,env=env,
             stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,

@@ -153,7 +153,7 @@ class DeleteRestore(pg_erasure.OnlineErasure):
         args.extend(['--exit-on-error', '--single-transaction', self.dump] if restore else
                     ['--format=custom', '--file', self.dump])
         env = {k: v for k, v in os.environ.items() if k.upper() in
-               {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE'}}
+               {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         auth = self.root / 'pgpass'
         with auth.open('x', encoding='ascii') as f:
             auth.chmod(0o600)

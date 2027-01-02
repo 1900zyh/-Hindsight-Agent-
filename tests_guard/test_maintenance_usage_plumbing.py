@@ -183,7 +183,7 @@ print(json.dumps(dict(case=case,synthetic_events=True,provider_calls=0,engine_co
 
 class UsagePlumbingTests(unittest.TestCase):
     def run_case(self,case):
-        keep={'SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP','HOME','USERPROFILE','APPDATA','LOCALAPPDATA'}
+        keep={'SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP','HOME','USERPROFILE','APPDATA','LOCALAPPDATA', 'MEMORY_GUARD_TEST_SOCKETPAIR'}
         env={k:v for k,v in os.environ.items() if k.upper() in keep}
         env.update(PYTHON_DOTENV_DISABLED='1',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
         run=subprocess.run([sys.executable,'-I','-B','-X','utf8','-c',SCRIPT,str(REPOSITORY),case],

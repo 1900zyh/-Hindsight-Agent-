@@ -46,7 +46,7 @@ class DshRetainControl(pg_reprocess.Reprocess):
         root.mkdir()
         repo = Path(__file__).resolve().parents[1]
         env = {key: value for key, value in os.environ.items()
-               if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC'}}
+               if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         env.update({key: str(root) for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')})
         child = await asyncio.create_subprocess_exec(
             'node', str(Path(__file__).with_name('dsh_retain_control_sdk.mjs')),

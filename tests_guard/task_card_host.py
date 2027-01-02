@@ -31,7 +31,7 @@ def main():
     executable=getattr(sys,'_base_executable',sys.executable)
     child=subprocess.Popen([executable,'-I','-B','-c',code,operation],cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
    execution=TaskExecutionHost(store,binding,submit=submit,observe=observe,live_environment=lambda:dict(live));executions[task['task_id']]=execution;return execution
-  env={k:v for k,v in os.environ.items()if k.upper()in('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP')}
+  env={k:v for k,v in os.environ.items()if k.upper()in('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
   for key in ('HOME','USERPROFILE','APPDATA','LOCALAPPDATA'):env[key]=str(root)
   node=subprocess.Popen(['node',str(HERE/'task_card_sdk.mjs'),str(root),str(sdk),str(REPO)],cwd=REPO,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf8',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
   receipt=None

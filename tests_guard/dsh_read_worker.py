@@ -77,7 +77,7 @@ async def run(config):
         return reader
 
     environment = {key: value for key, value in os.environ.items()
-                   if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC'}}
+                   if key.upper() in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
     environment.update({key: str(home) for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA')})
     environment.update({key: str(root) for key in ('TEMP', 'TMP', 'TMPDIR')})
     resume_session_id = None

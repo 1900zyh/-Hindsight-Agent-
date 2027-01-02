@@ -104,7 +104,7 @@ class DshHostTests(unittest.IsolatedAsyncioTestCase):
 
     def make_runtime(self, **changes):
         env = {key: value for key, value in os.environ.items()
-               if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC'}}
+               if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         env.update({name: str(self.home) for name in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
                                                       'TEMP', 'TMP', 'TMPDIR')})
         options = dict(node_executable=Path(shutil.which('node')).resolve(), bootstrap=self.bootstrap,
@@ -453,7 +453,7 @@ class DshHostTests(unittest.IsolatedAsyncioTestCase):
         marker = self.home / 'factory-closed.txt'
         factory = self.home / 'trusted-factory.py'
         environment = {key: value for key, value in os.environ.items()
-                       if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC'}}
+                       if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         environment.update({name: str(self.home) for name in ('HOME', 'USERPROFILE', 'APPDATA',
                            'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')})
         environment.update(PYTHONIOENCODING='utf8', PYTHONDONTWRITEBYTECODE='1',

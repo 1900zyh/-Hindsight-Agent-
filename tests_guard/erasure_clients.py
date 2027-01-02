@@ -20,7 +20,7 @@ class ErasureClients:
         self.target, self.peer = case.target.source, case.keep.source
         root = case.database[0].parent / ('erasure-client-' + case.bank)
         root.mkdir()
-        env = {k: v for k, v in os.environ.items() if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR'}}
+        env = {k: v for k, v in os.environ.items() if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP', 'TMPDIR'):
             env[key] = str(root)
         self.child = await asyncio.create_subprocess_exec(

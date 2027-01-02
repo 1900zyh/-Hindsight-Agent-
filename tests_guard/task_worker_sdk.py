@@ -77,7 +77,7 @@ def run(sdk):
     for mode in('revoke-final','invalidate-final','allowed','boundaries'):
         with tempfile.TemporaryDirectory(prefix='gcw-')as folder:
             root=Path(folder).resolve(strict=True)
-            env={k:v for k,v in os.environ.items()if k.upper()in('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP')}
+            env={k:v for k,v in os.environ.items()if k.upper()in('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
             for key in('HOME','USERPROFILE','APPDATA','LOCALAPPDATA'):env[key]=str(root)
             bootstrap=ROOT/'tests_guard/task_worker_bootstrap.py'
             if mode=='boundaries':

@@ -1,3 +1,4 @@
+import { testSocketEnv, testWorkerFile } from './windows_test_sockets.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mkdtempSync, mkdirSync, rmSync, existsSync } from 'node:fs'
@@ -15,12 +16,12 @@ async function until(callback) { const end = Date.now() + 5000; while (!callback
 function fixture(t, options = {}, overrides = {}) {
   const root = mkdtempSync(join(tmpdir(), 'guard-project-host-')), cwd = join(root, 'checkout')
   mkdirSync(cwd)
-  const env = {}
+  const env=testSocketEnv({})
   for (const key of ['SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC']) if (process.env[key]) env[key] = process.env[key]
   for (const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP']) env[key] = root
   const controller = {}, agents = new Map(), denied = new Set(), writeDenied = new Set()
   const project = { project:'synthetic-project',bank:'synthetic-bank',scopeStamp:'synthetic-scope',cwd,worker:{
-    pythonExecutable:python,workerFile:join(repository,'memory_guard/dsh_worker.py'),
+    pythonExecutable:python,workerFile:testWorkerFile(repository,join(repository,'memory_guard/dsh_worker.py')),
     bootstrap:join(repository,'tests_guard/dsh_worker_factory.py'),cwd:root,env,options:{root,repository,...options},timeoutMs:5000 } }
   const config = { projects:[project],readPlugin:{name:'trusted-reader'},
     identity:(_client,projectId,path)=>projectId==='synthetic-project'&&path===cwd?'synthetic-scope':'different',

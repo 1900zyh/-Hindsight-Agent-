@@ -71,7 +71,7 @@ class CorrectionCycle(pg_reprocess.Reprocess):
             raise ValueError('a reviewed coding-agents fixture is required')
         root.mkdir()
         helper = Path(__file__).with_name(helper)
-        env = {k: v for k, v in os.environ.items() if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR'}}
+        env = {k: v for k, v in os.environ.items() if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         for key in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP', 'TMPDIR'):
             env[key] = str(root)
         child = await asyncio.create_subprocess_exec(
@@ -883,7 +883,7 @@ if __name__ == '__main__':
     if options.package is None:
         parser.error('supply the reviewed 0.10.1 coding-agents directory via --package')
     CorrectionCycle.package = options.package.resolve(strict=True)
-    keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'COMSPEC', 'TEMP', 'TMP', 'LANG', 'LC_ALL'}
+    keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'COMSPEC', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'MEMORY_GUARD_TEST_SOCKETPAIR'}
     environment = {k: v for k, v in os.environ.items() if k.upper() in keep}
     environment.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER='tei', HINDSIGHT_API_RERANKER_PROVIDER='rrf',
                        HINDSIGHT_API_MIGRATION_CONCURRENCY='1', HINDSIGHT_API_MIGRATION_ISOLATION='false',

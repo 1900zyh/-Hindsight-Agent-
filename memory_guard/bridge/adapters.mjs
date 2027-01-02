@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
+import { taskPrompt, taskProjectionContext } from './dsh_task_projection.mjs'
 import { basename, dirname, join } from 'node:path'
 import { localPath } from './identity.mjs'
 import { codexBinding, QueryFailure, readContext } from './gateway.mjs'
@@ -7,7 +9,7 @@ import { codexBinding, QueryFailure, readContext } from './gateway.mjs'
 function subagent(meta) {
   if (!meta) return false
   if (meta.is_subagent || meta.subagent || meta.parent_thread_id || meta.parent_session_id ||
-      meta.isSubagent || meta.parentThreadId || meta.parentSessionId) return true
+      meta.isSubagent || meta.parentThreadId || meta.parentSessionId || meta.parentSession) return true
   return [meta.origin, meta.source, meta.originator, meta.agent_type, meta.thread_source].some(source =>
     source?.subagent != null || /^sub[-_ ]?agent\b/i.test(source?.kind ?? source?.type ?? source))
 }
@@ -113,6 +115,11 @@ function workspace(step) {
   return child ? undefined : header?.cwd
 }
 
+function isTaskRecall(message) {
+  return message?.source?.kind === 'plugin:memory-guard-task' && message.source.form === 'task-view'
+}
+const isProducedRecall = message => isRecall(message) || isTaskRecall(message)
+
 function isRecall(message) {
   return message?.source?.kind === 'plugin:hindsight' && message.source.form === 'recall'
 }
@@ -127,7 +134,7 @@ async function retireRecalls(step) {
   const session = agent.session
   if (!session?.surface && !session?.deriveMessages) return true // inbox-only hosts
   if (!session.surface || typeof session.deriveMessages !== 'function') return false
-  const count = session.deriveMessages().filter(isRecall).length
+  const count = session.deriveMessages().filter(isProducedRecall).length
   if (!count) return true
   const end = session.seq
   if (!Number.isSafeInteger(end) || end <= 0) return false
@@ -141,17 +148,17 @@ async function retireRecalls(step) {
     const [event] = await session.readEvents(seq, seq + 1)
     if (step.agent !== agent || agent.session !== session || session.seq !== end || step.signal.aborted) return false
     if (event?.seq !== seq) return false
-    if (event.type !== 'user/message' || event.data.role !== 'user' || !isRecall(event.data)) continue
+    if (event.type !== 'user/message' || event.data.role !== 'user' || !isProducedRecall(event.data)) continue
     const message = { id: randomUUID(), role: 'user',
-      source: { kind: 'plugin:hindsight', form: 'retired-recall' },
-      content: [{ type: 'text', text: '此前召回上下文已停用。' }] }
+      source: isTaskRecall(event.data) ? { kind: 'plugin:memory-guard-task', form: 'retired-task-view' } : { kind: 'plugin:hindsight', form: 'retired-recall' },
+      content: [{ type: 'text', text: isTaskRecall(event.data) ? '此前任务上下文已停用。' : '此前召回上下文已停用。' }] }
     changes.push(['user/message', message, {
       surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
     }])
   }
   if (changes.length !== count) return false
   session.append(changes.reverse())
-  return !session.deriveMessages().some(isRecall)
+  return !session.deriveMessages().some(isProducedRecall)
 }
 
 // Startup-owned cleanup shares the active-surface retirement rule. The caller
@@ -161,12 +168,13 @@ export async function retireDshRecalls(agent, { signal } = {}) {
   return retireRecalls({ agent, signal })
 }
 
-export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }, read = readContext) {
+export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters, taskProjection }, read = readContext) {
   // Bind each call to the executing agent, never to a template or the launch cwd.
   const started = new WeakMap()
   // The SDK gives each turn its own abort signal. Retain only the query for
   // the immediately following step, never a lookup result or a failure notice.
   const queries = new WeakMap()
+  const taskQueries = new WeakMap()
   ctx.on('agent/pre-step', async (step, next) => {
     const { agent, signal, turn, step: index } = step
     const session = agent?.session
@@ -174,36 +182,65 @@ export function dsh(ctx, { zod, promptOf, injectionMessage, toDshParameters }, r
     const cwd = workspace(step)
     const prior = queries.get(signal)
     queries.delete(signal)
+    const priorTask = taskQueries.get(signal)
+    taskQueries.delete(signal)
     const sameScope = () => step.agent === agent && agent?.session === session && session?.header?.id === sid &&
       step.signal === signal && step.turn === turn && step.step === index && workspace(step) === cwd
     // Downstream pre-step hooks may summarize the surface inside next().
     if (!await retireRecalls(step).catch(() => false) || !sameScope()) return { kind: 'reject' }
     const pending = await next()
     if (pending.kind !== 'enter') return pending
-    if (!sameScope() || session?.deriveMessages?.().some(isRecall)) return { kind: 'reject' }
+    if (!sameScope() || session?.deriveMessages?.().some(isProducedRecall)) return { kind: 'reject' }
     // Some hosts include an earlier injection in the next batch. Remove only
     // our own messages, even when this step cannot deliver a replacement.
-    const messages = pending.messages.filter(message => !isRecall(message))
+    const messages = pending.messages.filter(message => !isProducedRecall(message))
     const decision = messages.length === pending.messages.length ? pending : { ...pending, messages }
     if (!cwd || process.env.HINDSIGHT_DISABLE_HOOKS || signal.aborted) return decision
     const latest = decision.messages.findLast(message => ['user', 'goal'].includes(message?.source?.kind))
     const continuation = prior && prior.agent === agent && prior.session === session && prior.sid === sid &&
       prior.cwd === cwd && prior.turn === turn && prior.index + 1 === index
-    const prompt = latest ? promptOf([latest]) : continuation && prior.prompt
+    const taskContinuation = !latest && priorTask && priorTask.agent === agent && priorTask.session === session &&
+      priorTask.sid === sid && priorTask.cwd === cwd && priorTask.turn === turn && priorTask.index + 1 === index
+    const taskMessage = latest ?? (taskContinuation ? priorTask.message : undefined)
+    const prompt = latest ? promptOf([latest]) : continuation && prior.prompt || taskContinuation && promptOf([taskMessage])
     if (!prompt) return decision
     const previous = started.get(agent)
     const mode = previous?.session === session && previous?.id === sid && previous?.cwd === cwd ? 'prompt' : 'firstPrompt'
-    const binding = { expected: latest ? undefined : prior.binding }
+    const binding = { expected: latest ? undefined : prior?.binding }
     const result = await read('dsh', cwd, mode, prompt, read === readContext ? undefined : step, binding).catch(hookFailure)
-    if (!sameScope() || session.deriveMessages?.().some(isRecall)) return { kind: 'reject' }
+    if (!sameScope() || session.deriveMessages?.().some(isProducedRecall)) return { kind: 'reject' }
     if (signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS) return decision
     if (sid && Number.isSafeInteger(turn) && turn > 0 && Number.isSafeInteger(index) && index > 0 &&
         result && binding.verified) {
       queries.set(signal, { agent, session, sid, cwd, turn, index, prompt, binding: binding.verified })
     }
-    if (!result?.context) return decision
-    if (!result.failed) started.set(agent, { session, id: sid, cwd })
-    return { ...decision, messages: [...decision.messages, injectionMessage(result.context)] }
+    let task
+    // Only an actual current SDK user message can enter task routing.
+    const taskText = taskMessage?.source?.kind === 'user' && taskMessage.content?.every(p => p?.type === 'text')
+      ? taskMessage.content.map(p => p.text).join('\n') : null
+    if (taskProjection !== undefined && typeof taskProjection !== 'function') return { kind: 'reject' }
+    if (taskProjection && taskPrompt(taskText)) {
+      try { task = structuredClone(await taskProjection(step, taskMessage)) } catch { return { kind: 'reject' } }
+      if (!sameScope() || signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS) return { kind: 'reject' }
+    }
+    const additions = []
+    if (result?.context) {
+      if (!result.failed) started.set(agent, { session, id: sid, cwd })
+      additions.push(injectionMessage(result.context))
+    }
+    if (task) {
+      let content
+      try {
+        content = taskProjectionContext(task)
+        const confirmed = await taskProjection(step, taskMessage)
+        if (!isDeepStrictEqual(task, confirmed) || !sameScope() || signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS || session.deriveMessages?.().some(isProducedRecall))
+          return { kind: 'reject' }
+      } catch { return { kind: 'reject' } }
+      additions.push({ ...injectionMessage(content), source: { kind: 'plugin:memory-guard-task', form: 'task-view' } })
+      taskQueries.set(signal, { agent, session, sid, cwd, turn, index, message: taskMessage })
+    }
+    if (!sameScope() || signal.aborted || process.env.HINDSIGHT_DISABLE_HOOKS) return { kind: 'reject' }
+    return additions.length ? { ...decision, messages: [...decision.messages, ...additions] } : decision
   }, { prepend: true })
   ctx.inject(['tools'], ({ tools }) => {
     for (const spec of readTools(zod, 'dsh', workspace, read)) {

@@ -60,7 +60,7 @@ class TaskExecutionTests(unittest.TestCase):
     def actual_child(self,code=0):
         holder={}
         executable=getattr(sys,'_base_executable',sys.executable) if os.name=='nt' else sys.executable
-        env={k:v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC')}
+        env={k:v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
         for key in ('HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP'):env[key]=str(self.root)
         def submit(op):
             self.calls.append(op)

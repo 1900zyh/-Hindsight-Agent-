@@ -444,7 +444,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bin", required=True, type=Path)
     options = parser.parse_args()
-    keep = {"SYSTEMROOT", "WINDIR", "PATH", "COMSPEC", "TEMP", "TMP", "LANG", "LC_ALL"}
+    keep = {"SYSTEMROOT", "WINDIR", "PATH", "COMSPEC", "TEMP", "TMP", "LANG", "LC_ALL", 'MEMORY_GUARD_TEST_SOCKETPAIR'}
     environment = {k: v for k, v in os.environ.items() if k.upper() in keep}
     # No model providers are instantiated. Skip optional local model dependencies.
     environment.update(HINDSIGHT_API_EMBEDDINGS_PROVIDER="tei", HINDSIGHT_API_RERANKER_PROVIDER="rrf",

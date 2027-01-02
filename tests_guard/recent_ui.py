@@ -131,7 +131,7 @@ def copy_ui(target, *, digests=None):
 
 class RecentUI(unittest.TestCase):
     def preview(self, root):
-        env = {k: v for k, v in os.environ.items() if k.upper() in ('PATH', 'WINDIR', 'SYSTEMROOT', 'COMSPEC')}
+        env = {k: v for k, v in os.environ.items() if k.upper() in ('PATH', 'WINDIR', 'SYSTEMROOT', 'COMSPEC', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
         env.update(HOSTNAME='localhost', NEXT_TELEMETRY_DISABLED='1', HINDSIGHT_CP_DATAPLANE_API_URL='http://127.0.0.1:1')
         env.update(dict.fromkeys(('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP'), str(root)))
         server = subprocess.Popen(['node', '-e', PREVIEW], cwd=root, env=env, stdout=subprocess.DEVNULL)

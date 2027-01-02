@@ -1,3 +1,4 @@
+import { testSocketEnv, testWorkerFile } from './windows_test_sockets.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync } from 'node:fs'
@@ -25,11 +26,11 @@ async function until(predicate) {
 }
 function fixture(t, options = {}, authorizeHook = () => {}) {
   const root = mkdtempSync(join(tmpdir(), 'guard-project-worker-'))
-  const env = {}
+  const env=testSocketEnv({})
   for (const key of ['SYSTEMROOT', 'WINDIR', 'PATH', 'PATHEXT', 'COMSPEC']) if (process.env[key]) env[key] = process.env[key]
   for (const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP']) env[key] = root
   let allowed = true, checks = 0
-  const worker = createProjectWorker({ pythonExecutable: python, workerFile: process.env.MEMORY_GUARD_WORKER_FILE || join(repository, 'memory_guard/dsh_worker.py'),
+  const worker = createProjectWorker({ pythonExecutable: python, workerFile: process.env.MEMORY_GUARD_WORKER_FILE || testWorkerFile(repository,join(repository, 'memory_guard/dsh_worker.py')),
     bootstrap: join(here, 'dsh_worker_factory.py'), cwd: root, env, binding, options: { root, repository, ...options }, timeoutMs: 5000,
     authorizeRequest() { checks++; authorizeHook(worker, checks); return allowed && !(options.deny_response && checks === 4) },
   })
@@ -161,7 +162,7 @@ test('a child exiting during an outstanding request invalidates its process and 
 
 async function rawWorker(t, overrides = {}, expected = 'ready') {
   const root=mkdtempSync(join(tmpdir(),'guard-worker-raw-'))
-  const child=spawn(python,['-I','-B','-X','utf8',process.env.MEMORY_GUARD_WORKER_FILE || join(repository,'memory_guard/dsh_worker.py'),'--bootstrap',join(here,'dsh_worker_factory.py')],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']})
+  const child=spawn(python,['-I','-B','-X','utf8',process.env.MEMORY_GUARD_WORKER_FILE || testWorkerFile(repository,join(repository,'memory_guard/dsh_worker.py')),'--bootstrap',join(here,'dsh_worker_factory.py')],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']})
   const terminal=once(child,'exit'), rows=createInterface({input:child.stdout})[Symbol.asyncIterator]()
   const nonce=randomBytes(32).toString('hex')
   let error=''

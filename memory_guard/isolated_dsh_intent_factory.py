@@ -121,7 +121,7 @@ async def create_worker(runtime):
                 return (id(tasks),id(host),id(host.store),host.store.path.resolve(),host.store.client,host.store.project,
                     host.session,host.closed,tuple(id(getattr(host,n))for n in
                         ('is_current','environment','action_for','create_execution','execution_for','probe')),
-                    tuple(getattr(host,n)for n in ('receive','propose_selected','request','close')),
+                    tuple(getattr(host,n)for n in ('receive','view','propose_selected','request','close')),
                     getattr(host,'approve_card',None),tasks.current,tasks._store,tasks._path,tasks._scope,
                     tasks._session,tasks._callbacks)
             def task_authorized(event=None):

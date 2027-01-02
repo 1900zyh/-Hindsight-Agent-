@@ -1,3 +1,4 @@
+import { testSocketEnv, testWorkerFile } from './windows_test_sockets.mjs'
 import assert from 'node:assert/strict'
 
 import {mkdirSync,readFileSync,writeFileSync,existsSync} from 'node:fs'
@@ -60,10 +61,10 @@ try{
  const {SessionController}=await import(pathToFileURL(staged.output).href)
  const opened=await ctx.agents.create({meta:{cwd},agentOptions:{provider:'fixture',model:'scripted'}});agent=opened.agent
  const workerRoot=join(root,'actual-worker');mkdirSync(workerRoot)
- const env={}
+ const env=testSocketEnv({})
  for(const key of ['SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC'])if(process.env[key])env[key]=process.env[key]
  for(const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP'])env[key]=workerRoot
- worker=createProjectWorker({pythonExecutable:python,workerFile:join(repo,'memory_guard/dsh_worker.py'),bootstrap,cwd:workerRoot,env,
+ worker=createProjectWorker({pythonExecutable:python,workerFile:testWorkerFile(repo,join(repo,'memory_guard/dsh_worker.py')),bootstrap,cwd:workerRoot,env,
   binding:{client:'dsh',project:'card-fixture',bank:'card-bank',scope_identity:'worker-card-scope'},options:{root:workerRoot,repository:repo,session:agent.id,settings_file:settingsFile},timeoutMs:15000,
   authorizeRequest({operation,payload}){
    const boundary=existsSync(join(workerRoot,'final-submit-ready'))
@@ -141,7 +142,7 @@ try{
   const restoredAgent=await ctx.agents.create({meta:{cwd},agentOptions:{provider:'fixture',model:'scripted'}})
   const restoredSession=restoredAgent.agent.id
   const restoreEnv={...env};for(const key of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP'])restoreEnv[key]=restoredRoot
-  const restoredWorker=createProjectWorker({pythonExecutable:python,workerFile:join(repo,'memory_guard/dsh_worker.py'),bootstrap,cwd:restoredRoot,env:restoreEnv,
+  const restoredWorker=createProjectWorker({pythonExecutable:python,workerFile:testWorkerFile(repo,join(repo,'memory_guard/dsh_worker.py')),bootstrap,cwd:restoredRoot,env:restoreEnv,
     binding:{client:'dsh',project:'card-fixture',bank:'card-bank',scope_identity:'worker-card-scope'},
     options:{root:restoredRoot,repository:repo,session:restoredSession,settings_file:settingsFile,task_store:join(workerRoot,'tasks.sqlite3'),observe_root:workerRoot},timeoutMs:15000,
     authorizeRequest:()=>allowed})

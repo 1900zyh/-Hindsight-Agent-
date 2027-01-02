@@ -1,7 +1,8 @@
 // Startup-owned composition for an existing Cordis Context and controller.
 // Every path, environment, project and policy comes from the trusted caller.
 // No Context, agent, owner principal, model or configuration is discovered.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { taskPrompt, taskProjectionContext } from './dsh_task_projection.mjs'
 import { isAbsolute } from 'node:path'
 import { createProjectWorker } from './project_worker.mjs'
 
@@ -31,7 +32,9 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
         ['pythonExecutable', 'workerFile', 'bootstrap', 'cwd'].some(key => !required(value.worker[key]) || !isAbsolute(value.worker[key])) ||
         Object.values(value.worker.env).some(item => typeof item !== 'string') ||
         'authorizeRequest' in value.worker || 'binding' in value.worker) throw new TypeError('Expected fixed project startup options')
+    if (value.task_session !== undefined && (!required(value.task_session) || value.task_session.length > 256)) throw new TypeError('Expected fixed task session')
     const entry = Object.freeze({ project: value.project, bank: value.bank, scopeStamp: value.scopeStamp, cwd: value.cwd,
+      taskSession: value.task_session,
       worker: Object.freeze({ ...value.worker, env: Object.freeze({ ...value.worker.env }), options: json(value.worker.options ?? {}) }) })
     if (synchronous(() => identity('dsh', entry.project, entry.cwd)) !== entry.scopeStamp) throw new Error('Project identity unavailable')
     return entry
@@ -77,6 +80,10 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
     if (!current(grant) || !matches()) return false
     try { return synchronous(() => isReadAuthorized(execution, grant.binding)) === true && current(grant) && matches() } catch { return false }
   }
+  function taskAuthorized(grant) {
+    return Boolean(grant.entry.taskSession && grant.binding.sessionId === grant.entry.taskSession && current(grant) &&
+      grant.binding.sessionId === grant.entry.taskSession && current(grant))
+  }
   function closeGrant(grant) {
     if (grant.closed) return
     grant.closed = true
@@ -96,6 +103,7 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
       authorizeRequest({ operation, payload, channel }) {
         const grant = byChannel.get(channel)
         if (!grant || grant.entry !== entry || !current(grant)) return false
+        if (operation === 'task') return taskAuthorized(grant)
         if (operation === 'read') {
           const descriptor = [...grant.pairs.values()].find(value => value.token === payload.pair)
           return Boolean(descriptor && !descriptor.signal?.aborted &&
@@ -128,6 +136,7 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
       await row.started
       check(grant, signal)
       row.worker.openChannel(grant.channel)
+      const taskInputs = new Map()
       const capability = { project: entry.project, cwd: entry.cwd, scopeStamp: entry.scopeStamp, identity,
         isAuthorized: admission => authorized(grant, admission),
         isReadAuthorized: execution => readAuthorized(grant, execution),
@@ -139,12 +148,46 @@ export function createDshProjectHost({ projects, readPlugin, identity, isPrimary
         },
         async request(operation, payload, { signal: requestSignal } = {}) {
           check(grant, requestSignal)
+          if (operation === 'task' && !taskAuthorized(grant)) throw new Error('Startup task session unavailable')
           if (operation === 'read' || payload?.admission && !operationAuthorized(grant, operation, payload.admission)) throw new Error('Startup request permission unavailable')
           const result = await grant.worker.request(operation, payload, { signal: requestSignal, channel: grant.channel })
           check(grant, requestSignal)
+          if (operation === 'task' && !taskAuthorized(grant)) throw new Error('Startup task session changed')
           if (payload?.admission && !operationAuthorized(grant, operation, payload.admission)) throw new Error('Startup request permission changed')
           return result
         },
+        ...(entry.taskSession === binding.sessionId ? { async taskProjection(step, message) {
+          // Route before any task RPC, including before a read of the task store.
+          const text = message?.content?.every(p => p?.type === 'text' && typeof p.text === 'string')
+            ? message.content.map(p => p.text).join('\n') : null
+          if (message?.source?.kind !== 'user' || message.source.principal !== undefined || !taskPrompt(text)) return null
+          const signal = step?.signal, turn = step?.turn, index = step?.step
+          const frozen = json(message), messageDigest = createHash('sha256').update(JSON.stringify(frozen)).digest('hex')
+          const execution = { agent, session, call: step }
+          const live = () => {
+            check(grant, signal)
+            if (!taskAuthorized(grant) || original(step?.agent) !== original(agent) || step.agent.session !== session ||
+                step.signal !== signal || signal?.aborted !== false || step.turn !== turn || step.step !== index ||
+                !Number.isSafeInteger(turn) || turn <= 0 || !Number.isSafeInteger(index) || index <= 0 ||
+                JSON.stringify(message) !== JSON.stringify(frozen) || !readAuthorized(grant, execution)) throw new Error('Current task input unavailable')
+          }
+          live()
+          if (!required(frozen.id) || !required(frozen.source.rpcId)) throw new Error('Actual task message identity unavailable')
+          const known = taskInputs.get(frozen.id)
+          if (known !== undefined && known.digest !== messageDigest) throw new Error('Task input changed')
+          if (known === undefined) {
+            const received = grant.worker.request('task', { operation: 'receive', input: { session: binding.sessionId,
+              turn: frozen.source.rpcId, source: frozen.id, text, reply_to: '' } }, { signal, channel: grant.channel })
+            taskInputs.set(frozen.id, { digest: messageDigest, received })
+          }
+          await taskInputs.get(frozen.id).received
+          live()
+          const result = await grant.worker.request('task', { operation: 'view', input: {} }, { signal, channel: grant.channel })
+          live(); taskProjectionContext(result)
+          if (result.input.session !== binding.sessionId || result.input.turn !== frozen.source.rpcId || result.input.source !== frozen.id)
+            throw new Error('Task projection input identity changed')
+          return json(result)
+        } } : {}),
         async read(scope, operation, query, { signal: readSignal, pair, call } = {}) {
           check(grant, readSignal)
           const execution = Object.freeze({ agent, session, call })

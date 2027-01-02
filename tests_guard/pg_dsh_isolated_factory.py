@@ -16,12 +16,12 @@ class IsolatedFactoryPG(Reprocess):
         repo=Path(__file__).resolve().parents[1]
         config=root/'startup.json'
         config.write_text(json.dumps(dict(pythonExecutable=sys.executable,
-            workerFile=str(repo/'memory_guard/dsh_worker.py'),
+            workerFile=str(repo/('tests_guard/bounded_worker.py' if os.environ.get('MEMORY_GUARD_TEST_SOCKETPAIR') == 'bounded-v1' else 'memory_guard/dsh_worker.py')),
             bootstrap=str(repo/'tests_guard/dsh_isolated_factory_bootstrap.py'),
             engineFactory=str(repo/'tests_guard/dsh_isolated_engine_fixture.py'),
             autoReview=self.automatic,reviewFactory=str(repo/'tests_guard/dsh_source_review_fixture.py'),
             options=dict(settings=self.database[1]),label='isolated-scripted-engine')),encoding='utf8')
-        env={k:v for k,v in os.environ.items()if k.upper()in('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP')}
+        env={k:v for k,v in os.environ.items()if k.upper()in('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
         child=await asyncio.create_subprocess_exec('node',str(repo/'tests_guard/dsh_isolated_factory_sdk.mjs'),
             str(root),str(self.package),str(self.sdk),str(repo),self.bank,self.bank,str(config),cwd=repo,env=env,
             stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,

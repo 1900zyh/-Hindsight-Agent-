@@ -18,7 +18,7 @@ def main():
  with tempfile.TemporaryDirectory(prefix='guard-selection-sdk-') as folder:
   root=Path(folder);store=TaskStore(root/'tasks.sqlite3','dsh','selection-fixture');live=dict(build='A',attempt=1)
   for tid,title in [('UI-4','界面校验'),('API-8','接口校验')]:store.checkpoint(tid,dict(title=title,goal=title,phase='准备',progress='待运行',next_step='计算',environment=live,allowed_actions=['compute'],constraints=['不得发布']),expected_revision=0,event_id='seed-'+tid)
-  env={k:v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP')}
+  env={k:v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT','WINDIR','PATH','PATHEXT','COMSPEC','TEMP','TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
   for k in ('HOME','USERPROFILE','APPDATA','LOCALAPPDATA'):env[k]=str(root)
   child_process=None;host=None;executions={};starts=[];forced=None;events=[];questions={}
   executable=getattr(sys,'_base_executable',sys.executable) if os.name=='nt' else sys.executable

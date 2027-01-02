@@ -15,7 +15,7 @@ async def create_worker(runtime):
  options=dict(root=str(root),gateway_home=str(home),engine_factory=str(repository/'tests_guard/dsh_intent_factory_dependencies.py'),
   engine_options={'settings':settings},intent_factory=str(repository/'tests_guard/dsh_intent_factory_dependencies.py'),intent_options={},
   claim=dict(subject='driver',attribute='version'),reviewer_version='task-factory-intent1',rules_version='task-factory-rules1',branch='',
-  task_factory=str(repository/'tests_guard/dsh_task_factory_dependencies.py'),task_options=dict(root=str(root),store=runtime.options.get('task_store',str(root/'tasks.sqlite3')),session=runtime.options['session'],**({'observe_root':runtime.options['observe_root']}if 'observe_root'in runtime.options else{})))
+  task_factory=str(repository/('tests_guard/dsh_task_projection_dependencies.py'if runtime.options.get('projection_audit')else'tests_guard/dsh_task_factory_dependencies.py')),task_options=dict(root=str(root),store=runtime.options.get('task_store',str(root/'tasks.sqlite3')),session=runtime.options['session'],**({'observe_root':runtime.options['observe_root']}if 'observe_root'in runtime.options else{})))
  bindings=await compose(SimpleNamespace(binding=runtime.binding,permissions=runtime.permissions,options=options))
  state=sys.modules['_task_factory75_state'];dispatch=bindings.storage.dispatch
  async def diagnostics(operation,payload,*,recheck):

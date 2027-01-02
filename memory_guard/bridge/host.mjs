@@ -15,15 +15,16 @@ const dshSessions = new WeakMap(), dshChannels = new Set()
 const original = value => value?.[Symbol.for('cordis.original')] ?? value
 let dshSessionMode = false
 
-export function bindDshSession(agent, callback, { isAuthorized, onPairClosed = () => {} } = {}) {
+export function bindDshSession(agent, callback, { isAuthorized, onPairClosed = () => {}, taskProjection } = {}) {
   const key = original(agent), session = agent?.session, header = session?.header
   const id = header?.id, cwd = header?.cwd
   if (closed || process.send || bound || busy || !key || typeof key !== 'object' ||
       !session || typeof id !== 'string' || !id || typeof cwd !== 'string' || !cwd ||
       agent.id !== id || dshSessions.has(key) || typeof callback !== 'function' ||
-      typeof isAuthorized !== 'function' || typeof onPairClosed !== 'function') throw new QueryFailure()
+      typeof isAuthorized !== 'function' || typeof onPairClosed !== 'function' ||
+      taskProjection !== undefined && typeof taskProjection !== 'function') throw new QueryFailure()
   dshSessionMode = true
-  const channel = { key, agent, session, header, id, cwd, callback, isAuthorized, onPairClosed, busy: false, closed: false, active: null }
+  const channel = { key, agent, session, header, id, cwd, callback, isAuthorized, onPairClosed, taskProjection, busy: false, closed: false, active: null }
   dshSessions.set(key, channel)
   dshChannels.add(channel)
   function stop() {
@@ -212,5 +213,15 @@ async function read(client, cwd, mode, query, _call, binding) {
 }
 
 export const codex = (event, input) => guard.codex(event, input, read)
-export const dsh = (ctx, host) => guard.dsh(ctx, host, read)
+async function projectTask(step, message) {
+  const channel = dshSessions.get(original(step?.agent))
+  if (!channel?.taskProjection) return null
+  const call = step, signal = call?.signal, cwd = channel.cwd
+  const execution = { agent: call?.agent, turn: call?.turn, step: call?.step }
+  authorizedDshCall(channel, call, cwd, signal, execution)
+  const result = await channel.taskProjection(step, message)
+  authorizedDshCall(channel, call, cwd, signal, execution)
+  return result
+}
+export const dsh = (ctx, host) => guard.dsh(ctx, { ...host, taskProjection: projectTask }, read)
 export const readTools = (zod, client, location) => guard.readTools(zod, client, location, read)

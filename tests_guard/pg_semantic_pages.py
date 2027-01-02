@@ -235,7 +235,7 @@ class SemanticPages(Reprocess):
   # Explicit package is captured before pg_fixture isolates HOME.
   package=self.package
   repo=Path(__file__).resolve().parents[1]
-  env={k:v for k,v in os.environ.items() if k.upper() in ('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP')}
+  env={k:v for k,v in os.environ.items() if k.upper() in ('PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP', 'MEMORY_GUARD_TEST_SOCKETPAIR')}
   with tempfile.TemporaryDirectory(prefix='guard-semantic-sdk-') as folder:
    child=await asyncio.create_subprocess_exec('node',str(repo/'tests_guard/semantic_page_sdk.mjs'),folder,str(sdk),str(package),self.scope.project,
     cwd=repo,env=env,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,

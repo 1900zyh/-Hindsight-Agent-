@@ -20,7 +20,7 @@ from memory_guard.tasks import TaskStore
 class CheckpointTimeTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
-        self.env = {k: v for k, v in os.environ.items() if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR'}}
+        self.env = {k: v for k, v in os.environ.items() if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         self.env.update(MEMORY_GUARD_HOME=str(self.home), PYTHONNOUSERSITE='1')
 
     def init(self, client='codex', project='sample'):

@@ -42,7 +42,7 @@ def local_runner(binary, model, *, slots=2):
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
         env = {k: v for k, v in os.environ.items() if k.upper() in
-               {'SYSTEMROOT', 'PATH', 'WINDIR', 'COMSPEC', 'PROGRAMFILES', 'PROGRAMDATA'}}
+               {'SYSTEMROOT', 'PATH', 'WINDIR', 'COMSPEC', 'PROGRAMFILES', 'PROGRAMDATA', 'MEMORY_GUARD_TEST_SOCKETPAIR'}}
         env.update({k: temp for k in ('HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')})
         args = [str(binary), '--model', str(model), '--offline', '--host', '127.0.0.1', '--port', str(port),
                 '--api-key-file', 'session.key', '--no-webui', '--no-slots', '--cache-ram', '0',

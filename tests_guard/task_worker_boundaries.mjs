@@ -1,3 +1,4 @@
+import { testSocketEnv, testWorkerFile } from './windows_test_sockets.mjs'
 // Actual worker protocol boundaries, synthetic startup task and permission.
 import assert from 'node:assert/strict'
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs'
@@ -9,9 +10,9 @@ const receipt={status:'running',realModelCalls:0,networkAttempts:0,syntheticStar
 try{
  for(const disabled of [true,false]){
   const folder=join(root,disabled?'disabled':'enabled');mkdirSync(folder)
-  const env={};for(const key of ['PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC'])if(process.env[key])env[key]=process.env[key]
+  const env=testSocketEnv({});for(const key of ['PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC'])if(process.env[key])env[key]=process.env[key]
   for(const key of ['TEMP','TMP','HOME','USERPROFILE','APPDATA','LOCALAPPDATA'])env[key]=folder
-  const worker=createProjectWorker({pythonExecutable:python,workerFile:join(repo,'memory_guard/dsh_worker.py'),bootstrap,cwd:folder,env,
+  const worker=createProjectWorker({pythonExecutable:python,workerFile:testWorkerFile(repo,join(repo,'memory_guard/dsh_worker.py')),bootstrap,cwd:folder,env,
    binding:{client:'dsh',project:'card-fixture',bank:'card-bank',scope_identity:'worker-card-scope'},
    options:{root:folder,repository:repo,session:'fixed-session',disableTasks:disabled},authorizeRequest:()=>true})
   let rejected=0
